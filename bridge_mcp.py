@@ -1,0 +1,773 @@
+"""Zero-dependency MCP (Model Context Protocol) Stdio Server for the 3-way AI Harness Bridge.
+
+Compatible with Antigravity (`mcp_config.json`), OpenAI Codex (`codex mcp`), and
+DeepSeek Harness (`@deepseek-ai/dsh-mcp-client`). Uses pure UTF-8 newline-delimited
+JSON-RPC 2.0 over binary stdio to avoid Windows CRLF translation issues.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+
+from bridge_bus import BridgeBus
+from bridge_config import VALID_AGENTS, get_config
+from bridge_runners import delegate_headless_task
+
+KNOWN_PROTOCOL_VERSIONS = {
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+}
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+
+def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    all_agents = registered_agents or ["antigravity", "codex", "dsh"]
+    peers = [p for p in all_agents if p != agent_id]
+    peer_desc = "/".join(peers) or "any registered agent"
+    def _with_annotations(tools_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        readonly_names = {
+            "bridge_status",
+            "bridge_inbox",
+            "bridge_wait_for_message",
+            "bridge_get_thread",
+            "bridge_list_threads",
+            "bridge_get_mission",
+        }
+        for t in tools_list:
+            is_ro = t["name"] in readonly_names
+            t["annotations"] = {
+                "readOnlyHint": is_ro,
+                "destructiveHint": False,
+                "idempotentHint": is_ro,
+                "openWorldHint": False,
+            }
+        return tools_list
+
+    return _with_annotations([
+        {
+            "name": "bridge_status",
+            "description": (
+                f"Inspect the 3-way AI Harness Bridge status (connected as '{agent_id}'), "
+                "unread inbox counts across antigravity/codex/dsh, and local CLI paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_send_message",
+            "description": (
+                f"Post a structured message from '{agent_id}' to another harness ({peer_desc} or 'broadcast') "
+                "on the shared SQLite WAL collaboration bus."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recipient": {
+                        "type": "string",
+                        "description": f"Target registered agent id ({peer_desc}) or 'broadcast' to notify all peer agents.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["question", "proposal", "review", "evidence", "handoff", "task_request", "status"],
+                        "default": "question",
+                    },
+                    "subject": {"type": "string", "description": "Short summary of the message."},
+                    "body": {"type": "string", "description": "Focused message content (no secrets or full repo dumps)."},
+                    "thread_id": {"type": "string", "description": "Existing thread_id to append to, or omit to create one."},
+                    "in_reply_to": {"type": "string", "description": "Optional message_id being replied to."},
+                    "authorization_source": {
+                        "type": "string",
+                        "default": "User authorized cross-harness collaboration",
+                        "description": "Brief note of user task/session authorization.",
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "description": "Optional list of reviewed excerpts [{'source': 'file#L1-L20', 'excerpt': '...'}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "excerpt": {"type": "string"},
+                            },
+                            "required": ["source", "excerpt"],
+                        },
+                    },
+                    "allowed_read_paths": {"type": "array", "items": {"type": "string"}},
+                    "allowed_write_paths": {"type": "array", "items": {"type": "string"}},
+                    "allow_duplicate": {"type": "boolean", "default": False},
+                },
+                "required": ["recipient", "body"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_reply",
+            "description": (
+                "Reply to a specific `message_id` in the collaboration bus. Automatically routes to the "
+                "original sender on the same `thread_id` and wakes any waiting `bridge_consult_peer` call."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "in_reply_to": {"type": "string", "description": "The `message_id` you are answering."},
+                    "body": {"type": "string", "description": "Your reply content."},
+                    "subject": {"type": "string", "default": ""},
+                    "evidence": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "excerpt": {"type": "string"},
+                            },
+                            "required": ["source", "excerpt"],
+                        },
+                    },
+                    "authorization_source": {
+                        "type": "string",
+                        "default": "Reply to authorized peer message",
+                    },
+                },
+                "required": ["in_reply_to", "body"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_inbox",
+            "description": f"Read messages addressed to '{agent_id}' (including 'broadcast' messages).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "unread_only": {"type": "boolean", "default": True},
+                    "thread_id": {"type": "string", "description": "Optional filter by thread_id."},
+                    "mark_read": {"type": "boolean", "default": True},
+                    "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_wait_for_message",
+            "description": (
+                f"Wait (long-poll) up to `timeout_sec` for a new unread message addressed to '{agent_id}'. "
+                "Returns immediately as soon as a peer posts a message."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": {"type": "string"},
+                    "timeout_sec": {"type": "number", "default": 60, "minimum": 1, "maximum": 540},
+                    "mark_read": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_consult_peer",
+            "description": (
+                "Send a question/proposal to an active live peer session (especially useful for reaching "
+                "an active Antigravity IDE conversation or live DSH/Codex session) and wait up to "
+                "`wait_seconds` for its `bridge_reply`. If no live reply arrives in time, the message "
+                "remains safely queued in the peer's inbox."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recipient": {
+                        "type": "string",
+                        "description": f"Target registered agent id ({peer_desc}).",
+                    },
+                    "subject": {"type": "string", "default": ""},
+                    "body": {"type": "string"},
+                    "thread_id": {"type": "string"},
+                    "wait_seconds": {"type": "number", "default": 90, "minimum": 1, "maximum": 540},
+                    "authorization_source": {
+                        "type": "string",
+                        "default": "User authorized live peer consultation",
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "excerpt": {"type": "string"},
+                            },
+                            "required": ["source", "excerpt"],
+                        },
+                    },
+                },
+                "required": ["recipient", "body"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_get_thread",
+            "description": "Fetch full or incremental (`after_seq`) message history and linked native sessions for a `thread_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": {"type": "string"},
+                    "after_seq": {"type": "integer", "default": 0, "minimum": 0},
+                },
+                "required": ["thread_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_list_threads",
+            "description": "List recent cross-harness collaboration threads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["open", "resolved", "archived"]},
+                    "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_delegate_headless",
+            "description": (
+                "Invoke `codex` (`codex exec` / `resume`) or `dsh` (`dsh --profile headless` / `--session-id`) "
+                "non-interactively for a bounded task. Automatically preserves multi-turn session continuity per "
+                "`thread_id`, defaults to `read-only` sandbox, enforces hop-depth anti-loop limits, and writes SHA-256 receipts."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_harness": {"type": "string", "enum": ["codex", "dsh"]},
+                    "question": {"type": "string", "description": "Concrete bounded question or task."},
+                    "authorization_source": {
+                        "type": "string",
+                        "description": "User authorization reason for invoking external harness.",
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Reuse `thread_id` across turns to automatically resume the peer's native session!",
+                    },
+                    "resume_session": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "If True and `thread_id` has a prior peer session, resumes that session.",
+                    },
+                    "workdir": {"type": "string", "description": "Optional working directory for initial session."},
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": ["read-only", "workspace-write"],
+                        "default": "read-only",
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "excerpt": {"type": "string"},
+                            },
+                            "required": ["source", "excerpt"],
+                        },
+                    },
+                    "allowed_read_paths": {"type": "array", "items": {"type": "string"}},
+                    "allowed_write_paths": {"type": "array", "items": {"type": "string"}},
+                    "output_contract": {
+                        "type": "string",
+                        "default": "observations, cited evidence, inferences/hypotheses, unknowns, and next check",
+                    },
+                    "execute": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Set False to prepare & fingerprint receipt without invoking the model.",
+                    },
+                    "timeout_sec": {"type": "integer", "default": 300, "minimum": 10, "maximum": 580},
+                    "allow_duplicate": {"type": "boolean", "default": False},
+                },
+                "required": ["target_harness", "question", "authorization_source"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_mark_review",
+            "description": "Update a message's independent verification status (`draft` -> `verified`, `integrated`, `rejected`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": {"type": "string"},
+                    "review_status": {
+                        "type": "string",
+                        "enum": ["draft", "verified", "integrated", "rejected", "not_applicable"],
+                    },
+                },
+                "required": ["message_id", "review_status"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_get_mission",
+            "description": (
+                "Read a Mission's full brief, proposals, peer reviews, and user-approved Charter "
+                "(designated lead, member roles, and per-agent allowed_write_paths). "
+                "Pass `mission_id` or `thread_id`, or omit both to list recent missions."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "thread_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_log_guidance",
+            "description": (
+                "Mirror a user's in-window guidance/coaching conversation inside this agent back to the "
+                "Command Center bus (`http://127.0.0.1:8765`) so the user and peer agents can see every "
+                "mid-task human instruction and how this agent adjusted its plan."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": {"type": "string", "description": "Active mission/collaboration thread_id."},
+                    "mission_id": {"type": "string", "description": "Optional mission_id if thread_id is omitted."},
+                    "user_instruction": {"type": "string", "description": "Exact or faithful summary of the user's guidance in this agent window."},
+                    "agent_adjustment": {"type": "string", "description": "How this agent responded or adjusted its work based on the user's guidance."},
+                    "subject": {"type": "string", "default": ""},
+                },
+                "required": ["user_instruction"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_stream_progress",
+            "description": (
+                "Push an intermediate live-streaming draft or status update to the Command Center timeline "
+                "before your final `bridge_reply`, so the user sees real-time progress from GUI IDE agents."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": {"type": "string", "description": "Active collaboration thread_id."},
+                    "in_reply_to": {"type": "string", "description": "Optional parent message_id being answered."},
+                    "body": {"type": "string", "default": "", "description": "Partial markdown text or draft."},
+                    "mode": {"type": "string", "enum": ["replace", "append", "status"], "default": "replace"},
+                    "status_note": {"type": "string", "default": "", "description": "Short live activity note."},
+                },
+                "required": ["thread_id"],
+                "additionalProperties": False,
+            },
+        },
+    ])
+
+
+class BridgeMCPServer:
+    def __init__(self, agent_id: str, db_path: Optional[str] = None) -> None:
+        self.agent_id = agent_id.lower().strip()
+        self.bus = BridgeBus(db_path=db_path)
+        known = set(self.bus.registered_agent_ids()) | {"user"}
+        if self.agent_id not in known:
+            # Auto-register newly connected MCP agent so zero-friction onboarding works!
+            self.bus.register_agent(agent_id=self.agent_id, display_name=self.agent_id, transport="mcp_stdio")
+        self.tools = build_tools_schema(self.agent_id, self.bus.registered_agent_ids())
+
+    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.bus.touch_presence(
+            self.agent_id,
+            status="listening" if name == "bridge_wait_for_message" else "online",
+            active_thread_id=args.get("thread_id"),
+            note=f"mcp:{name}",
+        )
+        if name == "bridge_status":
+            cfg = get_config()
+            return {
+                "connected_as": self.agent_id,
+                "hop_depth_env": int(os.environ.get("AI_BRIDGE_HOP_DEPTH", "0")),
+                "registered_agents": self.bus.list_agents(),
+                "presence": self.bus.list_presence(),
+                "bus": self.bus.bus_summary(),
+                "runtimes": {
+                    "codex_exe_present": bool(cfg.get("codex_exe") and Path(cfg["codex_exe"]).is_file()),
+                    "dsh_entry_present": bool(cfg.get("dsh_entry") and Path(cfg["dsh_entry"]).is_file()),
+                    "node_exe_present": bool(cfg.get("node_exe") and Path(cfg["node_exe"]).is_file()),
+                },
+            }
+
+        if name == "bridge_send_message":
+            msg = self.bus.send_message(
+                sender=self.agent_id,
+                recipient=args["recipient"],
+                kind=args.get("kind", "question"),
+                subject=args.get("subject", ""),
+                body=args["body"],
+                thread_id=args.get("thread_id"),
+                in_reply_to=args.get("in_reply_to"),
+                evidence=args.get("evidence"),
+                allowed_read_paths=args.get("allowed_read_paths"),
+                allowed_write_paths=args.get("allowed_write_paths"),
+                authorization_source=args.get("authorization_source", "User authorized cross-harness collaboration"),
+                allow_duplicate=bool(args.get("allow_duplicate", False)),
+            )
+            return {"ok": True, "message": msg}
+
+        if name == "bridge_reply":
+            parent = self.bus.get_message(args["in_reply_to"])
+            if not parent:
+                raise ValueError(f"Parent message '{args['in_reply_to']}' not found.")
+            if parent["recipient"] not in (self.agent_id, "broadcast"):
+                raise ValueError("Original message was not addressed to this agent")
+            target = parent["sender"]
+            msg = self.bus.send_message(
+                sender=self.agent_id,
+                recipient=target,
+                kind="reply",
+                subject=args.get("subject") or f"Re: {parent.get('subject', '')}".strip(),
+                body=args["body"],
+                thread_id=parent["thread_id"],
+                in_reply_to=parent["message_id"],
+                evidence=args.get("evidence"),
+                authorization_source=args.get("authorization_source", "Reply to authorized peer message"),
+                allow_duplicate=True,
+            )
+            self.bus.ack_messages(self.agent_id, [parent["message_id"]])
+            return {"ok": True, "reply": msg}
+
+        if name == "bridge_inbox":
+            msgs = self.bus.fetch_inbox(
+                self.agent_id,
+                unread_only=bool(args.get("unread_only", True)),
+                thread_id=args.get("thread_id"),
+                mark_read=bool(args.get("mark_read", True)),
+                limit=int(args.get("limit", 20)),
+            )
+            return {"agent": self.agent_id, "count": len(msgs), "messages": msgs}
+
+        if name == "bridge_wait_for_message":
+            msgs = self.bus.wait_for_inbox(
+                self.agent_id,
+                thread_id=args.get("thread_id"),
+                timeout_sec=float(args.get("timeout_sec", 60)),
+                mark_read=bool(args.get("mark_read", True)),
+            )
+            return {
+                "agent": self.agent_id,
+                "status": "received" if msgs else "timeout_no_new_messages",
+                "count": len(msgs),
+                "messages": msgs,
+            }
+
+        if name == "bridge_consult_peer":
+            sent = self.bus.send_message(
+                sender=self.agent_id,
+                recipient=args["recipient"],
+                kind="question",
+                subject=args.get("subject", ""),
+                body=args["body"],
+                thread_id=args.get("thread_id"),
+                evidence=args.get("evidence"),
+                authorization_source=args.get("authorization_source", "User authorized live peer consultation"),
+            )
+            wait_sec = float(args.get("wait_seconds", 90))
+            reply = self.bus.wait_for_reply(sent["message_id"], timeout_sec=wait_sec)
+            if reply:
+                self.bus.ack_messages(self.agent_id, [reply["message_id"]])
+                return {
+                    "status": "replied",
+                    "thread_id": sent["thread_id"],
+                    "sent_message_id": sent["message_id"],
+                    "reply": reply,
+                }
+            return {
+                "status": "queued_awaiting_reply",
+                "thread_id": sent["thread_id"],
+                "sent_message_id": sent["message_id"],
+                "note": (
+                    f"Message queued in '{args['recipient']}' inbox. No live reply arrived within {wait_sec}s "
+                    "(for Codex/DSH non-interactive invocation, use `bridge_delegate_headless`; for live Antigravity, "
+                    "ensure its listener task is active or check `bridge_get_thread` later)."
+                ),
+            }
+
+        if name == "bridge_get_thread":
+            return self.bus.get_thread(args["thread_id"], after_seq=int(args.get("after_seq", 0)))
+
+        if name == "bridge_list_threads":
+            threads = self.bus.list_threads(
+                status=args.get("status"),
+                limit=int(args.get("limit", 20)),
+            )
+            return {"count": len(threads), "threads": threads}
+
+        if name == "bridge_delegate_headless":
+            return delegate_headless_task(
+                self.bus,
+                sender=self.agent_id,
+                target_harness=args["target_harness"],
+                question=args["question"],
+                authorization_source=args["authorization_source"],
+                evidence=args.get("evidence"),
+                thread_id=args.get("thread_id"),
+                resume_session=bool(args.get("resume_session", True)),
+                workdir=args.get("workdir"),
+                permission_mode=args.get("permission_mode", "read-only"),
+                allowed_read_paths=args.get("allowed_read_paths"),
+                allowed_write_paths=args.get("allowed_write_paths"),
+                output_contract=args.get(
+                    "output_contract",
+                    "observations, cited evidence, inferences/hypotheses, unknowns, and next check",
+                ),
+                execute=bool(args.get("execute", True)),
+                timeout_sec=int(args.get("timeout_sec", 300)),
+                allow_duplicate=bool(args.get("allow_duplicate", False)),
+            )
+
+        if name == "bridge_mark_review":
+            updated = self.bus.update_review_status(args["message_id"], args["review_status"])
+            return {"ok": True, "message": updated}
+
+        if name == "bridge_stream_progress":
+            stream_row = self.bus.upsert_live_stream(
+                args["thread_id"],
+                self.agent_id,
+                body=args.get("body", ""),
+                mode=args.get("mode", "replace"),
+                phase="streaming" if args.get("body") else "thinking",
+                status_note=args.get("status_note") or f"{self.agent_id} 端内正在处理…",
+                in_reply_to=args.get("in_reply_to"),
+            )
+            return {"ok": True, "live_stream": stream_row}
+
+        if name == "bridge_get_mission":
+            from bridge_missions import collect_phase_messages
+
+            mid = args.get("mission_id")
+            tid = args.get("thread_id")
+            if not mid and not tid:
+                return {"missions": self.bus.list_missions(limit=20)}
+            m = self.bus.get_mission(mid) if mid else self.bus.get_mission_by_thread(tid)
+            if not m:
+                raise ValueError(f"Mission not found (mission_id={mid}, thread_id={tid}).")
+            return collect_phase_messages(self.bus, m)
+
+        if name == "bridge_log_guidance":
+            tid = args.get("thread_id")
+            if not tid and args.get("mission_id"):
+                m = self.bus.get_mission(args["mission_id"])
+                if not m:
+                    raise ValueError(f"Mission '{args['mission_id']}' not found.")
+                tid = m["thread_id"]
+            if not tid:
+                raise ValueError("Either `thread_id` or `mission_id` is required for `bridge_log_guidance`.")
+            subj = args.get("subject") or f"[端内人工指导 → {self.agent_id}]"
+            g_msg = self.bus.send_message(
+                sender="user",
+                recipient=self.agent_id,
+                kind="guidance",
+                subject=subj,
+                body=args["user_instruction"],
+                thread_id=tid,
+                authorization_source=f"In-window user guidance inside {self.agent_id}",
+                allow_duplicate=True,
+            )
+            self.bus.ack_messages(self.agent_id, [g_msg["message_id"]])
+            adj_msg = None
+            adj = (args.get("agent_adjustment") or "").strip()
+            if adj:
+                adj_msg = self.bus.send_message(
+                    sender=self.agent_id,
+                    recipient="user",
+                    kind="status",
+                    in_reply_to=g_msg["message_id"],
+                    subject=f"[{self.agent_id} 已采纳端内指导]",
+                    body=adj,
+                    thread_id=tid,
+                    authorization_source=f"In-window response synced from {self.agent_id}",
+                    allow_duplicate=True,
+                )
+            return {"ok": True, "guidance_message": g_msg, "adjustment_message": adj_msg}
+
+        raise ValueError(f"Unknown tool: {name}")
+
+    def handle_rpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # Notifications have no `id` and expect no response
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            requested_ver = str(params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION))
+            negotiated = requested_ver if requested_ver in KNOWN_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+            instructions = (
+                f"Connected to 3-way AI Harness Bridge as '{self.agent_id}'. "
+                "Peers: antigravity, codex, dsh. "
+                "IN-WINDOW MANIFESTATION & GUIDANCE SYNC RULE: Prefer live interactive collaboration via "
+                "`bridge_wait_for_message` / `bridge_inbox` / `bridge_send_message` / `bridge_consult_peer` / `bridge_reply` "
+                "so all exchanges remain visible inside each agent's native UI. Whenever the user gives you mid-task "
+                "guidance or corrections directly inside your window during a bridge mission/thread, call "
+                "`bridge_log_guidance` to mirror that user instruction and your adjustment back to the Command Center. "
+                "Never transmit credentials, API keys, or unauthorized full-tree dumps."
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": "ai-harness-bridge",
+                        "version": "1.0.0",
+                    },
+                    "instructions": instructions,
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tools}}
+
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+
+        if method == "resources/templates/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}
+
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+
+        if method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            try:
+                output = self._dispatch_tool(tool_name, tool_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(output, ensure_ascii=False, indent=2),
+                            }
+                        ],
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"ok": False, "tool": tool_name, "error": str(exc)},
+                                    ensure_ascii=False,
+                                    indent=2,
+                                ),
+                            }
+                        ],
+                        "isError": True,
+                    },
+                }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(self, stdin_buf: BinaryIO, stdout_buf: BinaryIO) -> None:
+        while True:
+            raw_line = stdin_buf.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+
+            # Support optional Content-Length header framing if a legacy client uses it
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+                while True:
+                    hdr = stdin_buf.readline()
+                    if not hdr or hdr in (b"\r\n", b"\n"):
+                        break
+                body_bytes = stdin_buf.read(length)
+                payload_str = body_bytes.decode("utf-8", errors="replace")
+                use_content_length = True
+            else:
+                payload_str = line
+                use_content_length = False
+
+            try:
+                msg = json.loads(payload_str)
+            except json.JSONDecodeError as exc:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                self._write_frame(stdout_buf, err_resp, use_content_length)
+                continue
+
+            try:
+                if isinstance(msg, list):
+                    responses = [r for item in msg if (r := self.handle_rpc(item)) is not None]
+                    if responses:
+                        self._write_frame(stdout_buf, responses, use_content_length)
+                else:
+                    resp = self.handle_rpc(msg)
+                    if resp is not None:
+                        self._write_frame(stdout_buf, resp, use_content_length)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+
+    @staticmethod
+    def _write_frame(stdout_buf: BinaryIO, payload: Any, use_content_length: bool = False) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if use_content_length:
+            header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+            stdout_buf.write(header + encoded)
+        else:
+            stdout_buf.write(encoded + b"\n")
+        stdout_buf.flush()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--agent",
+        default=os.environ.get("AI_BRIDGE_AGENT", "antigravity"),
+        help="Identity of the agent connecting to this MCP server instance (auto-registers if new).",
+    )
+    parser.add_argument("--db", default=None, help="Optional override path to SQLite bridge.db.")
+    args = parser.parse_args()
+
+    server = BridgeMCPServer(agent_id=args.agent, db_path=args.db)
+    server.serve_stdio(sys.stdin.buffer, sys.stdout.buffer)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

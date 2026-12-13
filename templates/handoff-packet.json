@@ -1,0 +1,23 @@
+{
+  "record_kind": "cross_harness_handoff",
+  "schema_version": "1.0.0",
+  "thread_id": "thr_example",
+  "from_harness": "antigravity",
+  "to_harness": "codex",
+  "authorization_source": "User authorized handoff",
+  "production_writer": "antigravity",
+  "goal": "Concise statement of current objective and acceptance criteria",
+  "verified_facts": [
+    {
+      "id": "ev_01",
+      "source": "path/or/receipt",
+      "sha256": null,
+      "summary": "Verified observation"
+    }
+  ],
+  "draft_or_unverified": [],
+  "excluded_hypotheses": [],
+  "modified_files": [],
+  "protected_paths": [],
+  "next_discriminating_step": "Specific bounded next step for receiving harness"
+}

@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-harness-mesh"
+version = "1.5.0"
+description = "Plug-and-play N-Agent Mesh Command Center connecting Google Antigravity, OpenAI Codex, DeepSeek Harness (DSH), and any MCP/CLI coding agent."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "multi-agent", "codex", "deepseek-harness", "antigravity", "orchestration"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Web Environment",
+  "Environment :: Win32 (MS Windows)",
+  "Environment :: MacOS X",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
+build = ["pyinstaller>=6.0", "websocket-client==1.8.0"]
+shared = ["websocket-client==1.8.0"]
+
+[project.scripts]
+ai-harness-mesh = "app_launcher:main"
+ai-harness-bridge = "bridge_cli:main"
+ai-harness-setup = "setup_bridge:main"
+
+[project.gui-scripts]
+ai-harness-mesh-app = "app_launcher:main"
+
+[tool.setuptools]
+py-modules = [
+  "codex_shared",
+  "mesh_native",
+  "mesh_workspace",
+  "mesh_workspace_ui",
+  "mesh_preflight",
+  "mesh_opencode",
+  "mesh_acp",
+  "mesh_host_adapter",
+  "mesh_inputs",
+  "mesh_directives",
+  "mesh_cordis_config",
+  "mesh_controls",
+  "mesh_i18n",
+  "agent_discovery",
+  "cli_stream_bridge",
+  "app_launcher",
+  "agy_sidebar_bridge",
+  "bridge_bus",
+  "bridge_cli",
+  "bridge_config",
+  "bridge_gui",
+  "bridge_mcp",
+  "bridge_missions",
+  "bridge_runners",
+  "codex_appserver_bridge",
+  "setup_bridge",
+  "build_exe",
+]
+
+[tool.setuptools.data-files]
+"dsh-plugin-harness-bridge" = ["dsh-plugin-harness-bridge/package.json"]
+"dsh-plugin-harness-bridge/lib" = ["dsh-plugin-harness-bridge/lib/index.js"]

@@ -1,0 +1,38 @@
+# Local runtime state, SQLite WAL bus, backups, and desktop window profile
+.state/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# Never commit credentials or environment secrets
+.env
+.env.*
+auth.json
+.credentials.yaml
+*.pem
+*.key
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Packaging & PyInstaller build artifacts (upload .exe/.zip to GitHub Releases instead of Git tree)
+build/
+dist/
+AI-Harness-Mesh.exe
+*.spec
+*.egg-info/
+.eggs/
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.bak

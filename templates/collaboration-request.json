@@ -1,0 +1,16 @@
+{
+  "target_harness": "dsh",
+  "question": "Replace with one concrete bounded architecture, code review, or verification question",
+  "authorization_source": "Replace with the user's session/task authorization",
+  "thread_id": null,
+  "permission_mode": "read-only",
+  "evidence": [
+    {
+      "source": "path/to/file.py#L10-L45",
+      "excerpt": "Reviewed small excerpt relevant to the question"
+    }
+  ],
+  "allowed_read_paths": [],
+  "allowed_write_paths": [],
+  "output_contract": "observations, cited evidence, hypotheses/inferences, unknowns, and recommended next discriminating check"
+}

@@ -1,0 +1,750 @@
+"""Universal Real-Time CLI Streaming Bridge (`cli_stream_bridge.py`).
+
+Provides zero-touch background auto-wakeup, live token/chunk streaming into `BridgeBus.live_streams`,
+multi-turn native session continuity (`--session-id` / `--resume` / `--session`), Charter write-scope
+enforcement, and 1-click terminal takeover (`open_cli_session_in_terminal`) for all CLI-capable agents:
+
+- `claude-code` (`claude` — official Anthropic Claude Code CLI `--output-format stream-json --include-partial-messages`)
+- `opencode` (`opencode` — OpenCode CLI `run --format json`)
+- `gemini-cli` (`gemini` — Google Gemini CLI `--output-format stream-json`)
+- `qwen-code` (`qwen` — Qwen Code CLI `--output-format stream-json`)
+- `cursor` (`cursor-agent` — Cursor Official Headless/Agent CLI `--output-format stream-json`)
+- `kimi-code` (`kimi` — Moonshot Kimi Code CLI `--print --output-format stream-json`)
+- `codebuddy` (`codebuddy` — CodeBuddy CLI `-p --output-format stream-json`)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+sys.dont_write_bytecode = True
+
+from bridge_bus import BridgeBus
+from bridge_config import agent_auto_sync_enabled, get_config, resolve_safe_workspace_dir
+
+# Catalog agents capable of direct CLI NDJSON/stdout streaming when their CLI binary is present
+CLI_STREAM_BINARIES: Dict[str, Tuple[str, ...]] = {
+    "claude-code": ("claude",),
+    "opencode": ("opencode",),
+    "gemini-cli": ("gemini",),
+    "qwen-code": ("qwen",),
+    "cursor": ("cursor-agent",),
+    "kimi-code": ("kimi",),
+    "codebuddy": ("codebuddy",),
+}
+
+
+def _candidate_bin_dirs() -> List[Path]:
+    home = Path.home()
+    dirs: List[Path] = [
+        home / ".local" / "bin",
+        home / ".opencode" / "bin",
+        home / ".bun" / "bin",
+        home / ".cargo" / "bin",
+        home / "go" / "bin",
+        home / ".claude" / "local",
+    ]
+    if os.name == "nt":
+        roam = os.environ.get("APPDATA", "")
+        local = os.environ.get("LOCALAPPDATA", "")
+        if roam:
+            dirs.append(Path(roam) / "npm")
+        if local:
+            dirs.extend(
+                [
+                    Path(local) / "Programs" / "claude-code",
+                    Path(local) / "Programs" / "opencode",
+                    Path(local) / "cursor-agent",
+                    Path(local) / "Microsoft" / "WinGet" / "Links",
+                ]
+            )
+    else:
+        dirs.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    return dirs
+
+
+def find_agent_cli(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Locate the official CLI executable for `agent_id` across PATH and standard user install dirs."""
+    aid = (agent_id or "").lower().strip()
+    effective_cfg = cfg or get_config()
+    override_key = f"{aid.replace('-', '_')}_exe"
+    ov = effective_cfg.get(override_key)
+    if ov and Path(ov).is_file():
+        return str(Path(ov).resolve())
+
+    bin_names = CLI_STREAM_BINARIES.get(aid)
+    if not bin_names:
+        return None
+
+    exts = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
+    for bname in bin_names:
+        hit = shutil.which(bname)
+        if hit and Path(hit).is_file():
+            return str(Path(hit).resolve())
+        for d in _candidate_bin_dirs():
+            if not d.is_dir():
+                continue
+            for ext in exts:
+                cand = d / f"{bname}{ext}"
+                if cand.is_file():
+                    return str(cand.resolve())
+    return None
+
+
+def build_takeover_argv(agent_id: str, cli_exe: str, session_id: str) -> List[str]:
+    aid = (agent_id or "").lower().strip()
+    if aid == "opencode":
+        return [cli_exe, "-s", session_id]
+    if aid == "kimi-code":
+        return [cli_exe, "--session", session_id]
+    return [cli_exe, "--resume", session_id]
+
+
+def open_cli_session_in_terminal(agent_id: str, session_id: str, workdir: str = "") -> Dict[str, Any]:
+    """Pop open an interactive OS terminal resuming `session_id` in `agent_id`'s native CLI TUI."""
+    aid = (agent_id or "").lower().strip()
+    if aid == "codex":
+        cli_exe = get_config().get("codex_exe")
+    else:
+        cli_exe = find_agent_cli(aid)
+    if not cli_exe or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", session_id):
+        raise RuntimeError(f"未找到 `{aid}` 的可执行 CLI 或有效的 session_id。")
+
+    if workdir:
+        try:
+            Path(workdir).mkdir(parents=True, exist_ok=True)
+            wdir = workdir
+        except OSError:
+            wdir = str(resolve_safe_workspace_dir("MeshBridge", aid))
+    else:
+        wdir = str(resolve_safe_workspace_dir("MeshBridge", aid))
+
+    argv = [cli_exe, "resume", session_id] if aid == "codex" else build_takeover_argv(aid, cli_exe, session_id)
+
+    if os.name == "nt":
+        if Path(cli_exe).suffix.lower() in (".cmd", ".bat"):
+            raise ValueError("请配置原生 CLI 可执行文件以接管会话")
+        new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        subprocess.Popen(
+            argv,
+            cwd=wdir,
+            creationflags=new_console,
+        )
+    elif sys.platform == "darwin":
+        command = f"cd {shlex.quote(wdir)} && {shlex.join(argv)}"
+        osa = 'on run argv\ntell application "Terminal" to do script (item 1 of argv)\nend run'
+        subprocess.Popen(["osascript", "-e", osa, command])
+    else:
+        for term in ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm"):
+            if shutil.which(term):
+                flag = "--" if term == "gnome-terminal" else "-e"
+                subprocess.Popen([term, flag, *argv], cwd=wdir)
+                break
+        else:
+            raise RuntimeError("未找到可用的终端")
+    return {"ok": True, "agent_id": aid, "session_id": session_id, "workdir": wdir}
+
+
+class StreamAccumulator:
+    """Normalizes heterogeneous NDJSON `stream-json` events across Claude, OpenCode, Gemini, Qwen, Cursor, Kimi."""
+
+    def __init__(self, initial_session_id: Optional[str] = None) -> None:
+        self.session_id: Optional[str] = initial_session_id
+        self.partial_text: str = ""
+        self.final_result: Optional[str] = None
+        self.phase: str = "thinking"
+        self.status_note: str = "已唤醒 CLI 引擎，正在建立流式会话…"
+        self.error_text: Optional[str] = None
+        self._saw_delta: bool = False
+        self._plain_lines: List[str] = []
+
+    def feed_line(self, raw_line: str) -> bool:
+        """Feed one stdout line. Returns True if visible state changed."""
+        stripped = raw_line.strip()
+        if not stripped:
+            return False
+
+        if not stripped.startswith("{"):
+            self._plain_lines.append(raw_line.rstrip("\r\n"))
+            self.partial_text = "\n".join(self._plain_lines).strip()
+            self.phase = "streaming"
+            self.status_note = f"正在实时流式输出 ({len(self.partial_text)} 字)…"
+            return True
+
+        try:
+            evt = json.loads(stripped)
+        except json.JSONDecodeError:
+            self._plain_lines.append(raw_line.rstrip("\r\n"))
+            self.partial_text = "\n".join(self._plain_lines).strip()
+            self.phase = "streaming"
+            return True
+
+        if not isinstance(evt, dict):
+            return False
+
+        # 1. Capture native session ID across schemas (`session_id`, `sessionId`, `sessionID`, `chatId`, `thread_id`)
+        for skey in ("session_id", "sessionId", "sessionID", "chat_id", "chatId", "thread_id"):
+            sval = evt.get(skey)
+            if isinstance(sval, str) and sval.strip():
+                self.session_id = sval.strip()
+
+        etype = str(evt.get("type") or "")
+
+        # 2. Claude Code / Cursor `--include-partial-messages` token delta (`stream_event`)
+        if etype == "stream_event":
+            inner = evt.get("event") or {}
+            itype = inner.get("type")
+            if itype == "content_block_delta":
+                delta = inner.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta" and isinstance(delta.get("text"), str):
+                    self._saw_delta = True
+                    self.partial_text += delta["text"]
+                    self.phase = "streaming"
+                    self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                    return True
+                if dtype == "thinking_delta":
+                    self.phase = "thinking"
+                    self.status_note = "正在深度推演思考 (Thinking)…"
+                    return True
+            elif itype == "content_block_start":
+                cblock = inner.get("content_block") or {}
+                if cblock.get("type") == "tool_use":
+                    tname = cblock.get("name") or "tool"
+                    self.phase = "tool_use"
+                    self.status_note = f"正在调用工具 `{tname}`…"
+                    return True
+            return False
+
+        # 3. OpenCode `run --format json` events (`type == "text"`, `part.text`)
+        if etype == "text":
+            part = evt.get("part")
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                txt = part["text"]
+                self._saw_delta = True
+                self.partial_text += txt
+                self.phase = "streaming"
+                self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                return True
+            if isinstance(evt.get("text"), str):
+                self._saw_delta = True
+                self.partial_text += evt["text"]
+                self.phase = "streaming"
+                self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                return True
+
+        if etype == "tool_use":
+            part = evt.get("part") or {}
+            tname = part.get("tool") or evt.get("name") or "tool"
+            self.phase = "tool_use"
+            self.status_note = f"正在调用工具 `{tname}`…"
+            return True
+
+        # 4. Gemini CLI / Qwen Code `stream-json` (`{"type": "message", "role": "assistant", "content": "...", "delta": true}`)
+        if etype == "message":
+            role = evt.get("role")
+            content = evt.get("content")
+            if role == "assistant" and isinstance(content, str):
+                if evt.get("delta"):
+                    self._saw_delta = True
+                    self.partial_text += content
+                elif not self._saw_delta or len(content) >= len(self.partial_text):
+                    self.partial_text = content
+                self.phase = "streaming"
+                self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                return True
+
+        # 5. Claude Code / Cursor full `assistant` message snapshot
+        if etype == "assistant":
+            msg_obj = evt.get("message") if isinstance(evt.get("message"), dict) else evt
+            blocks = msg_obj.get("content")
+            if isinstance(blocks, list):
+                texts: List[str] = []
+                tool_names: List[str] = []
+                for b in blocks:
+                    if isinstance(b, dict):
+                        if b.get("type") == "text" and isinstance(b.get("text"), str):
+                            texts.append(b["text"])
+                        elif b.get("type") == "tool_use" and b.get("name"):
+                            tool_names.append(str(b["name"]))
+                joined = "".join(texts).strip()
+                if joined and (not self._saw_delta or len(joined) >= len(self.partial_text)):
+                    self.partial_text = joined
+                    self.phase = "streaming"
+                    self.status_note = f"正在流式同步输出 ({len(self.partial_text)} 字)…"
+                    return True
+                if tool_names:
+                    self.phase = "tool_use"
+                    self.status_note = f"正在执行工具 `{tool_names[-1]}`…"
+                    return True
+            elif isinstance(blocks, str) and blocks.strip():
+                if not self._saw_delta or len(blocks) >= len(self.partial_text):
+                    self.partial_text = blocks
+                    self.phase = "streaming"
+                    return True
+
+        # 6. Terminal `result` / `final` / `error` events
+        if etype in ("result", "final"):
+            res_txt = evt.get("result") or evt.get("text") or evt.get("response")
+            if isinstance(res_txt, str) and res_txt.strip():
+                self.final_result = res_txt.strip()
+                self.partial_text = self.final_result
+            if evt.get("is_error") or evt.get("status") == "error":
+                err = evt.get("error") or evt.get("result") or "CLI returned error"
+                self.error_text = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
+            return True
+
+        if etype == "error":
+            err = evt.get("error") or evt.get("message") or evt
+            self.error_text = json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err)
+            return True
+
+        return False
+
+    def best_answer(self) -> str:
+        return (self.final_result or self.partial_text or "").strip()
+
+
+def _wrap_windows_cmd_shim(argv: List[str]) -> List[str]:
+    if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/d", "/c", *argv]
+    return argv
+
+
+def build_cli_stream_command(
+    agent_id: str,
+    cli_exe: str,
+    *,
+    existing_session_id: Optional[str],
+    permission_mode: str,
+    writable_roots: List[str],
+) -> Tuple[List[str], Optional[str]]:
+    """Build `(argv, preassigned_session_id)` expecting the prompt on UTF-8 `stdin`."""
+    aid = (agent_id or "").lower().strip()
+    is_write = permission_mode == "workspace-write" and bool(writable_roots)
+    add_dir_flags: List[str] = []
+    if is_write:
+        for wp in writable_roots:
+            p = Path(wp).resolve()
+            target_dir = p if p.is_dir() else p.parent
+            add_dir_flags.extend(["--add-dir", str(target_dir)])
+
+    if aid == "claude-code":
+        perm_flag = "acceptEdits" if is_write else "plan"
+        read_only_tools = [] if is_write else ["--tools", "Read,Glob,Grep", "--strict-mcp-config"]
+        if existing_session_id:
+            argv = [
+                cli_exe,
+                "-p",
+                "--verbose",
+                "--output-format",
+                "stream-json",
+                "--include-partial-messages",
+                "--permission-mode",
+                perm_flag,
+                *read_only_tools,
+                "--resume",
+                existing_session_id,
+                *add_dir_flags,
+            ]
+            return _wrap_windows_cmd_shim(argv), existing_session_id
+        fresh_uuid = str(uuid.uuid4())
+        argv = [
+            cli_exe,
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--permission-mode",
+            perm_flag,
+            *read_only_tools,
+            "--session-id",
+            fresh_uuid,
+            *add_dir_flags,
+        ]
+        return _wrap_windows_cmd_shim(argv), fresh_uuid
+
+    if aid == "opencode":
+        argv = [cli_exe, "run", "--format", "json"]
+        if existing_session_id:
+            argv.extend(["--session", existing_session_id])
+        return _wrap_windows_cmd_shim(argv), existing_session_id
+
+    if aid in ("gemini-cli", "qwen-code"):
+        argv = [cli_exe, "--output-format", "stream-json"]
+        if existing_session_id:
+            argv.extend(["--resume", existing_session_id])
+        if is_write:
+            argv.extend(["--approval-mode", "auto_edit"])
+        argv.extend(["-p", " "])
+        return _wrap_windows_cmd_shim(argv), existing_session_id
+
+    if aid == "cursor":
+        argv = [cli_exe, "-p", "--output-format", "stream-json"]
+        if existing_session_id:
+            argv.extend(["--resume", existing_session_id])
+        if is_write:
+            argv.append("--force")
+        return _wrap_windows_cmd_shim(argv), existing_session_id
+
+    if aid == "kimi-code":
+        argv = [cli_exe, "--print", "--output-format", "stream-json"]
+        if existing_session_id:
+            argv.extend(["--session", existing_session_id])
+        if is_write:
+            argv.append("--yolo")
+        return _wrap_windows_cmd_shim(argv), existing_session_id
+
+    if aid == "codebuddy":
+        argv = [cli_exe, "-p", "--output-format", "stream-json"]
+        if existing_session_id:
+            argv.extend(["--resume", existing_session_id])
+        return _wrap_windows_cmd_shim(argv), existing_session_id
+
+    raise ValueError(f"Agent '{agent_id}' is not registered in CLI_STREAM_BINARIES.")
+
+
+def execute_cli_streaming_turn(
+    *,
+    agent_id: str,
+    cli_exe: str,
+    prompt_text: str,
+    cwd: Path,
+    existing_session_id: Optional[str] = None,
+    permission_mode: str = "read-only",
+    writable_roots: Optional[List[str]] = None,
+    timeout_sec: int = 300,
+    hop_depth: int = 1,
+    thread_id: str = "",
+    db_path: str = "",
+    on_progress: Optional[Callable[[StreamAccumulator], None]] = None,
+) -> Dict[str, Any]:
+    """Execute one non-interactive streaming CLI turn and emit real-time incremental updates."""
+    try:
+        cwd.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cwd = resolve_safe_workspace_dir("MeshBridge", agent_id)
+
+    argv, pre_sid = build_cli_stream_command(
+        agent_id,
+        cli_exe,
+        existing_session_id=existing_session_id,
+        permission_mode=permission_mode,
+        writable_roots=writable_roots or [],
+    )
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["AI_BRIDGE_HOP_DEPTH"] = str(hop_depth)
+    if thread_id:
+        env["AI_BRIDGE_THREAD_ID"] = thread_id
+    if db_path:
+        env["AI_BRIDGE_DB"] = db_path
+    # Prevent nested-session rejection if the Command Center was launched from inside a Claude Code terminal
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    acc = StreamAccumulator(initial_session_id=pre_sid)
+    if on_progress:
+        on_progress(acc)
+
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd),
+        env=env,
+        creationflags=no_win,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    try:
+        proc.stdin.write(prompt_text.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    stderr_chunks: List[str] = []
+
+    def _drain_stderr() -> None:
+        try:
+            raw_err = proc.stderr.read().decode("utf-8", errors="replace")
+            if raw_err:
+                stderr_chunks.append(raw_err)
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    started = time.time()
+    last_emit = 0.0
+    timed_out = False
+
+    def _watchdog() -> None:
+        nonlocal timed_out
+        while proc.poll() is None:
+            if time.time() - started > timeout_sec:
+                timed_out = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return
+            time.sleep(0.5)
+
+    wd_thread = threading.Thread(target=_watchdog, daemon=True)
+    wd_thread.start()
+
+    while True:
+        raw_bytes = proc.stdout.readline()
+        if not raw_bytes:
+            break
+        line = raw_bytes.decode("utf-8", errors="replace")
+        changed = acc.feed_line(line)
+        now = time.time()
+        if changed and on_progress and (now - last_emit >= 0.18 or len(acc.partial_text) <= 40):
+            last_emit = now
+            on_progress(acc)
+
+    proc.wait(timeout=10)
+    err_thread.join(timeout=2)
+    if on_progress:
+        on_progress(acc)
+
+    stderr_text = "".join(stderr_chunks).strip()
+    if timed_out:
+        raise TimeoutError(f"{agent_id} CLI 流式响应超时（>{timeout_sec}s）。")
+
+    # If resuming a stale/deleted session ID failed immediately with zero answer, retry once with a fresh session!
+    if proc.returncode != 0 and not acc.best_answer() and existing_session_id:
+        return execute_cli_streaming_turn(
+            agent_id=agent_id,
+            cli_exe=cli_exe,
+            prompt_text=prompt_text,
+            cwd=cwd,
+            existing_session_id=None,
+            permission_mode=permission_mode,
+            writable_roots=writable_roots,
+            timeout_sec=timeout_sec,
+            hop_depth=hop_depth,
+            thread_id=thread_id,
+            db_path=db_path,
+            on_progress=on_progress,
+        )
+
+    return {
+        "session_id": acc.session_id,
+        "answer_text": acc.best_answer(),
+        "returncode": proc.returncode,
+        "error": acc.error_text or (stderr_text[-1200:] if proc.returncode != 0 else None),
+        "cwd": str(cwd),
+    }
+
+
+class UniversalCliStreamBridge:
+    """Background daemon inside Command Center that auto-dispatches & live-streams all enabled CLI agents."""
+
+    def __init__(self, db_path: str, poll_interval_sec: float = 1.2) -> None:
+        self.db_path = db_path
+        self.poll_interval_sec = poll_interval_sec
+        self._enabled = True
+        self._inflight_msg_ids: Set[str] = set()
+        self._agent_locks: Dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._loop, name="universal-cli-stream-bridge", daemon=True)
+        self._thread.start()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, flag: bool) -> bool:
+        self._enabled = bool(flag)
+        return self._enabled
+
+    def shutdown(self) -> None:
+        self._enabled = False
+
+    def _lock_for(self, agent_id: str, thread_id: str) -> threading.Lock:
+        key = f"{agent_id}:{thread_id}"
+        with self._lock:
+            lk = self._agent_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._agent_locks[key] = lk
+            return lk
+
+    def active_cli_agents(self, bus: BridgeBus, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+        """Return `{agent_id: cli_exe}` for all enabled Mesh agents that have a detected CLI streamer."""
+        eff_cfg = cfg or get_config()
+        out: Dict[str, str] = {}
+        for aid in bus.registered_agent_ids():
+            if aid == "claude-code" and agent_auto_sync_enabled(aid, eff_cfg.get("overrides")):
+                exe = find_agent_cli(aid, eff_cfg)
+                if exe:
+                    out[aid] = exe
+        return out
+
+    def _resolve_charter_permissions(self, bus: BridgeBus, agent_id: str, msg: Dict[str, Any]) -> Tuple[str, List[str], Path]:
+        tid = msg["thread_id"]
+        perm_mode = "read-only"
+        write_roots: List[str] = []
+        mission = bus.get_mission_by_thread(tid)
+        workdir_str = ""
+        if mission:
+            workdir_str = str((mission.get("brief") or {}).get("workdir") or "").strip()
+            if mission.get("status") == "executing" and mission.get("charter"):
+                for mem in mission["charter"].get("members") or []:
+                    if mem.get("agent") == agent_id and mem.get("allowed_write_paths"):
+                        perm_mode = "workspace-write"
+                        write_roots = list(mem["allowed_write_paths"])
+                        break
+        ps = bus.get_peer_session(tid, agent_id)
+        if ps and ps.get("workdir") and Path(ps["workdir"]).is_dir():
+            cwd = Path(ps["workdir"])
+        elif workdir_str and Path(workdir_str).is_dir():
+            cwd = Path(workdir_str)
+        elif write_roots:
+            first_wp = Path(write_roots[0]).resolve()
+            cwd = first_wp if first_wp.is_dir() else first_wp.parent
+        else:
+            cwd = resolve_safe_workspace_dir("MeshBridge", agent_id)
+        return perm_mode, write_roots, cwd
+
+    def _run_message_turn(self, agent_id: str, cli_exe: str, msg: Dict[str, Any], claim_id: str) -> None:
+        from bridge_missions import collect_phase_messages
+
+        tid = msg["thread_id"]
+        mid = msg["message_id"]
+        turn_lock = self._lock_for(agent_id, tid)
+        with turn_lock:
+            bus = BridgeBus(db_path=self.db_path)
+            try:
+                perm_mode, write_roots, cwd = self._resolve_charter_permissions(bus, agent_id, msg)
+                ps = bus.get_peer_session(tid, agent_id)
+                existing_sid = ps["native_session_id"] if ps else None
+
+                header = (
+                    f"[来自总控制台 / {msg['sender']} → {agent_id} | thread={tid} | msg={mid} | kind={msg['kind']}]\n"
+                    + (f"主题：{msg['subject']}\n" if msg.get("subject") else "")
+                    + f"（当前沙箱权限：{perm_mode}；你的输出正在实时流式同步至总控制台，请直接输出完整分析/回复，无需额外调用 bridge_reply；严禁读取或输出任何密钥凭据。）\n\n"
+                )
+                full_prompt = header + (msg.get("body") or "")
+                bound_sid_holder: List[Optional[str]] = [existing_sid]
+
+                def _on_prog(acc: StreamAccumulator) -> None:
+                    if acc.session_id and acc.session_id != bound_sid_holder[0]:
+                        bound_sid_holder[0] = acc.session_id
+                        bus.set_peer_session(tid, agent_id, acc.session_id, str(cwd))
+                    bus.upsert_live_stream(
+                        tid,
+                        agent_id,
+                        body=acc.partial_text,
+                        mode="replace",
+                        phase=acc.phase,
+                        status_note=acc.status_note,
+                        in_reply_to=mid,
+                    )
+
+                hop = min(int(msg.get("hop_depth") or 0) + 1, int(get_config()["max_hops"]))
+                if agent_id != "claude-code" or perm_mode != "read-only":
+                    raise ValueError("此 CLI 适配器无法验证所需权限，请在原生客户端手动接管")
+                res = execute_cli_streaming_turn(
+                    agent_id=agent_id,
+                    cli_exe=cli_exe,
+                    prompt_text=full_prompt,
+                    cwd=cwd,
+                    existing_session_id=existing_sid,
+                    permission_mode=perm_mode,
+                    writable_roots=write_roots,
+                    timeout_sec=300,
+                    hop_depth=hop,
+                    thread_id=tid,
+                    db_path=self.db_path,
+                    on_progress=_on_prog,
+                )
+
+                final_sid = res.get("session_id") or bound_sid_holder[0]
+                if final_sid:
+                    bus.set_peer_session(tid, agent_id, final_sid, str(cwd))
+
+                # Deduplicate in case the CLI agent ALSO called MCP `bridge_reply` during its turn
+                existing_rep = bus.find_reply(mid)
+                if not (existing_rep and existing_rep.get("sender") == agent_id):
+                    ans = (res.get("answer_text") or "").strip()
+                    rcpt = msg["sender"] if msg["sender"] != agent_id else "user"
+                    if ans and res.get("returncode") == 0 and not res.get("error"):
+                        bus.send_message(
+                            sender=agent_id,
+                            recipient=rcpt,
+                            kind="reply",
+                            in_reply_to=mid,
+                            subject=f"[{agent_id} 实时流式回复]",
+                            body=ans,
+                            thread_id=tid,
+                            authorization_source=f"Live {agent_id} CLI stream bridge reply",
+                            hop_depth=hop,
+                            allow_duplicate=True,
+                        )
+                    else:
+                        bus.fail_delivery(agent_id, mid, claim_id, res.get("error") or "CLI 轮次未返回结果")
+                bus.clear_live_stream(tid, agent_id)
+                mission = bus.get_mission_by_thread(tid)
+                if mission:
+                    collect_phase_messages(bus, mission)
+            except Exception as exc:
+                bus.clear_live_stream(tid, agent_id)
+                bus.fail_delivery(agent_id, mid, claim_id, f"CLI 流式桥接执行失败：{exc}")
+            finally:
+                bus.confirm_delivery(agent_id, mid, claim_id)
+                bus.release_delivery(mid, claim_id)
+                with self._lock:
+                    self._inflight_msg_ids.discard(mid)
+
+    def poll_once(self, bus: BridgeBus) -> None:
+        cli_map = self.active_cli_agents(bus)
+        for aid, cli_exe in cli_map.items():
+            bus.touch_presence(aid, status="listening", note=f"cli-stream:{Path(cli_exe).name}")
+            direct = bus.fetch_inbox(aid, unread_only=True, mark_read=False, limit=6, direct_only=True)
+            for msg in direct:
+                if not self.enabled or not agent_auto_sync_enabled(aid):
+                    break
+                mid = msg["message_id"]
+                with self._lock:
+                    if mid in self._inflight_msg_ids:
+                        continue
+                    claim_id = bus.claim_delivery(aid, mid)
+                    if not claim_id:
+                        continue
+                    self._inflight_msg_ids.add(mid)
+                t = threading.Thread(
+                    target=self._run_message_turn,
+                    args=(aid, cli_exe, msg, claim_id),
+                    name=f"cli-stream-{aid}-{mid[-6:]}",
+                    daemon=True,
+                )
+                t.start()
+
+    def _loop(self) -> None:
+        bus = BridgeBus(db_path=self.db_path)
+        while True:
+            if self._enabled:
+                try:
+                    self.poll_once(bus)
+                except Exception:
+                    pass
+            time.sleep(self.poll_interval_sec)

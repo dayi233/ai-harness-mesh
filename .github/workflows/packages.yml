@@ -1,0 +1,40 @@
+name: Build public test packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      AI_BRIDGE_STATE_DIR: ${{ github.workspace }}/build/isolated-state
+      AI_BRIDGE_WORKSPACE_DIR: ${{ github.workspace }}/build/isolated-work
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install pyinstaller==6.22.3 websocket-client==1.8.0
+      - run: node --check dsh-plugin-harness-bridge/lib/index.js
+      - run: python -m unittest discover -s tests -v
+      - run: python tests/verify_bridge.py
+      - run: python tests/verify_release.py
+      - run: python tests/acceptance_stress.py --rounds 20 --concurrency 5
+      - run: python build_exe.py
+      - run: python package_release.py
+      - run: python tests/check_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesh-test-packages
+          if-no-files-found: error
+          path: |
+            dist/ai-harness-mesh-*.zip
+            dist/SHA256SUMS.txt

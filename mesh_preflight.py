@@ -1,0 +1,164 @@
+"""Read-only checks of local Mesh plugin registrations, independent of host uptime."""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from mesh_cordis_config import normalize_markers, unfold_quoted
+from bridge_config import APP_VERSION, ROOT, discover_dsh_profiles, is_dsh_ui_profile
+
+
+def _result(status, detail):
+    return {"status": status, "detail": detail}
+
+
+def _json(file):
+    data = json.loads(file.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid manifest")
+    return data
+
+
+def _launch(command, args, mode, db_path, agent=""):
+    """Allow a Python or packaged registration rooted in this installation."""
+    if not isinstance(command, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return "启动配置不完整"
+    exe = Path(command)
+    script = "bridge_mcp.py" if mode == "mcp" else "agy_sidebar_bridge.py"
+    if args[:1] == ["--" + mode]:
+        if exe.parent != ROOT:
+            return "启动路径指向其他安装目录"
+    elif len(args) >= 3 and args[:2] == ["-X", "utf8"]:
+        if Path(args[2]) != ROOT / script:
+            return "脚本路径指向其他安装目录"
+        if not (ROOT / script).is_file():
+            return "启动脚本缺失"
+    else:
+        return "启动方式与本版不符"
+    if not exe.is_absolute() or not exe.is_file():
+        return "启动程序缺失"
+    if agent and ("--agent" not in args or args[args.index("--agent")+1:args.index("--agent")+2] != [agent]):
+        return "接收方与当前客户端不一致"
+    if mode == "mcp" and db_path:
+        if "--db" not in args or args.index("--db") + 1 >= len(args) or Path(args[args.index("--db")+1]) != Path(db_path):
+            return "数据库位置不一致"
+    return ""
+
+
+def _antigravity(cfg):
+    root = Path(cfg["agy_config_dir"]) / "plugins" / "ai-harness-bridge"
+    if not root.is_dir():
+        return _result("missing", "未找到 Mesh 插件")
+    manifest = root / "plugin.json"
+    sidecar = root / "sidecars" / "mesh-listener" / "sidecar.json"
+    mcp = root / "mcp_config.json"
+    if not all(path.is_file() for path in (manifest, sidecar, mcp)):
+        return _result("warning", "插件文件不完整，请重新挂载后重启")
+    issues = []
+    for mode, row in (("agy-sidebar", _json(sidecar)), ("mcp", _json(mcp)["mcpServers"]["bridge"])):
+        issue = _launch(row.get("command"), row.get("args"), mode, cfg.get("db_path"),
+                        "antigravity" if mode == "mcp" else "")
+        if issue:
+            issues.append(("监听器" if mode == "agy-sidebar" else "MCP") + issue)
+    if _json(manifest).get("version") != APP_VERSION:
+        issues.append("插件版本不一致")
+    if issues:
+        return _result("warning", "、".join(issues) + "，请重新挂载后重启")
+    return _result("ok", "监听器、MCP 路径与插件版本匹配")
+
+
+def _codex(cfg):
+    from setup_bridge import _codex_registration
+
+    file = Path(cfg["codex_home"]) / "config.toml"
+    if not file.is_file():
+        return _result("missing", "未找到 Codex 用户配置")
+    reg = _codex_registration(file.read_text(encoding="utf-8-sig"))
+    if not reg:
+        return _result("missing", "未找到 Mesh 的 MCP 注册")
+    from setup_bridge import _registered_launch
+    command, args = _registered_launch(reg, "codex")
+    issue = _launch(command, args, "mcp", cfg.get("db_path"), "codex")
+    if issue:
+        return _result("warning", "MCP " + issue + "，请更新后重启")
+    return _result("ok", "MCP 路径与数据库匹配")
+
+
+def _block(text, key):
+    begin = "# --- BEGIN mesh-v1-cordis-" + key + " ---"
+    end = "# --- END mesh-v1-cordis-" + key + " ---"
+    if text.count(begin) != 1 or text.count(end) != 1:
+        return ""
+    block, marker, _ = text.partition(begin)[2].partition(end)
+    return unfold_quoted(block) if marker else ""
+
+
+def _value(block, key):
+    # The installer serializes each scalar with json.dumps; avoid parsing any
+    # unrelated provider or authentication fields from the host's YAML.
+    match = re.search(r"(?m)^ +" + key + r": +(.+)$", block)
+    if not match:
+        return ""
+    value = match.group(1).strip()
+    return json.loads(value) if value.startswith('"') else value
+
+
+def _check_profile(profile, cfg):
+    file = profile / "cordis.patch.yml"
+    text = file.read_text(encoding="utf-8-sig") if file.is_file() else ""
+    text = normalize_markers(text)
+    mcp = _block(text, "mcp")
+    if not mcp:
+        if "id: mcp-harness-bridge" in text:
+            return "旧版或非标准 MCP 配置"
+        return None
+    from setup_bridge import _registered_launch
+    command, args = _registered_launch(mcp, "dsh")
+    issue = _launch(command, args, "mcp", cfg.get("db_path"), "dsh")
+    if issue:
+        return issue
+    if Path(_value(mcp, "cwd")) != ROOT:
+        return "工作目录与本版不一致"
+    if not is_dsh_ui_profile(profile):
+        return ""
+    stream = _block(text, "stream")
+    if not stream:
+        return "未发现本版管理的流式插件配置"
+    plugin = profile / "dsh-plugin-harness-bridge-v1"
+    entry = plugin / "lib" / "index.js"
+    if Path(_value(stream, "name")) != entry:
+        return "流式插件路径已变更"
+    if not entry.is_file() or not (plugin / "package.json").is_file():
+        return "流式插件文件缺失"
+    if _json(plugin / "package.json").get("version") != APP_VERSION:
+        return "流式插件版本不一致"
+    if cfg.get("console_url") and _value(stream, "consoleUrl") != cfg["console_url"]:
+        return "控制台地址与当前配置不一致"
+    return ""
+
+
+def _dsh(cfg):
+    profiles = discover_dsh_profiles(Path(cfg["dsh_home"]))
+    if not profiles:
+        return _result("missing", "未发现已初始化的 DSH 配置档")
+    results = [_check_profile(p, cfg) for p in profiles]
+    issues = sorted(set(filter(None, results)))
+    if issues:
+        return _result("warning", "、".join(issues) + "，请核对插件来源后更新并重启")
+    if None in results:
+        return _result("unknown", "部分配置档未挂载或由宿主包管理，需单独核对")
+    if not any(is_dsh_ui_profile(p) for p in profiles):
+        return _result("ok", "仅检测到无界面配置，MCP 路径匹配")
+    return _result("ok", "MCP、流式插件路径与版本匹配")
+
+
+def plugin_preflight(cfg):
+    """Return fixed, localized notices without paths, configuration values or exception text."""
+    report = {}
+    for agent, check in (("dsh", _dsh), ("antigravity", _antigravity), ("codex", _codex)):
+        try:
+            report[agent] = check(cfg)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            report[agent] = _result("unknown", "无法读取或识别插件配置，请在宿主中核对")
+    return report

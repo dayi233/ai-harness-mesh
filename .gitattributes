@@ -1,0 +1,6 @@
+# Preserve the platform-specific launcher formats in a fresh checkout.
+bridge text eol=lf
+*.sh text eol=lf
+*.cmd text eol=crlf
+# Keep the original runtime notice bytes.
+licenses/* -text
