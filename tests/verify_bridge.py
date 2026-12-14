@@ -676,10 +676,16 @@ let delivered = 0;
 let appliedPermission;
 
 let hostSelection = {{provider:"local",model:"test-model"}};
-let selectionReport;
+let initialCatalog;
+let signalModelAck;
+const modelAck = new Promise(resolve => {{ signalModelAck = resolve; }});
 const modelKey = JSON.stringify(["local","test-model"]);
 globalThis.fetch = async (url, opts) => {{
-  if (url.endsWith("/models")) selectionReport=JSON.parse(opts.body);
+  if (url.endsWith("/models")) {{
+    const report = JSON.parse(opts.body);
+    initialCatalog ??= report;
+    if (report.ack === "pick") signalModelAck(report);
+  }}
   const isPoll = url.endsWith("/poll");
   if (isPoll) pollFetches += 1;
   return {{
@@ -737,7 +743,16 @@ const ctx = new Proxy({{
 }});
 
 apply(ctx, {{ consoleUrl: "http://127.0.0.1:19999", pollIntervalMs: 800, stateDir: {json.dumps(str(tmp_dir))}, defaultCwd: {json.dumps(str(tmp_dir / "dsh_ws"))} }});
-await new Promise((r) => setTimeout(r, 120));
+// The second poll runs after the first batch and its outbox writes. Wait for
+// that poll's model acknowledgement, even on a busy Windows runner.
+let timeout;
+const selectionReport = await Promise.race([
+  modelAck,
+  new Promise((_, reject) => {{
+    timeout = setTimeout(() => reject(new Error("Timed out waiting for the second Cordis poll")), 8000);
+  }}),
+]).finally(() => clearTimeout(timeout));
+assert.ok(pollFetches >= 2);
 assert.strictEqual(disposeUsed, false, "Must NOT use ctx.on('dispose') in Cordis 4");
 assert.strictEqual(getAgentsCalled, false, "Must use ctx.agents instead of ctx.get('agents')");
 assert.strictEqual(typeof effectTeardown, "function", "Must register ctx.effect teardown");
@@ -745,8 +760,8 @@ assert.strictEqual(createCount, 1, "Expected 1 session creation on active Fiber"
 assert.strictEqual(delivered, 1, "A second message in the same DSH thread must wait for the first turn");
 assert.strictEqual(appliedPermission, "read-only");
 
+assert.deepStrictEqual(initialCatalog.models[0].levels,["deep"]);
 assert.deepStrictEqual(selectionReport.models[0].levels,["deep"]);
-await new Promise(r=>setTimeout(r,850));
 assert.strictEqual(hostSelection.reasoningEffort,"deep");
 assert.strictEqual(selectionReport.ack,"pick");
 assert.strictEqual(selectionReport.current.effort,"deep");
