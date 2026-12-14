@@ -14,7 +14,9 @@ class Preflight(unittest.TestCase):
     def setUp(self):
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.root = Path(work.name) / "测试目录 with spaces"
+        # Match get_config(), which expands Windows short paths before installation.
+        # On hosted Windows runners TEMP may contain an 8.3 profile name.
+        self.root = Path(work.name).resolve() / "测试目录 with spaces"
         self.cfg = {"python_exe": sys.executable, "db_path": str(self.root / "test.db"),
                     "dsh_home": str(self.root / "dsh"), "agy_config_dir": str(self.root / "agy"),
                     "console_url": "http://127.0.0.1:43210"}
@@ -95,6 +97,12 @@ class Preflight(unittest.TestCase):
         before = file.read_bytes()
         self.check("dsh", "ok")
         self.assertEqual(before, file.read_bytes())
+        stale = before.replace(b"/lib/index.js", b"/lib/old.js")
+        self.assertNotEqual(stale, before)
+        file.write_bytes(stale)
+        self.check("dsh", "warning")
+        self.assertIn("流式插件路径已变更", plugin_preflight(self.cfg)["dsh"]["detail"])
+        file.write_bytes(before)
         manifest = self.profile / "dsh-plugin-harness-bridge-v1/package.json"
         manifest.write_text('{"version":"0.1"}')
         self.check("dsh", "warning")
