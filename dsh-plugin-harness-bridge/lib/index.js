@@ -29,6 +29,7 @@ function extractTextBlocks(content) {
 
 function buildUserMessage(text) {
   return {
+    id: randomUUID(),
     role: "user",
     content: [{ type: "text", text }],
     timestamp: Date.now(),
@@ -149,7 +150,11 @@ export function apply(ctx, rawConfig = {}) {
       const optSpread = agentOptions ? { agentOptions } : {};
       const setup = (agentCtx) => {
         if (installModelSelectionFn) {
-          installModelSelectionFn(agentCtx, { current: agentOptions, assembled: undefined });
+          if (installModelSelectionFn.length >= 2) {
+            installModelSelectionFn(agentCtx, { current: agentOptions, assembled: undefined });
+          } else {
+            installModelSelectionFn(agentCtx);
+          }
         }
       };
       if (existingSessionId) {

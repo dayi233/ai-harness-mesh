@@ -711,7 +711,13 @@ const ctx = new Proxy({{
       assert.ok(active, "cannot create effect on inactive context");
       assert.deepStrictEqual(options.agentOptions, {{ provider: "local", model: "test-model" }});
       createCount += 1;
-      return {{ agent: {{ id: "s1", session: {{ id: "s1" }}, followup: () => {{ delivered += 1; }} }} }};
+      return {{ agent: {{ id: "s1", session: {{ id: "s1" }}, followup: (msg) => {{
+        assert.ok(msg && typeof msg.id === "string" && msg.id.length > 0, "DSH 0.3+ user/message requires non-empty string id");
+        assert.strictEqual(msg.role, "user", "followup message must have role 'user'");
+        assert.strictEqual(msg.source?.kind, "user", "followup message must have source.kind 'user'");
+        assert.ok(Array.isArray(msg.content) && msg.content.length > 0, "followup message must have content array");
+        delivered += 1;
+      }} }} }};
     }},
     resume: async () => {{ throw new Error("not found"); }},
   }},
