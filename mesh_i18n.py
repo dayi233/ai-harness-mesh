@@ -859,6 +859,19 @@ ENGLISH = {
     "客户端正在处理请求，后续消息将进入收件箱排队": "Client is busy; follow-up messages will queue.",
     "后台正在执行其他请求，新任务将排队处理": "Headless runner is busy; new tasks will queue.",
     "正在处理其他请求（人工收件模式）": "Busy (manual pickup mode).",
+    "宿主当前上报": "Host reported",
+    "按编号查询进度 (Job / Message ID)": "Track by Job or Message ID",
+    "查询": "Lookup",
+    "核对恢复状态": "Check recovery",
+    "未找到对应编号": "ID not found",
+    "请输入 job_id 或 message_id": "Enter a job_id or message_id",
+    "已核对当前任务恢复状态": "Recovery state refreshed",
+    "核对恢复状态失败": "Could not inspect recovery state",
+    "已停止后续派发；已在宿主客户端开始的推理不会被强制中断，仍可能继续生成并计费。": "Further dispatch stopped. Work already running in the host will not be force-killed and may still incur usage.",
+    "该作业执行状态不明，请先核对原客户端后再确认重试": "Execution state is ambiguous. Check the native client before confirming retry.",
+    "任务未挂载目录，无法执行目录实写核验": "No mounted folders on this mission to verify writes.",
+    "只读核验目录必须属于本任务已挂载的目录范围": "Read-only verification paths must belong to this mission's mounts.",
+    "任务章程未授权可写目录，无法执行实写核验": "No writable directories are granted in the charter.",
 }
 
 # Keep labels inert inside the single, offline HTML response.

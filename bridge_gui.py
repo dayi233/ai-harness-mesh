@@ -28,7 +28,7 @@ import mesh_directives
 import mesh_native
 from mesh_controls import CONTROLS
 from mesh_i18n import UI_SCRIPT
-from mesh_workspace import normalize_mounts
+from mesh_workspace import normalize_mounts, validate_write_paths
 from mesh_workspace_ui import WORKSPACE_UI, pick_folder
 from mesh_preflight import plugin_preflight
 from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
@@ -1187,6 +1187,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="composer-dock hidden" id="composerDock">
           <div class="composer-capsule">
             <div id="meshChips" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+            <div id="composerReadiness" hidden style="margin-bottom:6px;padding:6px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.28);font-size:11.5px;color:var(--warn)"></div>
             <textarea class="composer-textarea" id="composerInput" rows="2" placeholder="以指挥官身份向当前会话成员下达指令…（Enter 发送，Shift + Enter 换行）"></textarea>
             <div id="runtimeComposer" hidden></div>
             <div class="composer-footer">
@@ -1291,7 +1292,10 @@ const S = {
   newAgent: { id: "", name: "", color: "#f97316", transport: "mcp_stdio", role: null },
   createdAgentResult: null,
   charterDraftByMission: {},
-  diffCacheByMission: {}
+  diffCacheByMission: {},
+  trackQuery: "",
+  trackResult: null,
+  recoveryReport: null
 };
 
 let overviewData = {
@@ -2301,7 +2305,10 @@ function renderAgentHubView() {
 
     var liveBadge = "";
     if (d.connected) {
-      if (agentSyncListening(d.agent_id)) {
+      var rBadge = readinessBadge(d.agent_id);
+      if (rBadge) {
+        liveBadge = rBadge;
+      } else if (agentSyncListening(d.agent_id)) {
         liveBadge = '<span style="font-size:11px;color:var(--ok)">' + uiLabel("近期监听在线") + '</span>';
       } else if (sync?.listening) {
         liveBadge = '<span style="font-size:11px;color:var(--warn)">' + uiLabel("等待客户端监听") + '</span>';
@@ -2902,9 +2909,46 @@ function renderSettingsDrawer() {
       '</div>';
     }).join("") : '<div class="kv-item" style="color:var(--text-3)">' + uiLabel("当前会话暂无调用回执") + '</div>';
 
+    var trackResHTML = "";
+    if (S.trackResult) {
+      if (!S.trackResult.ok) {
+        trackResHTML = '<div class="kv-item" style="color:var(--danger);font-size:11.5px">' + esc(uiNotice(S.trackResult.error || uiLabel("未找到对应编号"))) + '</div>';
+      } else {
+        var tr = S.trackResult;
+        trackResHTML = '<div class="kv-item" style="flex-direction:column;align-items:stretch;gap:5px;font-size:11.5px">' +
+          '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
+            '<span class="pill-badge">' + uiLabel("消息 ") + esc(uiLabel(tr.message?.label || "")) + '</span>' +
+            '<span class="pill-badge">' + uiLabel("作业 ") + esc(uiLabel(tr.job?.label || "")) + '</span>' +
+            '<span class="pill-badge">' + uiLabel("成果 ") + esc(uiLabel(tr.artifact?.label || "")) + '</span>' +
+          '</div>' +
+          '<div>' + esc(uiNotice(tr.last_progress || "")) + '</div>' +
+          '<div style="color:var(--text-3)">' + esc(uiNotice(tr.recommended_action || "")) + '</div>' +
+        '</div>';
+      }
+    }
+    var recovHTML = "";
+    if (S.recoveryReport && S.recoveryReport.mission_id === S.missionId) {
+      recovHTML = (S.recoveryReport.jobs || []).map(function(rj) {
+        return '<div class="kv-item" style="flex-direction:column;align-items:stretch;gap:3px;font-size:11.5px">' +
+          '<div style="display:flex;justify-content:space-between"><strong>' + esc(actorOf(rj.agent).name) + ' · ' + esc(rj.phase) + '</strong><span class="mono">' + esc(rj.decision) + '</span></div>' +
+          '<div style="color:var(--text-3)">' + esc(uiNotice(rj.reason || "")) + '</div>' +
+        '</div>';
+      }).join("");
+    }
+
     bodyHTML =
-      '<div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">' + uiLabel("任务后台作业 (Jobs)") + '</div>' +
-        '<div class="kv-list">' + jobRows + lateNote + '</div>' +
+      '<div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">' + uiLabel("按编号查询进度 (Job / Message ID)") + '</div>' +
+        '<div style="display:flex;gap:6px;margin-bottom:6px">' +
+          '<input class="modern-input mono" style="font-size:11.5px;padding:6px 8px" data-bind="track-id" value="' + esc(S.trackQuery || "") + '" placeholder="job_... / msg_..." />' +
+          '<button class="btn sm" data-act="track-id">' + uiLabel("查询") + '</button>' +
+        '</div>' +
+        (trackResHTML ? '<div class="kv-list">' + trackResHTML + '</div>' : '') +
+      '</div>' +
+      '<div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">' +
+        '<span style="font-size:12px;font-weight:600;color:var(--text-2)">' + uiLabel("任务后台作业 (Jobs)") + '</span>' +
+        (S.mode === "mission" && S.missionId ? '<button class="micro-act" data-act="inspect-recovery">' + uiLabel("核对恢复状态") + '</button>' : '') +
+      '</div>' +
+        '<div class="kv-list">' + jobRows + lateNote + recovHTML + '</div>' +
       '</div>' +
       '<div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">' + uiLabel("审计签名回执 (SHA-256 Receipts)") + '</div>' +
         '<div class="kv-list">' + recRows + '</div>' +
@@ -2975,6 +3019,18 @@ function syncComposerBar() {
   dock.querySelector('[data-act="file-add"]').disabled=closed;
   meshId("meshChips").innerHTML=chips(key);
   syncRuntimeComposer();
+  const crEl=meshId("composerReadiness");
+  if(crEl){
+    const targetId=sel.value;
+    const rInfo=(!closed && targetId && targetId!=="broadcast")?overviewData.readiness?.[targetId]:null;
+    if(rInfo && !rInfo.can_auto_accept){
+      crEl.textContent=uiLabel("派发前接单检查：")+actorOf(targetId).name+" · "+uiLabel(rInfo.label)+" — "+uiNotice(rInfo.reason);
+      crEl.hidden=false;
+    }else{
+      crEl.hidden=true;
+      crEl.textContent="";
+    }
+  }
 }
 
 function isUserEditingMainForm() {
@@ -3210,6 +3266,8 @@ document.addEventListener("input", function(e) {
     S.newAgent[el.dataset.key] = el.value;
   } else if (b === "env") {
     ensureEnvDraft()[el.dataset.key] = el.value;
+  } else if (b === "track-id") {
+    S.trackQuery = el.value;
   } else if (b === "diff-target" && activeMissionDetail?.mission) {
     var mid = activeMissionDetail.mission.mission_id;
     var cur = S.diffCacheByMission[mid] || { target: "", res: null };
@@ -3423,6 +3481,36 @@ document.addEventListener("click", async function(e) {
         renderUI(true);
       }
       break;
+    case "track-id": {
+      const q = (S.trackQuery || "").trim();
+      if (!q) { toast(uiLabel("请输入 job_id 或 message_id"), true); break; }
+      try {
+        const resp = await fetch("/api/track?id=" + encodeURIComponent(q));
+        S.trackResult = await resp.json();
+      } catch (err) {
+        S.trackResult = { ok: false, error: String(err) };
+      }
+      lastDrawerHash = "";
+      renderUI(false);
+      break;
+    }
+    case "inspect-recovery": {
+      if (S.mode !== "mission" || !S.missionId) break;
+      try {
+        const resp = await fetch("/api/missions/" + encodeURIComponent(S.missionId) + "/recovery");
+        if (resp.ok) {
+          S.recoveryReport = await resp.json();
+          toast(uiLabel("已核对当前任务恢复状态"));
+        } else {
+          toast(uiLabel("核对恢复状态失败"), true);
+        }
+      } catch (err) {
+        toast(String(err), true);
+      }
+      lastDrawerHash = "";
+      renderUI(false);
+      break;
+    }
     case "export-diagnostics": {
       var report = await fetch("/api/diagnostics");
       if (!report.ok) { toast(uiLabel("诊断导出失败"), true); break; }
@@ -3456,7 +3544,8 @@ document.addEventListener("click", async function(e) {
         setMissionPref(mid,{auto:false});
         const outcome=await meshPost("/api/missions/"+encodeURIComponent(mid)+"/control",{action:op,job_id:val,replacement,receipt:d.receipt_id});
         delete S.charterDraftByMission[mid];
-        toast(outcome.desktop_opened===false?uiLabel("已验收，Codex 桌面未打开，可手动定位"):uiLabel("已更新任务"));
+        const stopWarn=outcome.stop_semantics?.billing_warning;
+        toast(outcome.desktop_opened===false?uiLabel("已验收，Codex 桌面未打开，可手动定位"):stopWarn?uiNotice(stopWarn):uiLabel("已更新任务"));
       }catch(e){toast(e.message,true);}
       await refresh(true);break;
     }
@@ -4140,6 +4229,13 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         )
         if in_reply_to:
             self.bus.finish_http_delivery(ag, in_reply_to)
+        if payload.get("actual_model"):
+            self.bus.record_model_trace(
+                ag,
+                thread_id=tid,
+                actual_model=str(payload.get("actual_model") or ""),
+                actual_effort=str(payload.get("actual_effort") or ""),
+            )
         m = self.bus.get_mission_by_thread(tid)
         if m:
             collect_phase_messages(self.bus, m)
@@ -4382,6 +4478,12 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 if payload.get("previous") != agy_model_status()["model"]:
                     raise ValueError("派发模型已变化，请刷新")
                 save_overrides({"agy_dispatch_model":model})
+                self.bus.record_model_trace(
+                    "antigravity",
+                    requested_model=model,
+                    next_pending_model=model,
+                    verification="dispatch_only",
+                )
                 self._send_json(agy_model_status())
                 return
             if path == "/api/agy-dispatch":
@@ -4393,10 +4495,27 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json(agy_model_status())
                 return
             if path == "/api/native-models":
-                res = mesh_native.sync(self.bus, payload["agent"], payload.get("thread"), payload.get("change"))
+                agent = payload["agent"]
+                thread = payload.get("thread")
+                change = payload.get("change")
+                res = mesh_native.sync(self.bus, agent, thread, change)
+                scope_tid = thread or ""
+                if change:
+                    cur = res.get("current") or {}
+                    stored_trace = self.bus.record_model_trace(
+                        agent,
+                        thread_id=scope_tid,
+                        requested_model=str(cur.get("model") or ""),
+                        requested_effort=str(cur.get("effort") or ""),
+                        next_pending_model=str(cur.get("model") or ""),
+                        next_pending_effort=str(cur.get("effort") or ""),
+                        verification="readback_confirmed",
+                    )
+                else:
+                    stored_trace = self.bus.get_model_trace(agent, scope_tid)
                 self._send_json(
                     enrich_native_model_result(
-                        payload["agent"], payload.get("thread"), res, written=bool(payload.get("change"))
+                        agent, thread, res, written=bool(change), stored_trace=stored_trace
                     )
                 )
                 return
@@ -4406,15 +4525,48 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 if not m:
                     self._send_json({"ok": False, "error": f"Mission '{mid}' not found"}, status=404)
                     return
-                self._send_json(
-                    verify_write_delivery(
-                        ro_roots=payload.get("ro_roots") or [],
-                        rw_roots=payload.get("rw_roots") or [],
-                        expected_files=payload.get("expected_files") or [],
-                        ro_snapshots=payload.get("ro_snapshots"),
-                        failure_text=str(payload.get("failure_text") or ""),
-                    )
+                mounts = (m.get("brief") or {}).get("mounts") or []
+                if not mounts:
+                    raise ValueError("任务未挂载目录，无法执行目录实写核验")
+                mount_paths = {str(Path(item["path"]).resolve()).lower(): str(Path(item["path"]).resolve()) for item in mounts if item.get("path")}
+                req_ro = payload.get("ro_roots")
+                if req_ro is None:
+                    ro_roots = [str(Path(item["path"]).resolve()) for item in mounts if item.get("mode") == "RO"]
+                else:
+                    ro_roots = []
+                    for item in req_ro:
+                        norm = str(Path(item).resolve())
+                        if norm.lower() not in mount_paths:
+                            raise ValueError("只读核验目录必须属于本任务已挂载的目录范围")
+                        ro_roots.append(norm)
+                charter = m.get("charter") or {}
+                all_grants = []
+                for mem in charter.get("members") or []:
+                    all_grants.extend(mem.get("allowed_write_paths") or [])
+                req_rw = payload.get("rw_roots")
+                rw_candidates = list(dict.fromkeys(all_grants)) if req_rw is None else req_rw
+                rw_roots = validate_write_paths(mounts, rw_candidates, grants=all_grants) if rw_candidates else []
+                if not rw_roots:
+                    raise ValueError("任务章程未授权可写目录，无法执行实写核验")
+                server_baseline = charter.get("ro_baseline")
+                if server_baseline:
+                    effective_ro_snap = {k: {fk: tuple(fv) for fk, fv in v.items()} for k, v in server_baseline.items()}
+                    baseline_source = "server_charter_snapshot"
+                elif payload.get("ro_snapshots"):
+                    effective_ro_snap = payload.get("ro_snapshots")
+                    baseline_source = "caller_supplied"
+                else:
+                    effective_ro_snap = None
+                    baseline_source = "none"
+                result = verify_write_delivery(
+                    ro_roots=ro_roots,
+                    rw_roots=rw_roots,
+                    expected_files=payload.get("expected_files") or [],
+                    ro_snapshots=effective_ro_snap,
+                    failure_text=str(payload.get("failure_text") or ""),
                 )
+                result["ro_baseline_source"] = baseline_source
+                self._send_json(result)
                 return
             if path == "/api/workspace/validate":
                 self._send_json({"mounts": normalize_mounts(payload.get("mounts"))})
@@ -4460,7 +4612,14 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/missions/") and path.endswith("/retry"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/retry", 1)[0]
-                self._send_json(retry_job(self.bus, mid, payload.get("job_id")))
+                self._send_json(
+                    retry_job(
+                        self.bus,
+                        mid,
+                        payload.get("job_id"),
+                        confirm_ambiguous=bool(payload.get("confirm_ambiguous", True)),
+                    )
+                )
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/propose"):

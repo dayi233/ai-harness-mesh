@@ -553,7 +553,15 @@ def _sync_conversations_once(bus: BridgeBus, store: AgyTurnStateStore, *, pendin
                         except ValueError:
                             actual = ""
                         entry["last_model"] = actual
-                        requested = entry.get("requested_model")
+                        requested = entry.get("requested_model") or ""
+                        bus.record_model_trace(
+                            "antigravity",
+                            thread_id=tid,
+                            requested_model=requested,
+                            actual_model=actual,
+                            next_pending_model=load_overrides().get("agy_dispatch_model") or "",
+                            verification="dispatch_only",
+                        )
                         label = actual or "宿主未报告模型"
                         if requested and actual and actual != requested:
                             label += f" · 与请求 {requested} 不同"

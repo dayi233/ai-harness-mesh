@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -18,8 +19,8 @@ from bridge_runners import delegate_headless_task
 from cli_stream_bridge import find_agent_cli
 from mesh_workspace import mount_context, validate_write_paths
 from mesh_directives import withdraw_pending, recipients
-from mesh_readiness import build_three_layer_status
-from mesh_recovery import classify_error, compute_job_timing, stop_semantics
+from mesh_readiness import build_three_layer_status, evaluate_agent_readiness, evaluate_all_readiness
+from mesh_recovery import classify_error, compute_job_timing, redact_diagnostic_text, snapshot_directory, stop_semantics
 
 
 def _is_auto_stream_agent(agent_id: str) -> bool:
@@ -91,8 +92,13 @@ def collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str,
         return _collect_phase_messages(bus, bus.get_mission(mission["mission_id"]))
 
 
-def recover_background_jobs(bus: BridgeBus) -> None:
-    """Only call after acquiring exclusive ownership of the console database."""
+def recover_background_jobs(bus: BridgeBus) -> Dict[str, Any]:
+    """Reconcile interrupted headless jobs and in-flight interactive jobs after restart.
+
+    Only call after acquiring exclusive ownership of the console database.
+    Never automatically re-dispatches ambiguous interactive jobs.
+    """
+    summary = {"failed_headless": 0, "reconciled_replies": 0, "reconciled_failures": 0, "ambiguous_left": 0}
     with bus.transaction() as conn:
         rows = conn.execute("""
             SELECT j.job_id, j.mission_id, j.phase FROM mission_jobs j
@@ -105,6 +111,32 @@ def recover_background_jobs(bus: BridgeBus) -> None:
             conn.execute("INSERT OR IGNORE INTO job_dispatch VALUES (?, 'headless', 180)", (row["job_id"],))
             bus.update_job(row["job_id"], status="failed", error="后台进程已中断，请核对原客户端后重试")
             _advance_locked(bus, row["mission_id"], row["phase"])
+            summary["failed_headless"] += 1
+
+        interactive = conn.execute("""
+            SELECT j.job_id, j.mission_id, j.phase, j.agent, j.request_message_id, m.thread_id
+            FROM mission_jobs j
+            JOIN missions m ON m.mission_id=j.mission_id
+            WHERE j.status='awaiting_reply' AND j.request_message_id IS NOT NULL
+              AND m.status IN ('proposing','reviewing')
+        """).fetchall()
+        for row in interactive:
+            req_id = row["request_message_id"]
+            rep = bus.find_reply(req_id)
+            if rep and rep["sender"] == row["agent"] and rep["thread_id"] == row["thread_id"]:
+                bus.update_job(row["job_id"], status="completed", reply_message_id=rep["message_id"])
+                _advance_locked(bus, row["mission_id"], row["phase"])
+                summary["reconciled_replies"] += 1
+            else:
+                fail = bus.find_delivery_failure(req_id, row["agent"])
+                if fail:
+                    err = redact_diagnostic_text(fail.get("body") or "投递或执行失败，详见任务时间线", max_len=200)
+                    bus.update_job(row["job_id"], status="failed", error=err)
+                    _advance_locked(bus, row["mission_id"], row["phase"])
+                    summary["reconciled_failures"] += 1
+                else:
+                    summary["ambiguous_left"] += 1
+    return summary
 
 
 def _stalled(bus, job):
@@ -118,7 +150,7 @@ def _stalled(bus, job):
             )""", (job["request_message_id"], time.time() - 900, time.time())).fetchone())
 
 
-def retry_job(bus: BridgeBus, mission_id: str, job_id: str) -> Dict[str, Any]:
+def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous: bool = True) -> Dict[str, Any]:
     with bus.transaction():
         mission = bus.get_mission(mission_id)
         job = next((j for j in bus.list_jobs(mission_id) if j["job_id"] == job_id), None)
@@ -140,6 +172,8 @@ def retry_job(bus: BridgeBus, mission_id: str, job_id: str) -> Dict[str, Any]:
         if job and _stalled(bus, job):
             if bus.find_reply(job["request_message_id"]):
                 raise ValueError("原任务已有回复，请刷新")
+            if not confirm_ambiguous:
+                raise ValueError("该作业执行状态不明，请先核对原客户端后再确认重试")
             bus.update_job(job_id, status="failed", error="用户确认已中断")
             job["status"] = "failed"
         if not mission or not job or job["status"] != "failed":
@@ -310,16 +344,21 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
     active = {"proposing": "proposal", "reviewing": "review"}.get(mission["status"])
     if active:
         advanced_phases.add(active)
+    for ph in advanced_phases:
+        _maybe_advance_status(bus, mission["mission_id"], ph)
+
+    current_mission = bus.get_mission(mission["mission_id"])
+    jobs = bus.list_jobs(mission["mission_id"])
+    active_after = {"proposing": "proposal", "reviewing": "review"}.get(current_mission["status"])
+    if active_after:
         for job in jobs:
             job["stalled"] = _stalled(bus, job)
-            if job["status"] == "awaiting_reply":
+            if job["status"] == "awaiting_reply" and job.get("request_message_id"):
                 req = bus.get_message(job["request_message_id"])
                 if req:
                     age = int(time.time()-req["created_at"])
                     job["slow"] = age >= (job["timeout_sec"] or 180)
                     job["delivery"] = req["delivery_status"]
-    for ph in advanced_phases:
-        _maybe_advance_status(bus, mission["mission_id"], ph)
 
     msg_by_id = {m["message_id"]: m for m in thread_data["messages"]}
     proposals: List[Dict[str, Any]] = []
@@ -365,7 +404,7 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
             reviews.append(m)
 
     streams_by_agent = {ls["agent_id"]: ls for ls in (thread_data.get("live_streams") or [])}
-    current_mission = bus.get_mission(mission["mission_id"])
+    readiness_cache: Dict[tuple, Dict[str, Any]] = {}
     for job in jobs:
         req_m = msg_by_id.get(job["request_message_id"]) if job.get("request_message_id") else None
         rep_m = msg_by_id.get(job["reply_message_id"]) if job.get("reply_message_id") else None
@@ -375,12 +414,16 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
         job["timing"] = compute_job_timing(job, req_msg=req_m, reply_msg=rep_m, live_stream=ls)
         if job.get("error"):
             job["error_classification"] = classify_error(job["error"])
+        jmode = (job.get("mode") or "interactive").lower().strip()
+        rkey = (job["agent"], jmode)
+        if rkey not in readiness_cache:
+            readiness_cache[rkey] = evaluate_agent_readiness(bus, job["agent"], dispatch_mode=jmode)
         job["layers"] = {
             k: v
             for k, v in build_three_layer_status(
-                bus, job=job, message=req_m, mission=current_mission, readiness={}
+                bus, job=job, message=req_m, mission=current_mission, readiness=readiness_cache[rkey]
             ).items()
-            if k in ("message", "job", "artifact", "last_progress", "recommended_action")
+            if k in ("message", "job", "artifact", "last_progress", "recommended_action", "readiness")
         }
 
     handoff = _current_handoff(thread_data["messages"], mission)
@@ -545,7 +588,17 @@ def start_proposals(
     for worker in pending_workers:
         worker.start()
 
-    return {"ok": True, "mission_id": mission_id, "phase": "proposal", "dispatch_mode": mode, "jobs": launched}
+    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
+    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
+    return {
+        "ok": True,
+        "mission_id": mission_id,
+        "phase": "proposal",
+        "dispatch_mode": mode,
+        "jobs": launched,
+        "readiness": readiness_map,
+        "readiness_warnings": warnings,
+    }
 
 
 def start_peer_reviews(
@@ -609,7 +662,17 @@ def start_peer_reviews(
     for worker in pending_workers:
         worker.start()
 
-    return {"ok": True, "mission_id": mission_id, "phase": "review", "dispatch_mode": mode, "jobs": launched}
+    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
+    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
+    return {
+        "ok": True,
+        "mission_id": mission_id,
+        "phase": "review",
+        "dispatch_mode": mode,
+        "jobs": launched,
+        "readiness": readiness_map,
+        "readiness_warnings": warnings,
+    }
 
 
 def approve_charter(
@@ -656,6 +719,11 @@ def approve_charter(
             0, {"agent": lead, "role": "主导编排与验收", "allowed_write_paths": [], "permission_mode": "read-only"}
         )
 
+    ro_baseline = {}
+    for mount in (mission["brief"].get("mounts") or []):
+        if mount.get("mode") == "RO" and mount.get("path"):
+            ro_p = str(Path(mount["path"]).resolve())
+            ro_baseline[ro_p] = snapshot_directory(ro_p)
     charter = {
         "mission_id": mission_id,
         "thread_id": mission["thread_id"],
@@ -665,6 +733,7 @@ def approve_charter(
         "notes": notes.strip(),
         "approved_at": time.time(),
         "brief": mission["brief"],
+        "ro_baseline": ro_baseline,
     }
 
     kickoff_prompt = (

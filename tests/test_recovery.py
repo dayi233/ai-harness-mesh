@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 
 from bridge_bus import BridgeBus
-from bridge_missions import collect_phase_messages, mission_control, retry_job, start_proposals
+from bridge_missions import collect_phase_messages, mission_control, recover_background_jobs, retry_job, start_proposals
+import mesh_readiness
 import mesh_recovery as recovery
+from unittest.mock import patch
 
 
 class RecoveryTests(unittest.TestCase):
@@ -26,9 +28,11 @@ class RecoveryTests(unittest.TestCase):
             ("原 Codex 会话仍被占用，已停止自动重试", "session_busy", True),
             ("PermissionError: [WinError 5] Access is denied", "write_denied", False),
             ("HTTP 403 access denied forbidden", "awaiting_auth", False),
+            ("HTTP 401 permission denied", "awaiting_auth", False),
             ("Awaiting approval from host", "awaiting_auth", False),
             ("反重力本轮发生过错误，宿主仍在运行。", "host_retrying", False),
             ("not retrying after fatal error", "unknown", True),
+            ("did not time out and not 429", "unknown", True),
             ("unexpected EOF while streaming", "network_interrupted", True),
             ("后台进程已中断，请核对原客户端后重试", "host_exited", True),
             ("Antigravity 已空闲 60 秒，未收到本轮最终回复", "timeout_no_progress", True),
@@ -140,6 +144,38 @@ class RecoveryTests(unittest.TestCase):
         )
         self.assertFalse(tampered["ok"])
         self.assertEqual(tampered["ro_violations"], 1)
+
+    def test_restart_reconciliation_and_real_sync_only_in_mission_layers(self):
+        m = self.bus.create_mission(title="restart test", brief={"goal": "check"}, participants=["antigravity", "dsh"])
+        a, b = start_proposals(self.bus, m["mission_id"])["jobs"]
+        # Simulate Antigravity sync_only propagated into mission detail layers (not fake empty readiness!)
+        self.bus.touch_presence("antigravity", status="listening", note="agy-sidecar-streaming")
+        with patch.object(mesh_readiness, "plugin_preflight", return_value={"antigravity": {"status": "ok", "detail": "ok"}, "dsh": {"status": "ok", "detail": "ok"}}), \
+             patch.object(mesh_readiness, "agy_dispatch_enabled", return_value=False), \
+             patch.object(mesh_readiness, "agent_auto_sync_enabled", return_value=True):
+            detail = collect_phase_messages(self.bus, m)
+        agy_job = next(j for j in detail["jobs"] if j["agent"] == "antigravity")
+        self.assertEqual(agy_job["layers"]["readiness"]["state"], "sync_only")
+        self.assertIn("仅同步", agy_job["layers"]["last_progress"])
+
+        # Reply arrives for dsh while console is down; antigravity stays read & stalled (ambiguous)
+        self.bus.send_message(
+            sender="dsh", recipient="user", kind="reply",
+            in_reply_to=b["request_message_id"], thread_id=m["thread_id"], body="dsh reply",
+        )
+        claim = self.bus.claim_delivery("antigravity", a["request_message_id"])
+        self.bus.confirm_delivery("antigravity", a["request_message_id"], claim)
+        self.bus.release_delivery(a["request_message_id"], claim)
+        with self.bus._connect() as conn:
+            conn.execute("UPDATE messages SET read_at=0 WHERE message_id=?", (a["request_message_id"],))
+
+        rec = recover_background_jobs(self.bus)
+        self.assertEqual(rec["reconciled_replies"], 1)
+        self.assertEqual(rec["ambiguous_left"], 1)
+
+        # Stalled ambiguous job requires explicit confirmation when confirm_ambiguous=False
+        with self.assertRaisesRegex(ValueError, "执行状态不明"):
+            retry_job(self.bus, m["mission_id"], a["job_id"], confirm_ambiguous=False)
 
 
 if __name__ == "__main__":

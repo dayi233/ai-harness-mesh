@@ -348,6 +348,10 @@ export function apply(ctx, rawConfig = {}) {
       if (!inReplyTo && (!wasGuidance || !replyText)) return;
       const key = inReplyTo || `guidance:${sid}:${randomUUID()}`;
       if (inReplyTo) pendingReports.delete(`inflight:${inReplyTo}`);
+      let actualSelection = null;
+      try {
+        actualSelection = project(agents.get(sid)?.model?.current());
+      } catch {}
       queueReport(key, "reply", {
         thread_id: state.threadId,
         in_reply_to: inReplyTo,
@@ -355,6 +359,7 @@ export function apply(ctx, rawConfig = {}) {
         session_id: sid,
         is_guidance_reply: wasGuidance,
         failed: Boolean(failure) || !replyText,
+        ...(actualSelection ? { actual_model: actualSelection.model, actual_effort: actualSelection.effort } : {}),
       });
     }
   });

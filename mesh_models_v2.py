@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from bridge_config import STATE_DIR, agy_dispatch_enabled, agy_model_id, load_overrides
 
 _AGY_CLI_CACHE: Dict[str, Any] = {"stamp": 0.0, "models": [], "available": False}
+_CATALOG_CACHE: Dict[str, Dict[str, Any]] = {}
 
 SCOPE_LABELS: Dict[str, str] = {
     "default": "新会话默认",
@@ -30,6 +31,7 @@ SCOPE_LABELS: Dict[str, str] = {
 
 VERIFICATION_LABELS: Dict[str, str] = {
     "readback_confirmed": "已回读确认",
+    "host_reported": "宿主当前上报",
     "dispatch_only": "仅派发指定（以回执为准）",
     "unconfirmed": "未确认",
 }
@@ -198,21 +200,25 @@ def build_model_trace(
     actual: str = "",
     next_pending: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Layer 4 execution traceability: track requested vs actual vs next pending without silent fallback."""
+    """Layer 4 execution traceability: compare requested vs actual vs next_pending without silent fallback."""
     req = (requested or "").strip()
     act = (actual or "").strip()
-    nxt = (req if next_pending is None else next_pending).strip()
+    nxt = (next_pending or "").strip() if next_pending is not None else ""
     mismatch = bool(req and act and req != act)
+    drift = bool(not mismatch and req and nxt and req != nxt)
+    note = ""
+    if mismatch:
+        note = f"实际回读模型 ({act}) 与所选模型 ({req}) 不一致，请检查客户端账号、额度或默认设置。"
+    elif drift:
+        note = f"宿主当前生效模型 ({nxt}) 已偏离此前在 Mesh 选择的 ({req})，下轮将按宿主当前值执行。"
     return {
         "requested": req,
         "actual": act,
         "next_pending": nxt,
-        "mismatch": mismatch,
-        "mismatch_note": (
-            f"实际回读模型 ({act}) 与所选模型 ({req}) 不一致，请检查客户端账号、额度或默认设置。"
-            if mismatch
-            else ""
-        ),
+        "mismatch": mismatch or drift,
+        "execution_mismatch": mismatch,
+        "host_drift": drift,
+        "mismatch_note": note,
     }
 
 
@@ -312,8 +318,9 @@ def enrich_native_model_result(
     result: Dict[str, Any],
     *,
     written: bool = False,
+    stored_trace: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Attach 4-layer catalog provenance, lossless effort flags, scope labels, and verification status."""
+    """Attach genuine 4-layer catalog provenance, lossless effort flags, scope labels, and real trace comparison."""
     aid = (agent or "").lower().strip()
     is_shared = isinstance(thread, str) and thread.startswith("shared:")
     scope = "shared_session" if is_shared else str(result.get("scope") or ("session" if thread else "default"))
@@ -329,23 +336,54 @@ def enrich_native_model_result(
     else:
         source = "host_live"
 
+    fetched_at = time.time()
     normalized = [normalize_catalog_entry(m, source=source) for m in (result.get("models") or [])]
     current = result.get("current") or {}
+    live_model = str(current.get("model") or "")
+
+    # Cache last known good catalog per (agent, scope) for honest offline fallback inspection.
+    if normalized:
+        _CATALOG_CACHE[f"{aid}:{scope}"] = {
+            "models": normalized,
+            "catalog_source": source,
+            "catalog_fetched_at": fetched_at,
+        }
+
+    # Layer 3 honesty: ONLY mark `readback_confirmed` on an actual write+readback roundtrip;
+    # read-only queries always report `host_reported` so past writes are never conflated with fresh readback.
+    verification = "readback_confirmed" if written else "host_reported"
+
+    # Layer 4 honesty: compare persisted user-requested model against observed actual & live host value.
+    req_model = str((stored_trace or {}).get("requested_model") or (live_model if written else ""))
+    act_model = str((stored_trace or {}).get("actual_model") or "")
     trace = build_model_trace(
-        requested=str(current.get("model") or ""),
-        actual=str(current.get("model") or ""),
-        next_pending=str(current.get("model") or ""),
+        requested=req_model,
+        actual=act_model,
+        next_pending=live_model,
     )
 
     return {
         **result,
         "models": normalized,
         "catalog_source": source,
-        "catalog_fetched_at": time.time(),
+        "catalog_fetched_at": fetched_at,
+        "stale": False,
         "scope": scope,
         "scope_label": SCOPE_LABELS.get(scope, scope),
-        "verification": "readback_confirmed",
-        "verification_label": VERIFICATION_LABELS["readback_confirmed"],
+        "verification": verification,
+        "verification_label": VERIFICATION_LABELS.get(verification, verification),
         "readback_written": written,
         "trace": trace,
+    }
+
+
+def cached_native_catalog(agent: str, scope: str = "default") -> Optional[Dict[str, Any]]:
+    """Return last known catalog marked explicitly as stale/cached when host is unreachable."""
+    entry = _CATALOG_CACHE.get(f"{(agent or '').lower().strip()}:{scope}")
+    if not entry:
+        return None
+    return {
+        **entry,
+        "stale": True,
+        "catalog_source": "cached_offline",
     }

@@ -263,6 +263,20 @@ CREATE TABLE IF NOT EXISTS live_streams (
     updated_at REAL NOT NULL,
     PRIMARY KEY (thread_id, agent_id)
 );
+
+CREATE TABLE IF NOT EXISTS model_traces (
+    scope_key TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL DEFAULT '',
+    requested_model TEXT NOT NULL DEFAULT '',
+    requested_effort TEXT NOT NULL DEFAULT '',
+    actual_model TEXT NOT NULL DEFAULT '',
+    actual_effort TEXT NOT NULL DEFAULT '',
+    next_pending_model TEXT NOT NULL DEFAULT '',
+    next_pending_effort TEXT NOT NULL DEFAULT '',
+    verification TEXT NOT NULL DEFAULT 'unconfirmed',
+    updated_at REAL NOT NULL
+);
 """
 
 BUILTIN_AGENTS = [
@@ -1244,6 +1258,105 @@ class BridgeBus:
                 "SELECT * FROM peer_sessions WHERE thread_id = ? AND harness = ?",
                 (thread_id, harness.lower()),
             ).fetchone()
+            return dict(row) if row else None
+
+    def record_model_trace(
+        self,
+        agent_id: str,
+        *,
+        thread_id: str = "",
+        requested_model: Optional[str] = None,
+        requested_effort: Optional[str] = None,
+        actual_model: Optional[str] = None,
+        actual_effort: Optional[str] = None,
+        next_pending_model: Optional[str] = None,
+        next_pending_effort: Optional[str] = None,
+        verification: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist genuine requested vs actual vs next-pending model execution trace."""
+        aid = (agent_id or "").lower().strip()
+        tid = (thread_id or "").strip()
+        scope_key = f"{aid}:{tid}" if tid else f"{aid}:default"
+        now = time.time()
+        with self.transaction() as conn:
+            existing = conn.execute("SELECT * FROM model_traces WHERE scope_key = ?", (scope_key,)).fetchone()
+            cur = dict(existing) if existing else {
+                "scope_key": scope_key,
+                "agent_id": aid,
+                "thread_id": tid,
+                "requested_model": "",
+                "requested_effort": "",
+                "actual_model": "",
+                "actual_effort": "",
+                "next_pending_model": "",
+                "next_pending_effort": "",
+                "verification": "unconfirmed",
+            }
+            if requested_model is not None:
+                cur["requested_model"] = str(requested_model).strip()
+            if requested_effort is not None:
+                cur["requested_effort"] = str(requested_effort).strip()
+            if actual_model is not None:
+                cur["actual_model"] = str(actual_model).strip()
+            if actual_effort is not None:
+                cur["actual_effort"] = str(actual_effort).strip()
+            if next_pending_model is not None:
+                cur["next_pending_model"] = str(next_pending_model).strip()
+            if next_pending_effort is not None:
+                cur["next_pending_effort"] = str(next_pending_effort).strip()
+            if verification is not None:
+                cur["verification"] = str(verification).strip()
+            conn.execute(
+                """
+                INSERT INTO model_traces (
+                    scope_key, agent_id, thread_id,
+                    requested_model, requested_effort,
+                    actual_model, actual_effort,
+                    next_pending_model, next_pending_effort,
+                    verification, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    requested_model = excluded.requested_model,
+                    requested_effort = excluded.requested_effort,
+                    actual_model = excluded.actual_model,
+                    actual_effort = excluded.actual_effort,
+                    next_pending_model = excluded.next_pending_model,
+                    next_pending_effort = excluded.next_pending_effort,
+                    verification = excluded.verification,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    scope_key, aid, tid,
+                    cur["requested_model"], cur["requested_effort"],
+                    cur["actual_model"], cur["actual_effort"],
+                    cur["next_pending_model"], cur["next_pending_effort"],
+                    cur["verification"], now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM model_traces WHERE scope_key = ?", (scope_key,)).fetchone()
+            return dict(row)
+
+    def get_model_trace(self, agent_id: str, thread_id: str = "") -> Optional[Dict[str, Any]]:
+        aid = (agent_id or "").lower().strip()
+        tid = (thread_id or "").strip()
+        scope_key = f"{aid}:{tid}" if tid else f"{aid}:default"
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM model_traces WHERE scope_key = ?", (scope_key,)).fetchone()
+            if not row and tid:
+                default_row = conn.execute(
+                    "SELECT * FROM model_traces WHERE scope_key = ?", (f"{aid}:default",)
+                ).fetchone()
+                return dict(default_row) if default_row else None
+            if row and tid and not row["requested_model"]:
+                default_row = conn.execute(
+                    "SELECT requested_model, requested_effort FROM model_traces WHERE scope_key = ?",
+                    (f"{aid}:default",),
+                ).fetchone()
+                merged = dict(row)
+                if default_row and default_row["requested_model"]:
+                    merged["requested_model"] = default_row["requested_model"]
+                    merged["requested_effort"] = default_row["requested_effort"]
+                return merged
             return dict(row) if row else None
 
     def save_delegation_receipt(self, receipt: Dict[str, Any]) -> None:

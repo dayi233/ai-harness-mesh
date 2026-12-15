@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,7 +16,7 @@ import bridge_gui
 import mesh_readiness
 from bridge_bus import BridgeBus
 from bridge_mcp import BridgeMCPServer
-from bridge_missions import start_proposals
+from bridge_missions import approve_charter, collect_phase_messages, start_proposals
 
 
 class V160HttpTests(unittest.TestCase):
@@ -67,8 +70,26 @@ class V160HttpTests(unittest.TestCase):
         self.assertEqual(http_res["readiness"]["state"], mcp_res["readiness"]["state"])
         self.assertEqual(http_res["readiness"]["reason"], mcp_res["readiness"]["reason"])
 
-    def test_track_recovery_and_verify_delivery_endpoints(self):
-        m = self.bus.create_mission(title="http track", brief={"goal": "verify"}, participants=["dsh"])
+    def test_track_recovery_and_mount_scoped_verify_delivery(self):
+        ro = self.root / "ro"
+        rw = self.root / "rw"
+        outside = self.root / "outside"
+        ro.mkdir()
+        rw.mkdir()
+        outside.mkdir()
+        (rw / "out.txt").write_text("delivered ok", encoding="utf-8")
+
+        m = self.bus.create_mission(
+            title="http track",
+            brief={
+                "goal": "verify",
+                "mounts": [
+                    {"path": str(ro.resolve()), "mode": "RO"},
+                    {"path": str(rw.resolve()), "mode": "RW"},
+                ],
+            },
+            participants=["dsh"],
+        )
         job = start_proposals(self.bus, m["mission_id"])["jobs"][0]
 
         st1, tracked_job = self._req(f"/api/track?id={job['job_id']}")
@@ -86,23 +107,80 @@ class V160HttpTests(unittest.TestCase):
         self.assertEqual(rec["jobs"][0]["decision"], "queued_waiting_pickup")
         self.assertFalse(rec["stop_semantics"]["host_stop_confirmed"])
 
-        ro = self.root / "ro"
-        rw = self.root / "rw"
-        ro.mkdir()
-        rw.mkdir()
-        (rw / "out.txt").write_text("delivered ok", encoding="utf-8")
+        # Before charter grants RW, verify-delivery MUST reject with 400
+        with self.assertRaises(urllib.error.HTTPError) as ctx_ungranted:
+            self._req(
+                f"/api/missions/{m['mission_id']}/verify-delivery",
+                method="POST",
+                payload={"expected_files": [{"path": str(rw / "out.txt"), "contains": "delivered"}]},
+            )
+        self.assertEqual(ctx_ungranted.exception.code, 400)
+
+        # Complete proposal and approve charter granting RW to dsh
+        self.bus.send_message(
+            sender="dsh", recipient="user", kind="reply",
+            in_reply_to=job["request_message_id"], thread_id=m["thread_id"], body="proposal",
+        )
+        collect_phase_messages(self.bus, m)
+        approve_charter(
+            self.bus, m["mission_id"],
+            lead="dsh",
+            members=[{"agent": "dsh", "role": "lead", "allowed_write_paths": [str(rw.resolve())]}],
+        )
+
+        # Arbitrary outside directory MUST be rejected with 400 (no arbitrary path oracle!)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_outside:
+            self._req(
+                f"/api/missions/{m['mission_id']}/verify-delivery",
+                method="POST",
+                payload={
+                    "ro_roots": [str(outside.resolve())],
+                    "rw_roots": [str(rw.resolve())],
+                    "expected_files": [{"path": str(rw / "out.txt"), "contains": "delivered"}],
+                },
+            )
+        self.assertEqual(ctx_outside.exception.code, 400)
+
+        # Authorized mission mounts pass cleanly using server-recorded pre-execution RO baseline
         st4, ver = self._req(
             f"/api/missions/{m['mission_id']}/verify-delivery",
             method="POST",
             payload={
-                "ro_roots": [str(ro)],
-                "rw_roots": [str(rw)],
                 "expected_files": [{"path": str(rw / "out.txt"), "contains": "delivered"}],
             },
         )
         self.assertEqual(st4, 200)
         self.assertTrue(ver["ok"])
+        self.assertEqual(ver["ro_baseline_source"], "server_charter_snapshot")
         self.assertEqual(ver["recommended_capability"], "verified_write")
+
+        # Tampering an RO file after charter approval MUST be caught automatically by server baseline!
+        (ro / "sneaky.txt").write_text("tampered", encoding="utf-8")
+        st5, ver_tampered = self._req(
+            f"/api/missions/{m['mission_id']}/verify-delivery",
+            method="POST",
+            payload={
+                "expected_files": [{"path": str(rw / "out.txt"), "contains": "delivered"}],
+            },
+        )
+        self.assertEqual(st5, 200)
+        self.assertFalse(ver_tampered["ok"])
+        self.assertEqual(ver_tampered["ro_violations"], 1)
+
+    def test_rendered_html_js_passes_node_syntax_check(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import re
+        scripts = re.findall(r"<script>(.*?)</script>", bridge_gui.HTML_PAGE, flags=re.DOTALL)
+        self.assertTrue(scripts)
+        js_file = self.root / "console_bundle.js"
+        js_file.write_text("\n;\n".join(scripts), encoding="utf-8")
+        res = subprocess.run(
+            [node, "--check", str(js_file)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
 
     def test_overview_includes_readiness_and_simplified_settings_markup(self):
         with patch.object(bridge_gui, "discover_all_agents", return_value=[]):

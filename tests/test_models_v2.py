@@ -68,20 +68,67 @@ class ModelV2Tests(unittest.TestCase):
             self.assertIn("gemini-3-pro", status["trace"]["mismatch_note"])
             self.assertIn("claude-opus-5-5-high", status["trace"]["mismatch_note"])
 
-    def test_layer3_enrich_native_model_result_preserves_raw_ids_and_scope(self):
+    def test_layer3_and_layer4_real_verification_mismatch_and_drift(self):
         raw = {
             "models": [{"model": "gpt-5.4", "name": "GPT 5.4", "levels": ["low", "medium", "high"], "defaultEffort": "medium"}],
             "current": {"model": "gpt-5.4", "effort": "high"},
             "scope": "session",
             "host": False,
         }
-        enriched = mv2.enrich_native_model_result("codex", "shared:abc12345", raw, written=True)
-        self.assertEqual(enriched["scope"], "shared_session")
-        self.assertEqual(enriched["scope_label"], "共享会话")
-        self.assertEqual(enriched["verification"], "readback_confirmed")
-        self.assertEqual(enriched["models"][0]["raw_id"], "gpt-5.4")
-        self.assertTrue(enriched["models"][0]["lossless_effort"])
-        self.assertFalse(enriched["trace"]["mismatch"])
+        # 1. Read-only fetch without prior write must NOT claim readback_confirmed
+        read_only = mv2.enrich_native_model_result("codex", "shared:abc12345", raw, written=False)
+        self.assertEqual(read_only["scope"], "shared_session")
+        self.assertEqual(read_only["verification"], "host_reported")
+        self.assertFalse(read_only["trace"]["mismatch"])
+
+        # 2. Explicit write + readback marks readback_confirmed
+        written = mv2.enrich_native_model_result("codex", "shared:abc12345", raw, written=True)
+        self.assertEqual(written["verification"], "readback_confirmed")
+        self.assertEqual(written["models"][0]["raw_id"], "gpt-5.4")
+        self.assertTrue(written["models"][0]["lossless_effort"])
+
+        # 3. Real execution mismatch: user requested gpt-5.4, host actually executed gpt-4.1
+        exec_mismatch = mv2.enrich_native_model_result(
+            "codex", "shared:abc12345", raw, written=False,
+            stored_trace={"requested_model": "gpt-5.4", "actual_model": "gpt-4.1", "verification": "readback_confirmed"},
+        )
+        self.assertTrue(exec_mismatch["trace"]["mismatch"])
+        self.assertTrue(exec_mismatch["trace"]["execution_mismatch"])
+        self.assertIn("gpt-4.1", exec_mismatch["trace"]["mismatch_note"])
+
+        # 4. Real host drift: user requested gpt-5.4, live host drifted to gpt-5.3
+        drifted_raw = {**raw, "current": {"model": "gpt-5.3", "effort": "high"}}
+        drift = mv2.enrich_native_model_result(
+            "codex", "shared:abc12345", drifted_raw, written=False,
+            stored_trace={"requested_model": "gpt-5.4", "actual_model": "", "verification": "readback_confirmed"},
+        )
+        self.assertTrue(drift["trace"]["mismatch"])
+        self.assertTrue(drift["trace"]["host_drift"])
+        self.assertIn("gpt-5.3", drift["trace"]["mismatch_note"])
+
+        # 5. Offline catalog cache preserves stale flag
+        cached = mv2.cached_native_catalog("codex", "shared_session")
+        self.assertIsNotNone(cached)
+        self.assertTrue(cached["stale"])
+        self.assertEqual(cached["catalog_source"], "cached_offline")
+
+        # 6. SQLite model_traces merges default requested_model with thread actual_model
+        from bridge_bus import BridgeBus
+        with tempfile.TemporaryDirectory() as tmp:
+            bus = BridgeBus(str(Path(tmp) / "trace.db"))
+            bus.record_model_trace("dsh", requested_model='["p","model-a"]', verification="readback_confirmed")
+            bus.record_model_trace("dsh", thread_id="thr_1", actual_model='["p","model-b"]')
+            merged = bus.get_model_trace("dsh", "thr_1")
+            self.assertEqual(merged["requested_model"], '["p","model-a"]')
+            self.assertEqual(merged["actual_model"], '["p","model-b"]')
+            tr = mv2.enrich_native_model_result(
+                "dsh", "thr_1",
+                {"models": [{"model": '["p","model-a"]', "levels": []}], "current": {"model": '["p","model-a"]', "effort": ""}, "host": True},
+                written=False,
+                stored_trace=merged,
+            )
+            self.assertEqual(tr["verification"], "host_reported")
+            self.assertTrue(tr["trace"]["execution_mismatch"])
 
 
 if __name__ == "__main__":

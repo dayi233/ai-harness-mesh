@@ -92,8 +92,14 @@ def redact_diagnostic_text(text: Optional[str], max_len: int = 200) -> str:
 def classify_error(text: Optional[str]) -> Dict[str, Any]:
     """Classify an error/status note into a fixed, redacted error taxonomy."""
     raw = str(text or "").strip().lower()
-    # Strip common negated phrases so "not retrying" / "no timeout" never false-match.
-    norm = re.sub(r"\b(?:not|no|never|without|stopped)\s+(?:retrying|timeout|timed out)\b", " ", raw)
+    # Strip negated contexts (including spaced "time out" and numeric negations like "not 429")
+    norm = re.sub(
+        r"\b(?:not|no|never|without|stopped|did not|didn't|wasn't|isn't)\s+"
+        r"(?:retrying|timeout|timed out|time out|429|session busy)\b",
+        " ",
+        raw,
+    )
+    norm = re.sub(r"\b(?:timeout|time out)\s+(?:wasn't|not|never)\b", " ", norm)
     if not norm.strip():
         code = "unknown"
     elif any(k in norm for k in ("quota", "额度", "配额", "insufficient_quota", "billing")):
@@ -102,14 +108,13 @@ def classify_error(text: Optional[str]) -> Dict[str, Any]:
         code = "rate_limited"
     elif any(k in norm for k in ("占用", "session busy", "another writer", "already has another")):
         code = "session_busy"
-    elif any(k in norm for k in ("winerror 5", "access is denied", "permission denied",
-                                 "unauthorizedaccessexception", "read-only file system", "拒绝写入",
-                                 "宿主拒绝了工具访问", "没有写入权限", "未确认章程中的可写工作目录")) or (
-                                     ("access denied" in norm or "拒绝访问" in norm) and not re.search(r"\b(?:401|403)\b", norm)
-                                 ):
-        code = "write_denied"
     elif re.search(r"\b(?:401|403)\b", norm) or any(k in norm for k in ("awaiting approval", "approval required", "等待授权", "需要授权", "未登录", "unauthorized", "forbidden")):
+        # HTTP 401/403 and explicit auth/approval blocks take precedence over local filesystem write_denied.
         code = "awaiting_auth"
+    elif any(k in norm for k in ("winerror 5", "access is denied", "access denied", "permission denied",
+                                 "unauthorizedaccessexception", "read-only file system", "拒绝访问", "拒绝写入",
+                                 "宿主拒绝了工具访问", "没有写入权限", "未确认章程中的可写工作目录")):
+        code = "write_denied"
     elif any(k in norm for k in ("冷启动", "cold start", "initializing", "正在唤醒", "正在建立流式会话")):
         code = "cold_start"
     elif "宿主仍在运行" in norm or "宿主重试" in norm or re.search(r"\bretrying\b", norm):
@@ -364,6 +369,7 @@ def verify_write_delivery(
 
     file_checks: List[Dict[str, Any]] = []
     rw_ok = True
+    max_read_bytes = 4 * 1024 * 1024
     for item in expected_files:
         spec = {"path": item} if isinstance(item, str) else dict(item)
         raw_path = Path(spec["path"])
@@ -374,15 +380,18 @@ def verify_write_delivery(
             for r in rw_paths
         )
         is_link = False
-        try:
-            st = os.lstat(raw_path)
-            is_link = stat.S_ISLNK(st.st_mode)
-            exists = stat.S_ISREG(st.st_mode) and not is_link
-        except OSError:
-            exists = False
+        exists = False
         content_ok = False
+        truncated = False
         size = 0
         reason = ""
+        try:
+            lst = os.lstat(raw_path)
+            is_link = stat.S_ISLNK(lst.st_mode)
+            exists = stat.S_ISREG(lst.st_mode) and not is_link
+        except OSError:
+            exists = False
+
         if is_link:
             reason = "目标路径为符号链接，已拒绝读取"
             exists = False
@@ -391,26 +400,47 @@ def verify_write_delivery(
         elif not exists:
             reason = "目标文件未落盘"
         else:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            raw_bytes = b""
             try:
                 fd = os.open(str(raw_path), flags)
-                with os.fdopen(fd, "rb") as fh:
-                    raw_bytes = fh.read(4 * 1024 * 1024)
+                try:
+                    fst = os.fstat(fd)
+                    # Re-verify path was not swapped to a symlink/reparse point between lstat and open.
+                    post_lst = os.lstat(raw_path)
+                    if (
+                        not stat.S_ISREG(fst.st_mode)
+                        or stat.S_ISLNK(post_lst.st_mode)
+                        or (os.name != "nt" and (fst.st_ino != post_lst.st_ino or fst.st_dev != post_lst.st_dev))
+                    ):
+                        exists = False
+                        reason = "目标文件在读取时发生变更或为符号链接，已拒绝"
+                    else:
+                        size = int(fst.st_size)
+                        truncated = size > max_read_bytes
+                        with os.fdopen(fd, "rb") as fh:
+                            fd = -1
+                            raw_bytes = fh.read(max_read_bytes)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
             except OSError:
-                raw_bytes = b""
                 exists = False
                 reason = "目标文件无法安全读取"
             if exists:
                 raw = raw_bytes.decode("utf-8", errors="replace")
-                size = len(raw_bytes)
                 if "exact" in spec:
-                    content_ok = raw == spec["exact"]
-                    if not content_ok:
-                        reason = "文件内容与预期不完全一致"
+                    if truncated:
+                        content_ok = False
+                        reason = "目标文件超过 4 MiB 核验上限，无法执行全文精确匹配"
+                    else:
+                        content_ok = raw == spec["exact"]
+                        if not content_ok:
+                            reason = "文件内容与预期不完全一致"
                 elif "contains" in spec:
                     content_ok = spec["contains"] in raw
                     if not content_ok:
-                        reason = "文件内容未包含预期片段"
+                        reason = "文件内容超过 4 MiB 已截断，未在前 4 MiB 找到预期片段" if truncated else "文件内容未包含预期片段"
                 else:
                     content_ok = size > 0
                     if not content_ok:
@@ -424,6 +454,7 @@ def verify_write_delivery(
             "exists": exists,
             "content_verified": content_ok,
             "size_bytes": size,
+            "truncated": truncated,
             "passed": passed,
             "reason": reason,
         })
