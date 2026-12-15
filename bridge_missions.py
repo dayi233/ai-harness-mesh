@@ -18,6 +18,8 @@ from bridge_runners import delegate_headless_task
 from cli_stream_bridge import find_agent_cli
 from mesh_workspace import mount_context, validate_write_paths
 from mesh_directives import withdraw_pending, recipients
+from mesh_readiness import build_three_layer_status
+from mesh_recovery import classify_error, compute_job_timing, stop_semantics
 
 
 def _is_auto_stream_agent(agent_id: str) -> bool:
@@ -120,6 +122,21 @@ def retry_job(bus: BridgeBus, mission_id: str, job_id: str) -> Dict[str, Any]:
     with bus.transaction():
         mission = bus.get_mission(mission_id)
         job = next((j for j in bus.list_jobs(mission_id) if j["job_id"] == job_id), None)
+        if job and job["status"] == "awaiting_reply" and job.get("request_message_id"):
+            with bus._connect() as conn:
+                has_claim = conn.execute(
+                    "SELECT 1 FROM delivery_claims WHERE message_id=? AND expires_at>?",
+                    (job["request_message_id"], time.time()),
+                ).fetchone()
+            if has_claim:
+                raise ValueError("该成员仍有活跃认领，禁止重复派发")
+            streams = [
+                ls for ls in bus.list_live_streams(mission["thread_id"])
+                if ls.get("agent_id") == job["agent"]
+                and ls.get("in_reply_to") in (None, job["request_message_id"])
+            ]
+            if streams:
+                raise ValueError("该成员仍在流式处理中，请勿重复派发")
         if job and _stalled(bus, job):
             if bus.find_reply(job["request_message_id"]):
                 raise ValueError("原任务已有回复，请刷新")
@@ -249,7 +266,7 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
             raise ValueError("无效操作")
         bus.send_message(sender="user",recipient="broadcast",kind="status",thread_id=tid,
                          body=note,authorization_source="User Mission Console",allow_duplicate=True)
-        return {"ok":True,"mission":bus.get_mission(mid)}
+        return {"ok":True,"mission":bus.get_mission(mid),"stop_semantics":stop_semantics(action)}
 
 
 def _current_handoff(messages, mission):
@@ -328,9 +345,17 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
             reviews.append(m)
 
     superseded = {j["request_message_id"] for j in jobs if j["status"] in ("retried","skipped","cancelled") and j["request_message_id"]}
+    superseded_late_replies = []
     # Also include manually submitted proposal/review messages on the thread
     for m in thread_data["messages"]:
         if m.get("in_reply_to") in superseded:
+            if m["kind"] in ("reply", "proposal", "review"):
+                superseded_late_replies.append({
+                    "message_id": m["message_id"],
+                    "sender": m["sender"],
+                    "in_reply_to": m["in_reply_to"],
+                    "created_at": m["created_at"],
+                })
             continue
         if m["kind"] == "proposal" and m["sender"] != "user" and m["message_id"] not in seen_prop_ids:
             seen_prop_ids.add(m["message_id"])
@@ -339,14 +364,34 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
             seen_rev_ids.add(m["message_id"])
             reviews.append(m)
 
+    streams_by_agent = {ls["agent_id"]: ls for ls in (thread_data.get("live_streams") or [])}
+    current_mission = bus.get_mission(mission["mission_id"])
+    for job in jobs:
+        req_m = msg_by_id.get(job["request_message_id"]) if job.get("request_message_id") else None
+        rep_m = msg_by_id.get(job["reply_message_id"]) if job.get("reply_message_id") else None
+        ls = streams_by_agent.get(job["agent"])
+        if ls and job.get("request_message_id") and ls.get("in_reply_to") not in (None, job["request_message_id"]):
+            ls = None
+        job["timing"] = compute_job_timing(job, req_msg=req_m, reply_msg=rep_m, live_stream=ls)
+        if job.get("error"):
+            job["error_classification"] = classify_error(job["error"])
+        job["layers"] = {
+            k: v
+            for k, v in build_three_layer_status(
+                bus, job=job, message=req_m, mission=current_mission, readiness={}
+            ).items()
+            if k in ("message", "job", "artifact", "last_progress", "recommended_action")
+        }
+
     handoff = _current_handoff(thread_data["messages"], mission)
     info = None
     if handoff:
         failure = bus.find_delivery_failure(handoff["message_id"], mission["lead"])
         info = {"message_id": handoff["message_id"], "delivery": handoff["delivery_status"],
-                "failed": bool(failure), "error": (failure["body"][:200] if failure else "")}
+                "failed": bool(failure), "error": (failure["body"][:200] if failure else ""),
+                "error_classification": classify_error(failure["body"]) if failure else None}
     return {
-        "mission": bus.get_mission(mission["mission_id"]),
+        "mission": current_mission,
         "handoff": info,
         "receipt_id": _receipt(thread_data["messages"], mission),
         "thread": thread_data["thread"],
@@ -357,6 +402,7 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
         "proposals": proposals,
         "reviews": reviews,
         "receipts": receipts,
+        "superseded_late_replies": superseded_late_replies,
     }
 
 

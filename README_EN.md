@@ -1,6 +1,6 @@
 # AI Harness Mesh
 
-**v1.5.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.5.0.md) · [Test record](TEST-REPORT-1.5.0.md)
+**v1.6.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.6.0.md) · [Test record](TEST-REPORT-1.6.0.md)
 
 Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
 
@@ -31,7 +31,12 @@ Select a client under Settings to see the scope below its controls. Set up Codex
 
 **Known Windows limitation** — Codex acknowledged the approved directory and workspace write mode in the live check, but the host denied file creation. Start with a read-only mission. Directory writes remain experimental. Check the actual files before accepting a result or retrying a failed handoff.
 
-## Available in 1.5.0
+## Available in 1.6.0
+
+- **Unified readiness & three-layer tracking (1.5.1):** The console UI and MCP server share one 6-state readiness evaluator (Ready / Busy / Sync only / Starting / Needs attention / Unconfirmed) and surface pre-dispatch reasons (such as Antigravity sync-only mode). Query separated Message, Job, and Artifact layers by `job_id` or `message_id` via `/api/track` or `bridge_query_status`.
+- **Error taxonomy, timing breakdown & safe recovery (1.5.2):** Categorizes quota exhaustion, rate limits, busy sessions, host write denials, network interruptions, cold starts, and stalls; separates queue, first-response, stall, and total duration; blocks duplicate dispatch while claims or streams are active; distinguishes stopped dispatch from host stop confirmation; adds isolated RO/RW disk delivery verification with redacted evidence export.
+- **Simplified settings cards & 4-layer model verification (1.6.0):** Daily cards focus on connection, readiness, model/effort, and auto-sync while folding paths, heartbeats, and raw IDs into an expandable Advanced section. Hides the DSH plugin update button when healthy. Adds optional `agy models` discovery, lossless effort handling, scope/readback labels, and mismatch notices.
+- **DSH 0.3+ Cordis compatibility:** Populates `id` on user messages and adapts to `installModelSelectionFn` arity.
 
 - Switch between English and Simplified Chinese in the agent hub, mission editor, chat, charter, settings and audit views. The translations ship with the application. Switching languages makes no calls to a model or translation service.
 - Parallel proposals, optional reviews, per-member roles and grants, human acceptance, replacement, retry, cancellation and local diagnostics. Automatic progression needs an open console page.

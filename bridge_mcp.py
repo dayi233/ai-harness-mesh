@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 from bridge_bus import BridgeBus
 from bridge_config import VALID_AGENTS, get_config
 from bridge_runners import delegate_headless_task
+from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
 
 KNOWN_PROTOCOL_VERSIONS = {
     "2024-11-05",
@@ -38,6 +39,8 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
     def _with_annotations(tools_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         readonly_names = {
             "bridge_status",
+            "bridge_check_readiness",
+            "bridge_query_status",
             "bridge_inbox",
             "bridge_wait_for_message",
             "bridge_get_thread",
@@ -59,11 +62,55 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
             "name": "bridge_status",
             "description": (
                 f"Inspect the 3-way AI Harness Bridge status (connected as '{agent_id}'), "
-                "unread inbox counts across antigravity/codex/dsh, and local CLI paths."
+                "unified readiness states, unread inbox counts across agents, and local CLI paths."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_check_readiness",
+            "description": (
+                "Check unified dispatch readiness (ready/busy/sync_only/starting/needs_attention/unknown) "
+                "for one or all registered agents before dispatching work, using the exact same rules as the Console UI."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional specific agent_id to check; omit to check all registered agents.",
+                    },
+                    "dispatch_mode": {
+                        "type": "string",
+                        "enum": ["interactive", "headless"],
+                        "default": "interactive",
+                    },
+                    "requires_write": {
+                        "type": "boolean",
+                        "default": False,
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_query_status",
+            "description": (
+                "Query separated three-layer status (message / job / artifact) and recommended next action "
+                "by either a `job_id` or `message_id`."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "A `job_id` (e.g. job_...) or `message_id` (e.g. msg_...) to inspect.",
+                    },
+                },
+                "required": ["id"],
                 "additionalProperties": False,
             },
         },
@@ -398,6 +445,7 @@ class BridgeMCPServer:
                 "hop_depth_env": int(os.environ.get("AI_BRIDGE_HOP_DEPTH", "0")),
                 "registered_agents": self.bus.list_agents(),
                 "presence": self.bus.list_presence(),
+                "readiness": evaluate_all_readiness(self.bus, cfg=cfg),
                 "bus": self.bus.bus_summary(),
                 "runtimes": {
                     "codex_exe_present": bool(cfg.get("codex_exe") and Path(cfg["codex_exe"]).is_file()),
@@ -406,7 +454,37 @@ class BridgeMCPServer:
                 },
             }
 
+        if name == "bridge_check_readiness":
+            cfg = get_config()
+            mode = str(args.get("dispatch_mode") or "interactive")
+            req_write = bool(args.get("requires_write", False))
+            target = (args.get("agent_id") or "").strip().lower()
+            if target:
+                return {
+                    "ok": True,
+                    "readiness": evaluate_agent_readiness(
+                        self.bus, target, cfg=cfg, dispatch_mode=mode, requires_write=req_write
+                    ),
+                }
+            return {
+                "ok": True,
+                "readiness": evaluate_all_readiness(
+                    self.bus, cfg=cfg, dispatch_mode=mode, requires_write=req_write
+                ),
+            }
+
+        if name == "bridge_query_status":
+            return query_tracking_status(self.bus, str(args.get("id") or ""))
+
         if name == "bridge_send_message":
+            recipient = str(args["recipient"]).lower().strip()
+            rcpt_readiness = None
+            if recipient not in ("user", "broadcast"):
+                rcpt_readiness = evaluate_agent_readiness(
+                    self.bus,
+                    recipient,
+                    requires_write=bool(args.get("allowed_write_paths")),
+                )
             msg = self.bus.send_message(
                 sender=self.agent_id,
                 recipient=args["recipient"],
@@ -421,7 +499,10 @@ class BridgeMCPServer:
                 authorization_source=args.get("authorization_source", "User authorized cross-harness collaboration"),
                 allow_duplicate=bool(args.get("allow_duplicate", False)),
             )
-            return {"ok": True, "message": msg}
+            out: Dict[str, Any] = {"ok": True, "message": msg}
+            if rcpt_readiness is not None:
+                out["recipient_readiness"] = rcpt_readiness
+            return out
 
         if name == "bridge_reply":
             parent = self.bus.get_message(args["in_reply_to"])
@@ -470,6 +551,8 @@ class BridgeMCPServer:
             }
 
         if name == "bridge_consult_peer":
+            rcpt = str(args["recipient"]).lower().strip()
+            rcpt_readiness = evaluate_agent_readiness(self.bus, rcpt) if rcpt not in ("user", "broadcast") else None
             sent = self.bus.send_message(
                 sender=self.agent_id,
                 recipient=args["recipient"],
@@ -489,15 +572,21 @@ class BridgeMCPServer:
                     "thread_id": sent["thread_id"],
                     "sent_message_id": sent["message_id"],
                     "reply": reply,
+                    "recipient_readiness": rcpt_readiness,
                 }
+            advisory = (
+                f" ({rcpt_readiness['label']}: {rcpt_readiness['reason']}; {rcpt_readiness['action']})"
+                if rcpt_readiness and not rcpt_readiness.get("can_auto_accept")
+                else ""
+            )
             return {
                 "status": "queued_awaiting_reply",
                 "thread_id": sent["thread_id"],
                 "sent_message_id": sent["message_id"],
+                "recipient_readiness": rcpt_readiness,
                 "note": (
-                    f"Message queued in '{args['recipient']}' inbox. No live reply arrived within {wait_sec}s "
-                    "(for Codex/DSH non-interactive invocation, use `bridge_delegate_headless`; for live Antigravity, "
-                    "ensure its listener task is active or check `bridge_get_thread` later)."
+                    f"Message queued in '{args['recipient']}' inbox. No live reply arrived within {wait_sec}s{advisory} "
+                    "(use `bridge_query_status` with `sent_message_id` to inspect progress without re-dispatching)."
                 ),
             }
 

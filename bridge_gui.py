@@ -31,6 +31,9 @@ from mesh_i18n import UI_SCRIPT
 from mesh_workspace import normalize_mounts
 from mesh_workspace_ui import WORKSPACE_UI, pick_folder
 from mesh_preflight import plugin_preflight
+from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
+from mesh_recovery import classify_error, inspect_mission_recovery, verify_write_delivery
+from mesh_models_v2 import agy_model_status_v2, enrich_native_model_result
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1106,6 +1109,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .settings-drawer .runtime-row + .sync-row {padding:9px 12px 10px}
   #runtimeComposer {padding-top:6px;max-width:560px}
   .sync-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 12px; border-top:1px solid var(--border-subtle); }
+  .adv-fold { border-top:1px solid var(--border-subtle); padding:6px 12px 8px; font-size:11.5px; color:var(--text-3); }
+  .adv-fold summary { cursor:pointer; user-select:none; color:var(--text-2); font-weight:500; }
+  .adv-fold-body { margin-top:6px; display:flex; flex-direction:column; gap:5px; overflow-wrap:anywhere; }
 
   .kv-list { display: flex; flex-direction: column; border-radius: 11px; border: 1px solid var(--border-subtle); background: var(--surface-1); overflow: hidden; }
   .kv-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); font-size: 12.5px; }
@@ -1715,8 +1721,10 @@ function renderPipelineBanner(detail) {
   const cancel=(over?'<span class="pill-badge warn">' + uiLabel("超字数 · ")+over+uiLabel(" · 请人工核对") + '</span>':"")+button("cancel",uiLabel("取消任务"));
   const controls=(detail.jobs||[]).filter(j=>j.phase===failedPhase && ["failed","awaiting_reply"].includes(j.status)).map(j=>{
     const choices=(overviewData.agents||[]).filter(a=>!m.participants.includes(a.agent_id));
-    const status=j.status==="failed"?uiNotice(j.error)||uiLabel("执行失败"):j.stalled?uiLabel("长时间无回复"):j.slow?uiLabel("等待超时，请检查客户端"):j.delivery==="read"?uiLabel("已接单"):uiLabel("待接单");
-    return '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px"><strong>'+esc(actorOf(j.agent).name)+'</strong><span>'+esc(status)+'</span>'+
+    const errLbl=j.error_classification?.label?uiLabel(j.error_classification.label)+" · ":"";
+    const status=j.status==="failed"?(errLbl+(uiNotice(j.error)||uiLabel("执行失败"))):j.stalled?uiLabel("长时间无回复"):j.slow?uiLabel("等待超时，请检查客户端"):j.delivery==="read"?uiLabel("已接单"):uiLabel("待接单");
+    const timing=j.timing?'<span class="mono" style="font-size:10.5px;color:var(--text-3)">'+uiLabel("耗时 · 排队 ")+j.timing.queue_seconds+'s'+uiLabel(" · 总计 ")+j.timing.total_seconds+'s</span>':"";
+    return '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px"><strong>'+esc(actorOf(j.agent).name)+'</strong><span>'+esc(status)+'</span>'+timing+
       (j.status==="failed"||j.stalled?'<button class="btn" data-act="retry-job" data-val="'+esc(j.job_id)+'">' + uiLabel("重试") + '</button>':"")+
       (m.participants.length>1?button("skip",uiLabel("跳过"),j.job_id):"")+
       (choices.length?button("replace",uiLabel("替换成员"),j.job_id):"")+'</div>';
@@ -2242,13 +2250,18 @@ function renderAgentAutoSync(agent, busy, thread="") {
   var sync = overviewData.agent_auto_sync?.[agent.agent_id];
   let controls = integrationNote(agent,busy) + runtimeRow(agent.agent_id,"",thread);
   if(agent.agent_id==="antigravity" && agent.connected && overviewData.agy_model){
-    const {model,history,dispatch}=overviewData.agy_model;
-    const ids=[...new Set([model,...history].filter(Boolean))];
+    const agy=overviewData.agy_model;
+    const {model,history,dispatch,catalog,catalog_note,trace}=agy;
+    const catIds=(catalog||[]).map(x=>x.raw_id||x.model).filter(Boolean);
+    const ids=[...new Set([model,...catIds,...history].filter(Boolean))];
+    const nameById={};
+    (catalog||[]).forEach(x=>{ if(x.raw_id) nameById[x.raw_id]=x.name||x.raw_id; });
+    const mismatchHTML=trace?.mismatch?'<span style="color:var(--warn)">'+esc(uiLabel("模型不一致提示")+' · '+(trace.mismatch_note||""))+'</span>':"";
     controls+='<div class="sync-row"><div class="setting-info"><strong>' + uiLabel("派发模型") + '</strong>'+
       '<select class="modern-input" data-agy-model aria-label="' + uiLabel("反重力派发模型") + '">'+
-      '<option value="">' + uiLabel("宿主默认") + '</option>'+ids.map(id=>'<option value="'+esc(id)+'" '+(model===id?'selected':'')+'>'+esc(id)+'</option>').join("")+
+      '<option value="">' + uiLabel("宿主默认") + '</option>'+ids.map(id=>'<option value="'+esc(id)+'" '+(model===id?'selected':'')+'>'+esc(nameById[id]||id)+'</option>').join("")+
       '<option value="*">' + uiLabel("输入其他模型 ID…") + '</option></select>'+
-      '<span>' + uiLabel("最近回读 · ")+esc(history[0]||uiLabel("尚无记录"))+'</span></div>'+
+      '<span>' + esc(uiNotice(catalog_note||"")) + (history[0]?(" · "+uiLabel("最近回读 · ")+esc(history[0])):"") + '</span>'+mismatchHTML+'</div>'+
       '<button class="btn" data-act="agy-dispatch" '+(busy?"disabled":"")+'>' + uiLabel("主动派发 · ")+(dispatch?uiLabel("开"):uiLabel("关"))+'</button></div>';
   }
   if (!sync) return controls;
@@ -2408,26 +2421,34 @@ function renderNewMissionForm() {
 
   var checks = ags.map(function(a) {
     var on = nm.parts.indexOf(a.agent_id) >= 0;
+    var r = overviewData.readiness?.[a.agent_id];
     var sync = overviewData.agent_auto_sync?.[a.agent_id];
-    var ready = agentSyncListening(a.agent_id);
-    var dotCol = ready ? "var(--ok)" : "var(--warn)";
-    var modeTip = !sync ? uiLabel("手动 MCP 接入") : ready ? uiLabel("监听已启用") : sync.listening ? uiLabel("等待客户端监听") : uiLabel("自动同步已暂停");
+    var ready = r ? (r.state === "ready" || r.state === "busy") : agentSyncListening(a.agent_id);
+    var dotCol = ready ? "var(--ok)" : (r?.state === "needs_attention" ? "var(--danger)" : "var(--warn)");
+    var modeTip = r ? (uiLabel(r.label) + " · " + uiNotice(r.reason)) : (!sync ? uiLabel("手动 MCP 接入") : ready ? uiLabel("监听已启用") : sync.listening ? uiLabel("等待客户端监听") : uiLabel("自动同步已暂停"));
     return '<button class="fpill ' + (on ? "on" : "") + '" data-act="toggle-nm-part" data-val="' + esc(a.agent_id) + '" title="' + esc(modeTip) + '">' +
       '<span style="width:7px;height:7px;border-radius:50%;background:' + dotCol + '"></span>' +
-      '<span>' + esc(a.display_name) + (!sync ? uiLabel(" (需值守)") : "") + '</span>' +
+      '<span>' + esc(a.display_name) + (r && !r.can_auto_accept ? (" · " + uiLabel(r.label)) : (!sync ? uiLabel(" (需值守)") : "")) + '</span>' +
     '</button>';
   }).join("");
 
-  var offlineSelected = nm.parts.filter(function(pid) {
+  var notAutoReady = nm.parts.filter(function(pid) {
     if (nm.dispatch === "headless" && (pid === "codex" || pid === "dsh")) return false;
+    var r = overviewData.readiness?.[pid];
+    if (r) return !r.can_auto_accept;
     if (overviewData.agent_auto_sync?.[pid]) return !agentSyncListening(pid);
     var pst = overviewData.presence?.[pid]?.status || "offline";
     return pst !== "listening" && pst !== "online";
   });
-  var offlineWarnHTML = offlineSelected.length ? (
-    '<div style="margin-top:12px;padding:10px 13px;border-radius:10px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);font-size:12px;color:var(--warn);line-height:1.5">' +
-      '<strong>' + uiLabel("提示：") + '</strong>' + uiLabel("已勾选节点 ") + '<span class="mono">' + esc(offlineSelected.join(", ")) + '</span>' + uiLabel(" 当前尚未检测到活跃监听心跳。") +
-      uiLabel("若刚完成首次「一键挂载」，请先") + '<strong>' + uiLabel("重启一次对应客户端（Antigravity / DSH）") + '</strong>' + uiLabel("使其后台自动监听器生效，或在右上角齿轮设置中复制「接入指令」立即唤醒；否则任务将等待其上线后再继续推进。") +
+  var offlineWarnHTML = notAutoReady.length ? (
+    '<div style="margin-top:12px;padding:10px 13px;border-radius:10px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);font-size:12px;color:var(--warn);line-height:1.55">' +
+      '<strong>' + uiLabel("派发前接单检查：") + '</strong>' +
+      notAutoReady.map(function(pid) {
+        var r = overviewData.readiness?.[pid];
+        var label = r ? (uiLabel(r.label) + " — " + uiNotice(r.reason)) : uiLabel("等待客户端监听");
+        return '<div><span class="mono">' + esc(actorOf(pid).name) + '</span>: ' + esc(label) + '</div>';
+      }).join("") +
+      '<div style="margin-top:4px;color:var(--text-2)">' + uiLabel("留言仍会入箱，可前往设置开启主动派发、换成员或由人工领取。") + '</div>' +
     '</div>'
   ) : '';
 
@@ -2718,14 +2739,27 @@ function renderSettingsDrawer() {
       var badge = h.connected
         ? '<span style="color:var(--ok);font-weight:600">' + uiLabel("● 已挂载") + profTag + '</span>'
         : (h.detected ? '<span style="color:var(--warn)">' + uiLabel("○ 已识别 · 未开启") + '</span>' : '<span style="color:var(--text-3)">' + uiLabel("○ 未探测到") + '</span>');
+      var pres = overviewData.presence?.[h.agent_id];
+      var hbText = pres ? ((stLabels[pres.status] || pres.status) + (pres.seconds_ago != null ? (" · " + Math.round(pres.seconds_ago) + uiLabel("s 前")) : "")) : uiLabel("未在线");
+      var check = overviewData.plugin_checks?.[h.agent_id];
+      var advUpdate = (h.connected && check && check.status === "ok" && ["dsh","codex","antigravity"].includes(h.agent_id))
+        ? '<div><button class="micro-act" data-act="toggle-integration" data-target="' + esc(h.agent_id) + '" data-connect="1" ' + (busy ? "disabled" : "") + '>' + uiLabel("手动重新检查或更新插件") + '</button></div>'
+        : "";
+      var advHTML = '<details class="adv-fold"><summary>' + uiLabel("高级设置与诊断") + '</summary><div class="adv-fold-body">' +
+        '<div>' + uiLabel("探测路径 · ") + '<span class="mono">' + esc(h.detected_path || "—") + '</span></div>' +
+        '<div>' + uiLabel("心跳状态 · ") + '<span class="mono">' + esc(hbText) + '</span></div>' +
+        (check ? '<div><span data-plugin="' + esc(check.status) + '">' + esc(uiPluginNote(check.detail)) + '</span></div>' : '') +
+        (h.agent_id==="antigravity" && overviewData.agy_model?.model ? '<div>' + uiLabel("原始模型 ID · ") + '<span class="mono">' + esc(overviewData.agy_model.model) + '</span></div>' : '') +
+        advUpdate +
+      '</div></details>';
       return '<div><div class="kv-item">' +
         '<div style="display:flex;align-items:center;gap:9px;min-width:0">' +
           emblemHTML(h.agent_id, "sm") +
           '<div style="min-width:0"><div style="font-weight:600;font-size:12.5px">' + esc(h.display_name) + '</div>' +
-          '<div style="font-size:11px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + badge + ' · <span class="mono">' + esc(h.detected_path) + '</span></div></div>' +
+          '<div style="font-size:11px;color:var(--text-3)">' + badge + '</div></div>' +
         '</div>' +
         '<button class="ios-switch ' + (h.connected ? "on" : "") + '" ' + (busy ? "disabled" : "") + ' data-act="toggle-integration" data-target="' + esc(h.agent_id) + '" data-connect="' + (h.connected ? "0" : "1") + '"></button>' +
-      '</div>' + (h.agent_id==="codex"?sharedPicker():"") + renderAgentAutoSync(h, busy, h.agent_id==="codex"?sharedTarget:"") + '</div>';
+      '</div>' + (h.agent_id==="codex"?sharedPicker():"") + renderAgentAutoSync(h, busy, h.agent_id==="codex"?sharedTarget:"") + advHTML + '</div>';
     }).join("");
 
     var draft = ensureEnvDraft();
@@ -2834,15 +2868,31 @@ function renderSettingsDrawer() {
   } else {
     var jobRows = meta.jobs.length ? meta.jobs.map(function(j) {
       var cls = j.status === "completed" ? "ok" : (j.status === "failed" ? "err" : "warn");
+      var layers = j.layers ? (
+        '<div style="display:flex;flex-wrap:wrap;gap:5px;font-size:10.5px">' +
+          '<span class="pill-badge">' + uiLabel("消息 ") + esc(uiLabel(j.layers.message?.label || "")) + '</span>' +
+          '<span class="pill-badge">' + uiLabel("作业 ") + esc(uiLabel(j.layers.job?.label || "")) + '</span>' +
+          '<span class="pill-badge">' + uiLabel("成果 ") + esc(uiLabel(j.layers.artifact?.label || "")) + '</span>' +
+        '</div>'
+      ) : "";
+      var timing = j.timing ? (
+        '<div class="mono" style="font-size:10.5px;color:var(--text-3)">' +
+          esc(j.job_id) + ' · ' + uiLabel("耗时 · 排队 ") + j.timing.queue_seconds + 's' + uiLabel(" · 总计 ") + j.timing.total_seconds + 's' +
+        '</div>'
+      ) : "";
+      var errTag = j.error_classification ? '<span class="pill-badge err">' + esc(uiLabel(j.error_classification.label)) + '</span> ' : "";
       return '<div class="kv-item" style="flex-direction:column;align-items:stretch;gap:4px">' +
         '<div style="display:flex;justify-content:space-between;align-items:center">' +
           '<span><strong>' + esc(actorOf(j.agent).name) + '</strong> · <span class="mono" style="font-size:11px;color:var(--text-3)">' + esc(j.phase) + '</span></span>' +
           '<span class="pill-badge ' + cls + '">' + esc(j.status) + '</span>' +
         '</div>' +
+        layers + timing +
         (j.overflow ? '<div class="pill-badge warn">' + uiLabel("超字数 ")+esc(j.overflow)+'</div>' : '') +
-        (j.error ? '<div class="mono" style="font-size:11px;color:var(--danger)">' + esc(String(uiNotice(j.error)).slice(0, 160)) + '</div>' : '') +
+        (j.error ? '<div class="mono" style="font-size:11px;color:var(--danger)">' + errTag + esc(String(uiNotice(j.error)).slice(0, 160)) + '</div>' : '') +
       '</div>';
     }).join("") : '<div class="kv-item" style="color:var(--text-3)">' + uiLabel("当前任务暂无后台作业") + '</div>';
+    var lateCnt = (activeMissionDetail?.superseded_late_replies || []).length;
+    var lateNote = lateCnt ? ('<div class="kv-item" style="color:var(--text-3);font-size:11.5px">' + uiLabel("迟到旧回复 · ") + lateCnt + uiLabel("（已隔离，不参与本轮验收）") + '</div>') : "";
 
     var recRows = meta.receipts.length ? meta.receipts.map(function(r) {
       return '<div class="kv-item">' +
@@ -2854,7 +2904,7 @@ function renderSettingsDrawer() {
 
     bodyHTML =
       '<div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">' + uiLabel("任务后台作业 (Jobs)") + '</div>' +
-        '<div class="kv-list">' + jobRows + '</div>' +
+        '<div class="kv-list">' + jobRows + lateNote + '</div>' +
       '</div>' +
       '<div><div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">' + uiLabel("审计签名回执 (SHA-256 Receipts)") + '</div>' +
         '<div class="kv-list">' + recRows + '</div>' +
@@ -3791,19 +3841,7 @@ refresh("top").then(function() { scheduleNextRefresh(); });
 HTML_PAGE = HTML_PAGE.replace("<script>", "<script>" + UI_SCRIPT + WORKSPACE_UI + CONTROLS, 1)
 
 def agy_model_status():
-    selected = load_overrides().get("agy_dispatch_model") or ""
-    history = []
-    try:
-        state = json.loads((STATE_DIR / "agy-turn-state.json").read_text(encoding="utf-8"))
-        for row in sorted(state.values(),key=lambda x:x.get("dispatched_at",0),reverse=True):
-            model = agy_model_id(row.get("last_model"))
-            if model and model not in history:
-                history.append(model)
-            if len(history)>=24:
-                break
-    except (ValueError,OSError,AttributeError,TypeError):
-        pass
-    return {"model":selected,"history":history,"dispatch":agy_dispatch_enabled()}
+    return agy_model_status_v2(state_dir=STATE_DIR)
 
 
 def diagnostic_snapshot(bus):
@@ -3817,6 +3855,11 @@ def diagnostic_snapshot(bus):
         expired = conn.execute("SELECT COUNT(*) FROM delivery_claims WHERE expires_at <= ?", (time.time(),)).fetchone()[0]
         denied = conn.execute("SELECT COUNT(*) FROM mission_jobs WHERE error LIKE '%WinError 5%'").fetchone()[0]
         denied_events = conn.execute("SELECT COUNT(*) FROM messages WHERE kind='status' AND body LIKE '%WinError 5%'").fetchone()[0]
+        err_rows = [r[0] for r in conn.execute("SELECT error FROM mission_jobs WHERE error IS NOT NULL AND error != ''").fetchall()]
+    error_categories: Dict[str, int] = {}
+    for err_txt in err_rows:
+        code = classify_error(err_txt)["code"]
+        error_categories[code] = error_categories.get(code, 0) + 1
     return {
         "mesh": APP_VERSION, "platform": sys.platform, "os_release": platform.release(),
         "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
@@ -3824,6 +3867,7 @@ def diagnostic_snapshot(bus):
         "plugins": {k: v["status"] for k,v in plugin_preflight(get_config()).items()},
         "jobs": {k: counts.get(k, 0) for k in ("queued","running","awaiting_reply","completed","failed","retried")},
         "expired_claims": expired, "winerror5_jobs": denied, "winerror5_status_events": denied_events,
+        "error_categories": error_categories,
     }
 
 
@@ -4156,6 +4200,15 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             inc_arch = qs.get("include_archived", ["0"])[0] == "1"
             discovered = discover_all_agents(cfg)
             active_agents = self.bus.sync_catalog_roster(discovered)
+            checks = plugin_preflight(cfg) if qs.get("preflight") == ["1"] else {}
+            sync_states = self._agent_sync_states(discovered, cfg)
+            readiness_map = evaluate_all_readiness(
+                self.bus,
+                cfg=cfg,
+                discovered=discovered,
+                plugin_checks=checks or None,
+                sync_states=sync_states,
+            )
             self._send_json(
                 {
                     "bus": self.bus.bus_summary(),
@@ -4164,8 +4217,9 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     "discovered_agents": discovered,
                     "agy_model": agy_model_status(),
                     "model_hosts": mesh_native.live_hosts(),
-                    "plugin_checks": plugin_preflight(cfg) if qs.get("preflight") == ["1"] else {},
-                    "agent_auto_sync": self._agent_sync_states(discovered, cfg),
+                    "plugin_checks": checks,
+                    "readiness": readiness_map,
+                    "agent_auto_sync": sync_states,
                     "presence": self.bus.list_presence(),
                     "dsh_plugin": _get_dsh_plugin_status(),
                     "codex_mesh": {"enabled": self.codex_worker.enabled, "open_completed": cfg["codex_open_completed"]},
@@ -4201,6 +4255,50 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/diagnostics":
             self._send_json(diagnostic_snapshot(self.bus))
+            return
+
+        if path == "/api/readiness":
+            cfg = get_config()
+            qs = parse_qs(parsed.query)
+            agent_id = (qs.get("agent_id", [""])[0] or "").strip().lower()
+            mode = (qs.get("dispatch_mode", ["interactive"])[0] or "interactive").strip().lower()
+            req_write = qs.get("requires_write", ["0"])[0] == "1"
+            discovered = discover_all_agents(cfg)
+            sync_states = self._agent_sync_states(discovered, cfg)
+            if agent_id:
+                discovered_map = {str(d["agent_id"]).lower(): d for d in discovered if d.get("agent_id")}
+                self._send_json({
+                    "ok": True,
+                    "readiness": evaluate_agent_readiness(
+                        self.bus, agent_id, cfg=cfg, discovered_map=discovered_map,
+                        sync_states=sync_states, dispatch_mode=mode, requires_write=req_write,
+                    ),
+                })
+            else:
+                self._send_json({
+                    "ok": True,
+                    "readiness": evaluate_all_readiness(
+                        self.bus, cfg=cfg, discovered=discovered, sync_states=sync_states,
+                        dispatch_mode=mode, requires_write=req_write,
+                    ),
+                })
+            return
+
+        if path == "/api/track":
+            qs = parse_qs(parsed.query)
+            ident = (qs.get("id", [""])[0] or "").strip()
+            try:
+                self._send_json(query_tracking_status(self.bus, ident))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=404)
+            return
+
+        if path.startswith("/api/missions/") and path.endswith("/recovery"):
+            mid = path.split("/api/missions/", 1)[1].rsplit("/recovery", 1)[0].strip("/")
+            try:
+                self._send_json(inspect_mission_recovery(self.bus, mid))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=404)
             return
 
         if path == "/api/agents":
@@ -4295,7 +4393,28 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json(agy_model_status())
                 return
             if path == "/api/native-models":
-                self._send_json(mesh_native.sync(self.bus,payload["agent"],payload.get("thread"),payload.get("change")))
+                res = mesh_native.sync(self.bus, payload["agent"], payload.get("thread"), payload.get("change"))
+                self._send_json(
+                    enrich_native_model_result(
+                        payload["agent"], payload.get("thread"), res, written=bool(payload.get("change"))
+                    )
+                )
+                return
+            if path.startswith("/api/missions/") and path.endswith("/verify-delivery"):
+                mid = path.split("/api/missions/", 1)[1].rsplit("/verify-delivery", 1)[0].strip("/")
+                m = self.bus.get_mission(mid)
+                if not m:
+                    self._send_json({"ok": False, "error": f"Mission '{mid}' not found"}, status=404)
+                    return
+                self._send_json(
+                    verify_write_delivery(
+                        ro_roots=payload.get("ro_roots") or [],
+                        rw_roots=payload.get("rw_roots") or [],
+                        expected_files=payload.get("expected_files") or [],
+                        ro_snapshots=payload.get("ro_snapshots"),
+                        failure_text=str(payload.get("failure_text") or ""),
+                    )
+                )
                 return
             if path == "/api/workspace/validate":
                 self._send_json({"mounts": normalize_mounts(payload.get("mounts"))})

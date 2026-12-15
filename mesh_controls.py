@@ -42,6 +42,12 @@ document.addEventListener("click",async e=>{
   }catch(err){sharedMessage=err.message;}
   finally{e.target.disabled=false;renderUI(true);}
 });
+function readinessBadge(agentId){
+  const r=overviewData.readiness?.[agentId];
+  if(!r) return "";
+  const cls={ready:"ok",busy:"accent",sync_only:"warn",starting:"warn",needs_attention:"err",unknown:""}[r.state]||"";
+  return '<span class="pill-badge '+cls+'" data-readiness="'+esc(r.state)+'" title="'+esc(uiNotice(r.reason))+'">'+esc(uiLabel(r.label))+'</span>';
+}
 function integrationNote(agent,busy){
   const id=agent.agent_id;
   const support={
@@ -53,15 +59,19 @@ function integrationNote(agent,busy){
     "ds-bot":uiLabel("待验证 · Cordis 插件")
   }[id] || (overviewData.model_hosts?.includes(id) ? uiLabel("宿主适配器") : uiLabel("MCP · 需客户端收发"));
   const check=overviewData.plugin_checks?.[id];
+  const r=overviewData.readiness?.[id];
   const active=agentSyncListening(id);
   const state=overviewData.agent_auto_sync?.[id];
-  const live=agent.connected ? state&&!state.listening?uiLabel("同步已关"):active?uiLabel("近期监听在线"):state?uiLabel("等待监听心跳"):uiLabel("待端内确认") : "";
-  const update=agent.connected && check && (check.status!=="ok" || id==="dsh");
-  const hint=check && (agent.connected || check.status==="warning" || check.status==="unknown");
+  const live=r ? "" : (agent.connected ? state&&!state.listening?uiLabel("同步已关"):active?uiLabel("近期监听在线"):state?uiLabel("等待监听心跳"):uiLabel("待端内确认") : "");
+  // 1.6.0: Hide DSH plugin update button when plugin check is ok; surface repair action when warning/missing/unknown.
+  const update=agent.connected && check && check.status!=="ok";
+  const hint=check && (check.status!=="ok" || (agent.connected && !r));
+  const warnReason=r && r.state!=="ready" && r.state!=="busy" ? r.reason : "";
   const button=update?'<button class="micro-act" data-act="toggle-integration" data-target="'+esc(id)+'" data-connect="1" '+
     (busy?'disabled':'')+'>'+(id==="dsh"?uiLabel("更新 DSH 插件"):id==="codex"?uiLabel("更新 Codex 接入"):uiLabel("更新反重力插件"))+'</button>':"";
-  return '<div class="adapter-note" data-adapter="'+esc(id)+'"><span>'+esc(support)+'</span>'+
+  return '<div class="adapter-note" data-adapter="'+esc(id)+'">'+readinessBadge(id)+'<span>'+esc(support)+'</span>'+
     (live?'<span style="color:var(--'+(active?"ok":"text-3")+')">'+esc(live)+'</span>':"")+
+    (warnReason?'<span style="flex:1 1 70%;color:var(--'+(r.state==="needs_attention"?"danger":"warn")+')">'+esc(uiNotice(warnReason))+'</span>':"")+
     (hint?'<span data-plugin="'+esc(check.status)+'" style="flex:1 1 70%;color:var(--'+
       (check.status==="ok"?"text-3":"warn")+')">'+esc(uiPluginNote(check.detail))+'</span>':"")+button+'</div>';
 }
@@ -83,14 +93,17 @@ function runtimeRow(agent,title="",thread=""){
   const levels=chosen?.levels||[];
   const effortOptions=levels.map(l=>[l,l]);
   if(!levels.includes(current.effort))effortOptions.unshift(["",current.effort||chosen?.defaultEffort||uiLabel("默认")]);
-  const label=view.dynamic?uiLabel("宿主当前会话"):agent==="opencode"&&!live?uiLabel("用户配置 · 仅列出已声明模型"):thread.startsWith("shared:")?uiLabel("共享会话 · ")+thread.slice(-8):thread?uiLabel("当前会话"):uiLabel("客户端默认 · 不代表已打开的输入框");
+  const scopeTag=view.scope_label?uiLabel(view.scope_label):"";
+  const verifyTag=view.verification_label?(" · "+uiLabel(view.verification_label)):"";
+  const label=view.dynamic?uiLabel("宿主当前会话"):agent==="opencode"&&!live?uiLabel("用户配置 · 仅列出已声明模型"):thread.startsWith("shared:")?uiLabel("共享会话 · ")+thread.slice(-8):scopeTag?(scopeTag+verifyTag):(thread?uiLabel("当前会话"):uiLabel("客户端默认 · 不代表已打开的输入框"));
+  const mismatch=view.trace?.mismatch?'<small style="flex-basis:100%;color:var(--warn)">'+esc(uiLabel("模型不一致提示")+' · '+(view.trace.mismatch_note||""))+'</small>':"";
   const note=view.saving?uiLabel("正在写入并核对…"):view.error||(!models.length?uiLabel("等待客户端目录"):label);
   return '<div class="runtime-row" data-runtime="'+esc(agent)+'" data-thread="'+esc(thread)+'">'+
     (title?'<strong>'+esc(title)+'</strong>':'')+
     '<label>' + uiLabel("模型") + '<select title="'+esc(chosen?.name||current.model||"")+'" data-option="model" '+(disabled?"disabled":"")+'>'+choices(modelOptions,chosen?current.model:"")+'</select></label>'+
     '<label>' + uiLabel("推理强度") + '<select data-option="effort" '+(disabled||!levels.length?"disabled":"")+'>'+
     (levels.length?choices(effortOptions,current.effort||""):'<option>'+esc(current.effort||'—')+'</option>')+'</select></label>'+
-    '<small style="flex-basis:100%;overflow-wrap:anywhere">'+esc(uiNotice(note))+'</small></div>';
+    '<small style="flex-basis:100%;overflow-wrap:anywhere">'+esc(uiNotice(note))+'</small>'+mismatch+'</div>';
 }
 function syncRuntimeComposer(){
   const slot=meshId("runtimeComposer");
