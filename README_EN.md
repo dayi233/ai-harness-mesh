@@ -1,6 +1,6 @@
 # AI Harness Mesh
 
-**v1.6.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.6.0.md) · [Test record](TEST-REPORT-1.6.0.md)
+**v1.7.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.7.0.md) · [Test record](TEST-REPORT-1.7.0.md)
 
 Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
 
@@ -31,7 +31,14 @@ Select a client under Settings to see the scope below its controls. Set up Codex
 
 **Known Windows limitation** — Codex acknowledged the approved directory and workspace write mode in the live check, but the host denied file creation. Start with a read-only mission. Directory writes remain experimental. Check the actual files before accepting a result or retrying a failed handoff.
 
-## Available in 1.6.0
+## Available in 1.7.0
+
+- **Backend mission orchestrator & workflow depth (1.6.x):** Mission policies (`single`, `quick_review`, `full_team`), presets (`quick_review`, `deep_review`, `cost_saving`), and a background `MissionOrchestratorWorker` advance authorized read-only phases even when no console tab is open, while pausing on write candidates/RW mounts or reply-length overflow and never auto-resolving missions.
+- **Evidence-first collaboration & per-claim review (1.7.x):** Optional anonymous peer review (`方案 A/B/C` in prompts while preserving real authors on the bus), per-claim review board (`pending`, `verified`, `adopted`, `rejected`, `unreproducible`; majority vote never counts as verification), mission-scoped shared ledger automatically injected into replacement handoffs with zero cross-mission leakage, follow-up directive stage indicators (`queued` vs `next_turn`), honest local metrics (`token_usage="unknown"` when unreported), pre-send recipient/data-scope disclosure, and per-mission local attachment cleanup.
+- **Expanded MCP mission tools (21 total):** Added `bridge_create_mission`, `bridge_dispatch_mission`, `bridge_mission_progress`, `bridge_cancel_mission`, `bridge_request_acceptance`, and `bridge_manage_claims` with strict read-only creation and human-only final acceptance invariants.
+- **Modularized console frontend:** Extracted `mesh_ui_styles.py` and `mesh_collab_ui.py` from `bridge_gui.py`.
+
+## Previously in 1.6.0
 
 - **Unified readiness & three-layer tracking (1.5.1):** The console UI and MCP server share one 6-state readiness evaluator (Ready / Busy / Sync only / Starting / Needs attention / Unconfirmed) and surface pre-dispatch reasons (such as Antigravity sync-only mode). Query separated Message, Job, and Artifact layers by `job_id` or `message_id` via `/api/track` or `bridge_query_status`.
 - **Error taxonomy, timing breakdown & safe recovery (1.5.2):** Categorizes quota exhaustion, rate limits, busy sessions, host write denials, network interruptions, cold starts, and stalls; separates queue, first-response, stall, and total duration; blocks duplicate dispatch while claims or streams are active; distinguishes stopped dispatch from host stop confirmation; adds isolated RO/RW disk delivery verification with redacted evidence export.

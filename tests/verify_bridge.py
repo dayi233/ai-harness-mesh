@@ -361,7 +361,7 @@ def test_mcp_stdio_across_harnesses(tmp_dir: Path) -> Dict[str, Any]:
         ],
     )
 
-    _assert(r_agy["tool_count"] == 15 and r_codex["tool_count"] == 15 and r_dsh["tool_count"] == 15, "Expected 15 MCP tools")
+    _assert(r_agy["tool_count"] == 21 and r_codex["tool_count"] == 21 and r_dsh["tool_count"] == 21, "Expected 21 MCP tools")
     _assert(r_dsh["negotiated_version"] == "2026-07-28", "DSH 2026-07-28 protocol negotiation failed")
     guidance_res = json.loads(r_dsh["call_results"][2]["result"]["content"][0]["text"])
     _assert(guidance_res.get("ok") and guidance_res["guidance_message"]["kind"] == "guidance", "bridge_log_guidance failed")
@@ -393,7 +393,7 @@ def test_mcp_stdio_across_harnesses(tmp_dir: Path) -> Dict[str, Any]:
             },
         ],
     )
-    _assert(r_4th["tool_count"] == 15, "4th dynamic agent should receive all 15 MCP tools")
+    _assert(r_4th["tool_count"] == 21, "4th dynamic agent should receive all 21 MCP tools")
     st_4th = json.loads(r_4th["call_results"][0]["result"]["content"][0]["text"])
     _assert(any(a["agent_id"] == "claude-code" for a in st_4th["registered_agents"]), "claude-code auto-registration failed")
 

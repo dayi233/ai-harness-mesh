@@ -17,8 +17,8 @@ from typing import Any, BinaryIO, Dict, List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 
-from bridge_bus import BridgeBus
-from bridge_config import VALID_AGENTS, get_config
+from bridge_bus import BridgeBus, check_compliance_and_secrets
+from bridge_config import APP_VERSION, VALID_AGENTS, get_config
 from bridge_runners import delegate_headless_task
 from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
 
@@ -46,6 +46,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
             "bridge_get_thread",
             "bridge_list_threads",
             "bridge_get_mission",
+            "bridge_mission_progress",
         }
         for t in tools_list:
             is_ro = t["name"] in readonly_names
@@ -418,6 +419,143 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "bridge_create_mission",
+            "description": (
+                "Create a read-only multi-agent Mission on the Mesh bus with collaboration depth "
+                "(`single`, `quick_review`, or `full_team`), optional preset, and anonymous review policy. "
+                "MCP-created missions are strictly read-only; write grants and final acceptance remain human-only."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short mission title."},
+                    "goal": {"type": "string", "description": "Concrete mission goal."},
+                    "participants": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Registered agent IDs to participate; defaults to currently registered agents.",
+                    },
+                    "scope": {"type": "string", "default": ""},
+                    "acceptance": {"type": "string", "default": ""},
+                    "workdir": {"type": "string", "default": ""},
+                    "workflow_mode": {
+                        "type": "string",
+                        "enum": ["single", "quick_review", "full_team"],
+                        "default": "full_team",
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["", "quick_review", "deep_review", "cost_saving"],
+                        "default": "",
+                    },
+                    "anonymous_review": {"type": "boolean", "default": False},
+                    "max_reply_chars": {"type": "integer", "minimum": 1, "maximum": 50000},
+                },
+                "required": ["title", "goal"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_dispatch_mission",
+            "description": (
+                "Dispatch a read-only mission phase (`proposal` or `review`) in `interactive` or `headless` mode. "
+                "Never approves write charters or alters user write boundaries."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "phase": {"type": "string", "enum": ["proposal", "review"], "default": "proposal"},
+                    "dispatch_mode": {"type": "string", "enum": ["interactive", "headless"], "default": "interactive"},
+                    "timeout_sec": {"type": "integer", "default": 180, "minimum": 30, "maximum": 580},
+                },
+                "required": ["mission_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_mission_progress",
+            "description": (
+                "Inspect a mission's unified progress in one call: phase, policy, per-member readiness & "
+                "3-layer status, timing, retries, claim verification counts, and pending blockers."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                },
+                "required": ["mission_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_cancel_mission",
+            "description": (
+                "Cancel future orchestration for a mission and withdraw unread messages without terminating "
+                "already-running external host sessions (returns explicit stop semantics)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "reason": {"type": "string", "default": ""},
+                },
+                "required": ["mission_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_request_acceptance",
+            "description": (
+                "Submit an acceptance request to the human operator when work is ready for review. "
+                "Does NOT resolve or close the mission; final acceptance stays strictly human in the Console."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "summary": {"type": "string", "description": "Deliverable summary and evidence pointers."},
+                    "verification_steps": {"type": "string", "default": ""},
+                },
+                "required": ["mission_id", "summary"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_manage_claims",
+            "description": (
+                "Manage mission-scoped per-claim reviews and shared mission ledger entries "
+                "(`list`, `create`, `update`, `add_ledger`, `list_ledger`, `disagreements`). "
+                "Never treats majority vote as verification."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "update", "add_ledger", "list_ledger", "disagreements"],
+                    },
+                    "source_message_id": {"type": "string"},
+                    "claim_id": {"type": "string"},
+                    "claim_text": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "verified", "adopted", "rejected", "unreproducible"],
+                    },
+                    "rationale": {"type": "string"},
+                    "verification_method": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["requirement_change", "decision", "disagreement", "assignment", "evidence", "next_step"],
+                    },
+                    "summary": {"type": "string"},
+                },
+                "required": ["mission_id", "action"],
+                "additionalProperties": False,
+            },
+        },
     ])
 
 
@@ -688,6 +826,230 @@ class BridgeMCPServer:
                 )
             return {"ok": True, "guidance_message": g_msg, "adjustment_message": adj_msg}
 
+        if name == "bridge_create_mission":
+            from mesh_orchestrator import MISSION_PRESETS
+
+            title = str(args.get("title") or "").strip()
+            goal = str(args.get("goal") or "").strip()
+            scope = str(args.get("scope") or "").strip()
+            acceptance = str(args.get("acceptance") or "").strip()
+            workdir = str(args.get("workdir") or "").strip()
+            if not title or not goal:
+                raise ValueError("`title` and `goal` are required.")
+            check_compliance_and_secrets(payload_text="\n".join([title, goal, scope, acceptance]))
+
+            reg = self.bus.registered_agent_ids()
+            parts = args.get("participants")
+            if parts is None:
+                parts = list(reg)
+            else:
+                parts = [str(p).strip().lower() for p in parts if str(p).strip()]
+            if not parts or len(parts) != len(set(parts)):
+                raise ValueError("participants must be a non-empty list of unique registered agent IDs.")
+            unknown = [p for p in parts if p not in reg]
+            if unknown:
+                raise ValueError(f"Unknown agent(s): {unknown}. Registered: {reg}")
+
+            preset = str(args.get("preset") or "").strip().lower()
+            wf = "full_team"
+            include_review = True
+            anon = False
+            max_chars = None
+            if preset:
+                if preset not in MISSION_PRESETS:
+                    raise ValueError(f"Unknown preset '{preset}'")
+                pdef = MISSION_PRESETS[preset]
+                wf = pdef["workflow_mode"]
+                include_review = bool(pdef["include_review"])
+                anon = bool(pdef["anonymous_review"])
+                if pdef.get("recommended_max_chars"):
+                    max_chars = int(pdef["recommended_max_chars"])
+            if "workflow_mode" in args and args["workflow_mode"] is not None:
+                wf = str(args["workflow_mode"]).strip().lower()
+                include_review = wf == "full_team"
+            if "anonymous_review" in args and args["anonymous_review"] is not None:
+                anon = bool(args["anonymous_review"])
+            if "max_reply_chars" in args and args["max_reply_chars"] is not None:
+                max_chars = args["max_reply_chars"]
+            if wf == "single" and len(parts) > 1:
+                raise ValueError("workflow_mode='single' accepts exactly 1 participant.")
+
+            # MCP-created missions are strictly read-only; no write paths or RW mounts may be self-granted.
+            brief: Dict[str, Any] = {
+                "goal": goal,
+                "scope": scope,
+                "acceptance": acceptance,
+                "workdir": workdir,
+                "candidate_write_paths": "",
+                "mounts": [],
+                "created_via_mcp_agent": self.agent_id,
+            }
+            if max_chars is not None:
+                if type(max_chars) is not int or not 1 <= max_chars <= 50000:
+                    raise ValueError("max_reply_chars must be an integer between 1 and 50000.")
+                brief["max_reply_chars"] = max_chars
+
+            m = self.bus.create_mission(title=title, brief=brief, participants=parts)
+            pol = self.bus.save_mission_policy(
+                m["mission_id"],
+                workflow_mode=wf,
+                preset=preset,
+                auto_advance=False,
+                include_review=include_review,
+                anonymous_review=anon,
+                dispatch_mode="interactive",
+            )
+            return {"ok": True, "mission": m, "policy": pol, "read_only_enforced": True}
+
+        if name == "bridge_dispatch_mission":
+            from bridge_missions import start_peer_reviews, start_proposals
+            from mesh_evidence import require_mission_actor
+
+            mid = str(args.get("mission_id") or "").strip()
+            m = self.bus.get_mission(mid)
+            if not m:
+                raise ValueError(f"Mission '{mid}' not found.")
+            require_mission_actor(m, self.agent_id, "dispatch")
+            phase = str(args.get("phase") or "proposal").strip().lower()
+            dmode = str(args.get("dispatch_mode") or "interactive").strip().lower()
+            timeout = int(args.get("timeout_sec", 180))
+            if phase == "proposal":
+                return start_proposals(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode)
+            if phase == "review":
+                return start_peer_reviews(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode)
+            raise ValueError("phase must be 'proposal' or 'review'")
+
+        if name == "bridge_mission_progress":
+            from mesh_orchestrator import build_mission_progress_report
+
+            return build_mission_progress_report(self.bus, str(args.get("mission_id") or "").strip())
+
+        if name == "bridge_cancel_mission":
+            from bridge_missions import mission_control
+            from mesh_evidence import require_mission_actor
+
+            mid = str(args.get("mission_id") or "").strip()
+            m = self.bus.get_mission(mid)
+            if not m:
+                raise ValueError(f"Mission '{mid}' not found.")
+            require_mission_actor(m, self.agent_id, "cancel")
+            reason = str(args.get("reason") or "").strip()
+            if reason:
+                check_compliance_and_secrets(payload_text=reason)
+            res = mission_control(self.bus, mid, "cancel")
+            if reason:
+                self.bus.send_message(
+                    sender=self.agent_id,
+                    recipient="broadcast",
+                    kind="status",
+                    thread_id=res["mission"]["thread_id"],
+                    subject=f"[{self.agent_id} 取消编排说明]",
+                    body=reason,
+                    authorization_source=f"MCP bridge_cancel_mission by {self.agent_id}",
+                    allow_duplicate=True,
+                )
+            return res
+
+        if name == "bridge_request_acceptance":
+            from mesh_evidence import add_ledger_entry, build_disagreement_summary, require_mission_actor
+
+            mid = str(args.get("mission_id") or "").strip()
+            summary = str(args.get("summary") or "").strip()
+            ver = str(args.get("verification_steps") or "").strip()
+            if not summary:
+                raise ValueError("summary is required")
+            check_compliance_and_secrets(payload_text="\n".join([summary, ver]))
+            m = self.bus.get_mission(mid)
+            if not m:
+                raise ValueError(f"Mission '{mid}' not found.")
+            require_mission_actor(m, self.agent_id, "request_acceptance")
+            if m["status"] in ("cancelled", "resolved"):
+                raise ValueError(f"Mission '{mid}' is already {m['status']}.")
+            body = f"【提请人工验收】\n{summary}"
+            if ver:
+                body += f"\n\n【建议验证步骤】\n{ver}"
+            body += "\n\n（说明：最终验收与结项仅可由人类在总控制台点击确认，智能体不可代为结项。）"
+            msg = self.bus.send_message(
+                sender=self.agent_id,
+                recipient="user",
+                kind="status",
+                subject=f"[提请人工验收] {m['title']}",
+                body=body,
+                thread_id=m["thread_id"],
+                authorization_source=f"MCP acceptance request by {self.agent_id}",
+                allow_duplicate=True,
+            )
+            add_ledger_entry(
+                self.bus,
+                mid,
+                category="next_step",
+                summary=f"已由 {self.agent_id} 提请人工验收：{summary[:300]}",
+                author=self.agent_id,
+                source_message_id=msg["message_id"],
+            )
+            return {
+                "ok": True,
+                "mission_id": mid,
+                "mission_status": m["status"],
+                "acceptance_requested": True,
+                "human_action_required": True,
+                "message": msg,
+                "disagreement_summary": build_disagreement_summary(self.bus, mid),
+            }
+
+        if name == "bridge_manage_claims":
+            from mesh_evidence import (
+                add_ledger_entry,
+                build_disagreement_summary,
+                create_claim,
+                list_claims,
+                list_ledger_entries,
+                update_claim_status,
+            )
+
+            mid = str(args.get("mission_id") or "").strip()
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list":
+                return {"ok": True, "claims": list_claims(self.bus, mid, source_message_id=args.get("source_message_id"))}
+            if act == "create":
+                c = create_claim(
+                    self.bus,
+                    mid,
+                    source_message_id=str(args.get("source_message_id") or ""),
+                    claim_text=str(args.get("claim_text") or ""),
+                    status=str(args.get("status") or "pending"),
+                    rationale=str(args.get("rationale") or ""),
+                    verification_method=str(args.get("verification_method") or ""),
+                    reviewed_by=self.agent_id,
+                )
+                return {"ok": True, "claim": c}
+            if act == "update":
+                c = update_claim_status(
+                    self.bus,
+                    mid,
+                    str(args.get("claim_id") or ""),
+                    status=str(args.get("status") or ""),
+                    rationale=args.get("rationale"),
+                    verification_method=args.get("verification_method"),
+                    reviewed_by=self.agent_id,
+                )
+                return {"ok": True, "claim": c}
+            if act == "add_ledger":
+                e = add_ledger_entry(
+                    self.bus,
+                    mid,
+                    category=str(args.get("category") or ""),
+                    summary=str(args.get("summary") or ""),
+                    author=self.agent_id,
+                    source_message_id=args.get("source_message_id"),
+                )
+                return {"ok": True, "entry": e}
+            if act == "list_ledger":
+                return {"ok": True, "entries": list_ledger_entries(self.bus, mid)}
+            if act == "disagreements":
+                return {"ok": True, **build_disagreement_summary(self.bus, mid)}
+            raise ValueError(f"Unsupported action: {act}")
+
         raise ValueError(f"Unknown tool: {name}")
 
     def handle_rpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -722,7 +1084,7 @@ class BridgeMCPServer:
                     },
                     "serverInfo": {
                         "name": "ai-harness-bridge",
-                        "version": "1.0.0",
+                        "version": APP_VERSION,
                     },
                     "instructions": instructions,
                 },

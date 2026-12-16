@@ -76,14 +76,25 @@ def withdraw(bus, payload):
 
 
 def annotate(bus, detail):
-    """Show an inbox state separately from the existence of a final reply."""
+    """Show inbox state and explicit effective turn stage separately from final reply existence."""
     rows = [m for m in detail["messages"] if m["authorization_source"] == ORIGIN
             and m["sender"] == "user" and m["recipient"] != "broadcast"]
     if rows:
+        tid = rows[0]["thread_id"]
+        now = time.time()
         with bus._connect() as conn:
-            claimed = {r[0] for r in conn.execute(
-                """SELECT c.message_id FROM delivery_claims c JOIN messages m USING(message_id)
-                   WHERE m.thread_id=? AND c.expires_at>?""", (rows[0]["thread_id"],time.time()))}
+            claim_rows = conn.execute(
+                """SELECT c.message_id, c.agent_id FROM delivery_claims c JOIN messages m USING(message_id)
+                   WHERE m.thread_id=? AND c.expires_at>?""", (tid, now)
+            ).fetchall()
+        claimed = {r[0] for r in claim_rows}
+        busy_agents = {str(r[1]).lower() for r in claim_rows}
+        streams = detail.get("live_streams")
+        if streams is None:
+            streams = bus.list_live_streams(tid)
+        for ls in (streams or []):
+            if ls.get("agent_id"):
+                busy_agents.add(str(ls["agent_id"]).lower())
         failures = {(m["in_reply_to"], m["sender"]) for m in detail["messages"]
                     if m["kind"] == "status" and ("失败" in m["subject"] or "异常" in m["subject"])}
         for msg in rows:
@@ -93,4 +104,14 @@ def annotate(bus, detail):
             if status != "replied" and (msg["message_id"], msg["recipient"]) in failures:
                 status = "failed"
             msg["directive_status"] = status
+            if status == "unread" and str(msg["recipient"]).lower() in busy_agents:
+                msg["directive_stage"] = "next_turn"
+            elif status == "unread":
+                msg["directive_stage"] = "queued"
+            elif status == "claimed":
+                msg["directive_stage"] = "claimed"
+            elif status == "read":
+                msg["directive_stage"] = "read_in_progress"
+            else:
+                msg["directive_stage"] = status
     return detail

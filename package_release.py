@@ -27,7 +27,7 @@ TESTS = """
 acceptance_stress check_browser check_desktop check_dsh check_shared_codex soak_bus soak_console check_package
 test_acp test_agy_errors test_beta test_codex_reliability test_compat_matrix test_directives
 test_hosts test_inputs test_lifecycle test_mission_control test_native test_opencode
-test_preflight test_readiness test_recovery test_models_v2 test_v160_http test_workflow test_workspace test_release_packaging test_i18n verify_bridge verify_release
+test_preflight test_readiness test_recovery test_models_v2 test_v160_http test_orchestrator test_evidence test_v170_http test_workflow test_workspace test_release_packaging test_i18n verify_bridge verify_release
 """.split()
 
 

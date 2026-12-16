@@ -21,6 +21,7 @@ from mesh_workspace import mount_context, validate_write_paths
 from mesh_directives import withdraw_pending, recipients
 from mesh_readiness import build_three_layer_status, evaluate_agent_readiness, evaluate_all_readiness
 from mesh_recovery import classify_error, compute_job_timing, redact_diagnostic_text, snapshot_directory, stop_semantics
+from mesh_evidence import build_disagreement_summary, build_replacement_context, list_ledger_entries
 
 
 def _is_auto_stream_agent(agent_id: str) -> bool:
@@ -56,7 +57,27 @@ def _format_brief_text(mission: Dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
-def _proposal_prompt(mission: Dict[str, Any], agent: str) -> str:
+def _proposal_prompt(mission: Dict[str, Any], agent: str, *, workflow_mode: str = "full_team") -> str:
+    wf = (workflow_mode or "full_team").strip().lower()
+    if wf == "quick_review":
+        return (
+            f"你是参与本次任务的智能体 `{agent}`。用户已通过总控制台下达【快速复核】任务书（只读，跳过完整互评）。\n"
+            "请严格保持只读，不要修改任何文件，也不要无故扫描无关目录。\n"
+            "请用简洁清晰的中文独立核查并输出：\n"
+            "1. 关键发现与可核查证据（标明文件/数据来源，勿臆测）；\n"
+            "2. 风险、反例或尚未证实的假设；\n"
+            "3. 最小可行验证步骤与建议结论。\n\n"
+            "--- 任务书 ---\n"
+            + _format_brief_text(mission)
+        )
+    if wf == "single":
+        return (
+            f"你是本次任务的唯一执行智能体 `{agent}`。当前处于【单智能体分析与准备（只读）】阶段。\n"
+            "请严格保持只读，不要修改任何文件。\n"
+            "请用简洁清晰的中文输出你的执行方案、关键风险点、验证门槛和具体步骤（3-6 步）。\n\n"
+            "--- 任务书 ---\n"
+            + _format_brief_text(mission)
+        )
     return (
         f"你是参与本次任务的智能体 `{agent}`。用户已通过总控制台下达任务书，当前处于【第 1 阶段：只读方案征集】。\n"
         "请严格保持只读，不要修改任何文件，也不要无故扫描无关目录。\n"
@@ -70,17 +91,42 @@ def _proposal_prompt(mission: Dict[str, Any], agent: str) -> str:
     )
 
 
-def _review_prompt(mission: Dict[str, Any], agent: str, proposals: List[Dict[str, Any]]) -> str:
+def _review_prompt(
+    mission: Dict[str, Any],
+    agent: str,
+    proposals: List[Dict[str, Any]],
+    *,
+    anonymous: bool = False,
+) -> str:
     prop_blocks = []
-    for p in proposals:
-        prop_blocks.append(f"### 来自 `{p['sender']}` 的原方案 (msg_id={p['message_id']})\n{p['body']}")
+    if anonymous:
+        import hashlib
+        ordered = sorted(
+            proposals,
+            key=lambda x: hashlib.sha256(f"{mission['mission_id']}:{x.get('message_id') or ''}".encode("utf-8")).hexdigest(),
+        )
+        for idx, p in enumerate(ordered):
+            label = chr(ord("A") + (idx % 26)) if idx < 26 else str(idx + 1)
+            prop_blocks.append(f"### 方案 {label}\n{p['body']}")
+        intro = (
+            f"你是参与本次任务的智能体 `{agent}`。当前处于【第 2 阶段：匿名交叉互评（只读）】。\n"
+            "本次已启用匿名互评：以下各方案已隐去作者身份与消息编号（仅标记为方案 A/B/C…）以降低群体偏见；系统总线仍保留真实来源供人类操作者核查。\n"
+            "请完全基于证据与可证伪性审阅各方案，并在点评中用「方案 A / 方案 B…」指代：\n"
+        )
+    else:
+        for p in proposals:
+            prop_blocks.append(f"### 来自 `{p['sender']}` 的原方案 (msg_id={p['message_id']})\n{p['body']}")
+        intro = (
+            f"你是参与本次任务的智能体 `{agent}`。当前处于【第 2 阶段：交叉互评（只读）】。\n"
+            "以下是所有已提交的原方案。请你客观审阅其他成员的方案，并用简洁清晰的中文给出点评：\n"
+        )
+    ref_hint = "（以方案 A/B… 指代具体结论）" if anonymous else "（按 msg_id 引用具体结论）"
     return (
-        f"你是参与本次任务的智能体 `{agent}`。当前处于【第 2 阶段：交叉互评（只读）】。\n"
-        "以下是所有已提交的原方案。请你客观审阅其他成员的方案，并用简洁清晰的中文给出点评：\n"
-        "1. 值得采纳的亮点；\n"
-        "2. 潜在遗漏、冲突或写入边界风险；\n"
-        "3. 你建议用户最终拍板时如何整合（主导方、分工微调、验证顺序）。\n\n"
-        "--- 任务书 ---\n"
+        intro
+        + f"1. 值得采纳的亮点{ref_hint}；\n"
+        + "2. 潜在遗漏、冲突、不可复现点或写入边界风险；\n"
+        + "3. 你建议用户最终拍板时如何整合（主导方、分工微调、最小验证步骤）。\n\n"
+        + "--- 任务书 ---\n"
         + _format_brief_text(mission)
         + "\n\n--- 已收集方案 ---\n"
         + "\n\n".join(prop_blocks)
@@ -203,8 +249,9 @@ def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous
             return {"ok": True, "job_id": new_id}
         if agent not in ("codex", "dsh"):
             raise ValueError("该成员不支持后台运行")
-        prompt = (_proposal_prompt(mission, agent) if phase == "proposal" else
-                  _review_prompt(mission, agent, collect_phase_messages(bus, mission)["proposals"]))
+        policy = bus.get_mission_policy(mission_id)
+        prompt = (_proposal_prompt(mission, agent, workflow_mode=policy["workflow_mode"]) if phase == "proposal" else
+                  _review_prompt(mission, agent, collect_phase_messages(bus, mission)["proposals"], anonymous=bool(policy.get("anonymous_review"))))
         args = (str(bus.db_path), mission_id, mission["thread_id"], new_id, phase, agent,
                 prompt, mission["brief"].get("workdir") or None, timeout)
     threading.Thread(target=_run_headless_job, args=args, daemon=True).start()
@@ -286,8 +333,12 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
                 bus.update_mission(mid,lead=None)
             note = f"用户从后续流程移除 {old}"
             if action == "replace":
-                prompt = (_proposal_prompt(m,replacement) if phase=="proposal" else
-                          _review_prompt(m,replacement,detail["proposals"]))
+                policy = bus.get_mission_policy(mid)
+                prompt = (_proposal_prompt(m,replacement,workflow_mode=policy["workflow_mode"]) if phase=="proposal" else
+                          _review_prompt(m,replacement,detail["proposals"],anonymous=bool(policy.get("anonymous_review"))))
+                handoff_ctx = build_replacement_context(bus, mid)
+                if handoff_ctx:
+                    prompt = prompt + "\n\n" + handoff_ctx
                 req = bus.send_message(sender="user",recipient=replacement,kind="task_request",
                     subject=f"[替补 · 端内显化] {m['title']}",body=prompt,
                     evidence=m["brief"].get("attachments",[]),thread_id=tid,
@@ -435,6 +486,9 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
                 "error_classification": classify_error(failure["body"]) if failure else None}
     return {
         "mission": current_mission,
+        "policy": bus.get_mission_policy(current_mission["mission_id"]),
+        "claims_summary": build_disagreement_summary(bus, current_mission["mission_id"]),
+        "ledger_count": len(list_ledger_entries(bus, current_mission["mission_id"])),
         "handoff": info,
         "receipt_id": _receipt(thread_data["messages"], mission),
         "thread": thread_data["thread"],
@@ -553,10 +607,11 @@ def start_proposals(
         workdir = (mission["brief"].get("workdir") or "").strip() or None
         launched: List[Dict[str, Any]] = []
 
+        policy = bus.get_mission_policy(mission_id)
         for agent in mission["participants"]:
             job_id = bus.create_job(mission_id, "proposal", agent,
                 "headless" if mode == "headless" and agent in ("codex", "dsh") else "interactive", timeout_sec)
-            prompt = _proposal_prompt(mission, agent)
+            prompt = _proposal_prompt(mission, agent, workflow_mode=policy["workflow_mode"])
             if mode == "headless" and agent in ("codex", "dsh"):
                 t = threading.Thread(
                     target=_run_headless_job,
@@ -627,10 +682,12 @@ def start_peer_reviews(
 
         if bus.get_mission(mission_id)["participants"] != mission["participants"]:
             raise ValueError("成员已变更，请刷新")
+        policy = bus.get_mission_policy(mission_id)
+        anon = bool(policy.get("anonymous_review"))
         for agent in mission["participants"]:
             job_id = bus.create_job(mission_id, "review", agent,
                 "headless" if mode == "headless" and agent in ("codex", "dsh") else "interactive", timeout_sec)
-            prompt = _review_prompt(mission, agent, proposals)
+            prompt = _review_prompt(mission, agent, proposals, anonymous=anon)
             if mode == "headless" and agent in ("codex", "dsh"):
                 t = threading.Thread(
                     target=_run_headless_job,

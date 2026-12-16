@@ -304,10 +304,14 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
         print(message, file=sys.stderr)
         return 2
     from bridge_missions import recover_background_jobs
+    from mesh_orchestrator import MissionOrchestratorWorker
     recover_background_jobs(bus)
     BridgeGUIHandler.bus = bus
     BridgeGUIHandler.codex_worker = CodexAppServerBridge(db_path=str(bus.db_path))
     BridgeGUIHandler.cli_worker = UniversalCliStreamBridge(db_path=str(bus.db_path))
+    orchestrator = MissionOrchestratorWorker(db_path=str(bus.db_path))
+    BridgeGUIHandler.orchestrator_worker = orchestrator
+    orchestrator.start()
 
     if args.no_window:
         print(f"AI Harness Mesh Command Center listening on {url}", flush=True)
@@ -316,6 +320,7 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            orchestrator.shutdown()
             BridgeGUIHandler.codex_worker.shutdown()
             BridgeGUIHandler.cli_worker.shutdown()
             server.server_close()
@@ -344,6 +349,7 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        orchestrator.shutdown()
         BridgeGUIHandler.codex_worker.shutdown()
         BridgeGUIHandler.cli_worker.shutdown()
         server.shutdown()

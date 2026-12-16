@@ -277,6 +277,45 @@ CREATE TABLE IF NOT EXISTS model_traces (
     verification TEXT NOT NULL DEFAULT 'unconfirmed',
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mission_policies (
+    mission_id TEXT PRIMARY KEY REFERENCES missions(mission_id) ON DELETE CASCADE,
+    workflow_mode TEXT NOT NULL DEFAULT 'full_team',
+    preset TEXT NOT NULL DEFAULT '',
+    auto_advance INTEGER NOT NULL DEFAULT 0,
+    include_review INTEGER NOT NULL DEFAULT 1,
+    anonymous_review INTEGER NOT NULL DEFAULT 0,
+    preferred_lead TEXT NOT NULL DEFAULT '',
+    dispatch_mode TEXT NOT NULL DEFAULT 'interactive',
+    paused_reason TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mission_ledger (
+    entry_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    source_message_id TEXT,
+    author TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mission_ledger_mission ON mission_ledger(mission_id, created_at);
+
+CREATE TABLE IF NOT EXISTS mission_claims (
+    claim_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    source_message_id TEXT NOT NULL,
+    author_agent TEXT NOT NULL,
+    claim_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    rationale TEXT NOT NULL DEFAULT '',
+    verification_method TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mission_claims_mission ON mission_claims(mission_id, created_at);
 """
 
 BUILTIN_AGENTS = [
@@ -347,6 +386,138 @@ class BridgeBus:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
             return self._format_mission(row) if row else None
+
+    def get_mission_policy(self, mission_id: str) -> Dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM mission_policies WHERE mission_id = ?", (mission_id,)).fetchone()
+        if row:
+            d = dict(row)
+            d["auto_advance"] = bool(d["auto_advance"])
+            d["include_review"] = bool(d["include_review"])
+            d["anonymous_review"] = bool(d["anonymous_review"])
+            return d
+        m = self.get_mission(mission_id)
+        brief = (m or {}).get("brief") or {}
+        parts = (m or {}).get("participants") or []
+        return {
+            "mission_id": mission_id,
+            "workflow_mode": str(brief.get("workflow_mode") or "full_team"),
+            "preset": str(brief.get("preset") or ""),
+            "auto_advance": False,
+            "include_review": brief.get("include_review") is not False,
+            "anonymous_review": bool(brief.get("anonymous_review")),
+            "preferred_lead": str((m or {}).get("lead") or (parts[0] if parts else "")),
+            "dispatch_mode": str(brief.get("dispatch_mode") or "interactive"),
+            "paused_reason": "",
+            "updated_at": float((m or {}).get("updated_at") or 0.0),
+        }
+
+    def save_mission_policy(
+        self,
+        mission_id: str,
+        *,
+        workflow_mode: Optional[str] = None,
+        preset: Optional[str] = None,
+        auto_advance: Optional[bool] = None,
+        include_review: Optional[bool] = None,
+        anonymous_review: Optional[bool] = None,
+        preferred_lead: Optional[str] = None,
+        dispatch_mode: Optional[str] = None,
+        paused_reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self.transaction() as conn:
+            m_row = conn.execute("SELECT * FROM missions WHERE mission_id = ?", (mission_id,)).fetchone()
+            if not m_row:
+                raise ValueError(f"Mission '{mission_id}' not found.")
+            m = self._format_mission(m_row)
+            p_row = conn.execute("SELECT * FROM mission_policies WHERE mission_id = ?", (mission_id,)).fetchone()
+            if p_row:
+                cur = {
+                    "mission_id": p_row["mission_id"],
+                    "workflow_mode": p_row["workflow_mode"],
+                    "preset": p_row["preset"],
+                    "auto_advance": bool(p_row["auto_advance"]),
+                    "include_review": bool(p_row["include_review"]),
+                    "anonymous_review": bool(p_row["anonymous_review"]),
+                    "preferred_lead": p_row["preferred_lead"],
+                    "dispatch_mode": p_row["dispatch_mode"],
+                    "paused_reason": p_row["paused_reason"],
+                }
+            else:
+                brief = m.get("brief") or {}
+                parts = m.get("participants") or []
+                cur = {
+                    "mission_id": mission_id,
+                    "workflow_mode": str(brief.get("workflow_mode") or "full_team"),
+                    "preset": str(brief.get("preset") or ""),
+                    "auto_advance": False,
+                    "include_review": brief.get("include_review") is not False,
+                    "anonymous_review": bool(brief.get("anonymous_review")),
+                    "preferred_lead": str(m.get("lead") or (parts[0] if parts else "")),
+                    "dispatch_mode": str(brief.get("dispatch_mode") or "interactive"),
+                    "paused_reason": "",
+                }
+            if workflow_mode is not None:
+                wm = str(workflow_mode).strip().lower()
+                if wm not in ("single", "quick_review", "full_team"):
+                    raise ValueError("workflow_mode 必须为 single、quick_review 或 full_team")
+                cur["workflow_mode"] = wm
+            if preset is not None:
+                pr = str(preset).strip().lower()
+                if pr not in ("", "quick_review", "deep_review", "cost_saving"):
+                    raise ValueError("未知的任务预设模板")
+                cur["preset"] = pr
+            if auto_advance is not None:
+                cur["auto_advance"] = bool(auto_advance)
+            if include_review is not None:
+                cur["include_review"] = bool(include_review)
+            if anonymous_review is not None:
+                cur["anonymous_review"] = bool(anonymous_review)
+            if preferred_lead is not None:
+                pl = str(preferred_lead).strip().lower()
+                if pl and pl not in set(m["participants"]):
+                    raise ValueError("首选主责必须在任务参与成员内")
+                cur["preferred_lead"] = pl
+            if dispatch_mode is not None:
+                dm = str(dispatch_mode).strip().lower()
+                if dm not in ("interactive", "headless"):
+                    raise ValueError("dispatch_mode 必须为 interactive 或 headless")
+                cur["dispatch_mode"] = dm
+            if paused_reason is not None:
+                cur["paused_reason"] = str(paused_reason).strip()[:200]
+            now = time.time()
+            conn.execute(
+                """
+                INSERT INTO mission_policies (
+                    mission_id, workflow_mode, preset, auto_advance, include_review,
+                    anonymous_review, preferred_lead, dispatch_mode, paused_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id) DO UPDATE SET
+                    workflow_mode = excluded.workflow_mode,
+                    preset = excluded.preset,
+                    auto_advance = excluded.auto_advance,
+                    include_review = excluded.include_review,
+                    anonymous_review = excluded.anonymous_review,
+                    preferred_lead = excluded.preferred_lead,
+                    dispatch_mode = excluded.dispatch_mode,
+                    paused_reason = excluded.paused_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    mission_id,
+                    cur["workflow_mode"],
+                    cur["preset"],
+                    1 if cur["auto_advance"] else 0,
+                    1 if cur["include_review"] else 0,
+                    1 if cur["anonymous_review"] else 0,
+                    cur["preferred_lead"],
+                    cur["dispatch_mode"],
+                    cur["paused_reason"],
+                    now,
+                ),
+            )
+            cur["updated_at"] = now
+            return cur
 
     def get_mission_by_thread(self, thread_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

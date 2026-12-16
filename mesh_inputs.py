@@ -154,3 +154,102 @@ def image_paths(files):
             raise ValueError("本机图片已失效，请重新添加")
         result.append(str(path))
     return result
+
+
+def _extract_bundle_dirs(paths, base):
+    bundles = set()
+    for raw in paths:
+        try:
+            p = Path(raw)
+            if p.is_symlink():
+                continue
+            resolved = p.resolve()
+            if not resolved.is_relative_to(base) or resolved == base:
+                continue
+            rel = resolved.relative_to(base)
+            if not rel.parts:
+                continue
+            bundle_dir = (base / rel.parts[0]).resolve()
+            if bundle_dir.parent == base and bundle_dir.is_dir() and not bundle_dir.is_symlink():
+                bundles.add(bundle_dir)
+        except OSError:
+            continue
+    return bundles
+
+
+def cleanup_mission_attachments(bus, mission_id):
+    """Remove staged local attachments belonging exclusively to one mission inside STATE_DIR/attachments."""
+    mission = bus.get_mission(mission_id)
+    if not mission:
+        raise ValueError(f"Mission '{mission_id}' not found.")
+    base = ROOT.resolve()
+    candidates = []
+    for item in (mission.get("brief") or {}).get("attachments") or []:
+        if isinstance(item, dict) and item.get("path"):
+            candidates.append(item["path"])
+    thread_data = bus.get_thread(mission["thread_id"], after_seq=0)
+    for msg in thread_data.get("messages") or []:
+        for ev in msg.get("evidence") or []:
+            if isinstance(ev, dict) and ev.get("path"):
+                candidates.append(ev["path"])
+
+    bundles = _extract_bundle_dirs(candidates, base)
+
+    # Guard against removing any bundle directory still referenced by ANY other mission or thread (no row limit)
+    import json
+    other_paths = []
+    with bus._connect() as conn:
+        for row in conn.execute("SELECT brief_json FROM missions WHERE mission_id != ?", (mission_id,)):
+            try:
+                brief_obj = json.loads(row[0] or "{}")
+            except Exception:
+                continue
+            for item in (brief_obj.get("attachments") or []):
+                if isinstance(item, dict) and item.get("path"):
+                    other_paths.append(item["path"])
+        for row in conn.execute(
+            "SELECT evidence_json FROM messages WHERE thread_id != ? AND evidence_json IS NOT NULL AND evidence_json != '[]'",
+            (mission["thread_id"],),
+        ):
+            try:
+                ev_list = json.loads(row[0] or "[]")
+            except Exception:
+                continue
+            for ev in ev_list:
+                if isinstance(ev, dict) and ev.get("path"):
+                    other_paths.append(ev["path"])
+    shared_bundles = _extract_bundle_dirs(other_paths, base)
+
+    removed_bundles = 0
+    removed_bytes = 0
+    skipped_shared = 0
+    for bundle_dir in sorted(bundles):
+        if bundle_dir in shared_bundles:
+            skipped_shared += 1
+            continue
+        for f in bundle_dir.rglob("*"):
+            try:
+                if f.is_file() and not f.is_symlink():
+                    removed_bytes += f.stat().st_size
+            except OSError:
+                pass
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        if not bundle_dir.exists():
+            removed_bundles += 1
+
+    bus.send_message(
+        sender="user",
+        recipient="broadcast",
+        kind="status",
+        thread_id=mission["thread_id"],
+        body=f"已按任务清理本地暂存附件目录（移除 {removed_bundles} 组，释放 {removed_bytes} 字节）。原对话记录保留。",
+        authorization_source="User per-mission attachment cleanup",
+        allow_duplicate=True,
+    )
+    return {
+        "ok": True,
+        "mission_id": mission_id,
+        "removed_bundles": removed_bundles,
+        "removed_bytes": removed_bytes,
+        "skipped_shared": skipped_shared,
+    }
