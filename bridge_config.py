@@ -46,7 +46,7 @@ def _resolve_state_dir(app_root: Path) -> Path:
 
 ROOT = _resolve_app_root()
 STATE_DIR = _resolve_state_dir(ROOT)
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 CODEX_MCP_NAME = "harness_bridge_v1"
 CONFIG_FILE = STATE_DIR / "config.json"
 DEFAULT_DB_PATH = STATE_DIR / "bridge.db"

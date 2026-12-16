@@ -316,6 +316,25 @@ CREATE TABLE IF NOT EXISTS mission_claims (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mission_claims_mission ON mission_claims(mission_id, created_at);
+
+CREATE TABLE IF NOT EXISTS mission_worktrees (
+    worktree_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    applied_patch_path TEXT NOT NULL DEFAULT '',
+    test_status TEXT NOT NULL DEFAULT 'not_run',
+    test_summary TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(mission_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mission_worktrees_mission ON mission_worktrees(mission_id, status);
 """
 
 BUILTIN_AGENTS = [

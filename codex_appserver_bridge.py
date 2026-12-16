@@ -429,10 +429,12 @@ class CodexAppServerClient:
                     except Exception:
                         pass
 
+            acknowledged = res if existing_codex_thread_id else started
+            actual_model = str(acknowledged.get("model") or (acknowledged.get("thread") or {}).get("model") or "").strip()
+            actual_effort = str(acknowledged.get("reasoningEffort") or (acknowledged.get("thread") or {}).get("reasoningEffort") or "").strip()
             result = None
             try:
                 if scoped:
-                    acknowledged = res if existing_codex_thread_id else started
                     actual = acknowledged.get("runtimeWorkspaceRoots")
                     policy = acknowledged.get("sandbox") or {}
                     if (not actual or {Path(p).resolve() for p in actual} != set(root_dirs)
@@ -519,6 +521,10 @@ class CodexAppServerClient:
                         turn_obj = params.get("turn") or {}
                         if turn_obj.get("id") and turn_obj.get("id") != turn_id:
                             continue
+                        if turn_obj.get("model"):
+                            actual_model = str(turn_obj["model"]).strip()
+                        if turn_obj.get("reasoningEffort"):
+                            actual_effort = str(turn_obj["reasoningEffort"]).strip()
                         turn_status = turn_obj.get("status", "completed")
                         if turn_obj.get("error"):
                             turn_error = json.dumps(turn_obj["error"], ensure_ascii=False)
@@ -554,6 +560,8 @@ class CodexAppServerClient:
                     "error": turn_error,
                     "cwd": str(cwd.resolve()),
                     "desktop_ready": False,
+                    "actual_model": actual_model,
+                    "actual_effort": actual_effort,
                 }
             finally:
                 if self._proc is proc:
@@ -953,6 +961,16 @@ class CodexAppServerBridge:
         elif not already_replied:
             raise RuntimeError("Codex 轮次结束，但没有可回传的回复")
 
+        if result.get("actual_model"):
+            try:
+                bus.record_model_trace(
+                    "codex",
+                    thread_id=tid,
+                    actual_model=str(result["actual_model"]),
+                    actual_effort=str(result.get("actual_effort") or ""),
+                )
+            except Exception:
+                pass
         if handoff and result.get("desktop_ready") and get_config()["codex_open_completed"]:
             if not open_thread_in_codex_desktop(result["codex_thread_id"]):
                 LOGGER.warning("Could not open the completed Codex conversation in Desktop")

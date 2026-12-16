@@ -47,6 +47,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
             "bridge_list_threads",
             "bridge_get_mission",
             "bridge_mission_progress",
+            "bridge_worktree_status",
         }
         for t in tools_list:
             is_ro = t["name"] in readonly_names
@@ -556,6 +557,22 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "bridge_worktree_status",
+            "description": (
+                "Read-only view of a mission's Git worktree isolation mode, provisioned member worktrees, "
+                "allowed write scopes, changed files, and conflict matrix. Provisioning, adoption, rollback, "
+                "and test execution remain strictly human-gated in the Console UI."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                },
+                "required": ["mission_id"],
+                "additionalProperties": False,
+            },
+        },
     ])
 
 
@@ -1049,6 +1066,17 @@ class BridgeMCPServer:
             if act == "disagreements":
                 return {"ok": True, **build_disagreement_summary(self.bus, mid)}
             raise ValueError(f"Unsupported action: {act}")
+
+        if name == "bridge_worktree_status":
+            from mesh_evidence import require_mission_actor
+            from mesh_worktree import list_mission_worktrees
+
+            mid = str(args.get("mission_id") or "").strip()
+            m = self.bus.get_mission(mid)
+            if not m:
+                raise ValueError(f"Mission '{mid}' not found.")
+            require_mission_actor(m, self.agent_id, "read_worktree")
+            return list_mission_worktrees(self.bus, mid, include_diff=False, for_mcp_agent=True)
 
         raise ValueError(f"Unknown tool: {name}")
 

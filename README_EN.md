@@ -1,6 +1,6 @@
 # AI Harness Mesh
 
-**v1.7.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.7.0.md) · [Test record](TEST-REPORT-1.7.0.md)
+**v1.8.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.8.0.md) · [Test record](TEST-REPORT-1.8.0.md)
 
 Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
 
@@ -31,7 +31,13 @@ Select a client under Settings to see the scope below its controls. Set up Codex
 
 **Known Windows limitation** — Codex acknowledged the approved directory and workspace write mode in the live check, but the host denied file creation. Start with a read-only mission. Directory writes remain experimental. Check the actual files before accepting a result or retrying a failed handoff.
 
-## Available in 1.7.0
+## Available in 1.8.0
+
+- **Controlled parallel development via isolated Git worktrees (`mesh_worktree.py` & `mesh_worktree_ui.py`):** Provisions per-member Git worktrees strictly from the intersection of user-approved charter write grants, RW mounts, and the mission's Git repository while keeping the user's original uncommitted edits untouched. Automatically falls back to `single_writer_fallback` when a directory is not a Git repository or has no initial commit.
+- **Real Git conflict matrix, selective adoption, safe rollback & unified testing:** Detects file-level and line-level merge conflicts with zero disk mutation (`git apply --check`), blocks out-of-scope edits, credential files, and overlaps with dirty main-repo files, supports selective adopt / reject / abandon / reversible rollback, and runs human-triggered bounded tests (`shell=False`) inside member worktrees or the merged main repository.
+- **22 MCP tools & Codex execution trace:** Added read-only `bridge_worktree_status` (keeping all worktree mutations strictly human-only in the Console UI) and wired host-reported `actual_model` / `actual_effort` recording in `codex_appserver_bridge.py`.
+
+## Previously in 1.7.0
 
 - **Backend mission orchestrator & workflow depth (1.6.x):** Mission policies (`single`, `quick_review`, `full_team`), presets (`quick_review`, `deep_review`, `cost_saving`), and a background `MissionOrchestratorWorker` advance authorized read-only phases even when no console tab is open, while pausing on write candidates/RW mounts or reply-length overflow and never auto-resolving missions.
 - **Evidence-first collaboration & per-claim review (1.7.x):** Optional anonymous peer review (`方案 A/B/C` in prompts while preserving real authors on the bus), per-claim review board (`pending`, `verified`, `adopted`, `rejected`, `unreproducible`; majority vote never counts as verification), mission-scoped shared ledger automatically injected into replacement handoffs with zero cross-mission leakage, follow-up directive stage indicators (`queued` vs `next_turn`), honest local metrics (`token_usage="unknown"` when unreported), pre-send recipient/data-scope disclosure, and per-mission local attachment cleanup.

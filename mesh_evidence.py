@@ -54,7 +54,7 @@ def require_mission_actor(mission: Dict[str, Any], actor: str, action: str) -> N
         if who and who in (creator, lead):
             return
         raise ValueError(f"无权取消任务 '{mission['mission_id']}'：仅人类、任务创建方或当前主责可取消")
-    if action in ("dispatch", "request_acceptance", "create_claim", "add_ledger", "update_claim"):
+    if action in ("dispatch", "request_acceptance", "create_claim", "add_ledger", "update_claim", "read_worktree"):
         if who and (who in participants or who in (creator, lead)):
             return
         raise ValueError(f"无权操作任务 '{mission['mission_id']}'：调用方 '{actor}' 不是本任务成员、创建方或主责")

@@ -36,7 +36,16 @@ from mesh_recovery import classify_error, inspect_mission_recovery, verify_write
 from mesh_models_v2 import agy_model_status_v2, enrich_native_model_result
 from mesh_ui_styles import UI_STYLES
 from mesh_collab_ui import COLLAB_UI
+from mesh_worktree_ui import WORKTREE_UI
 from mesh_orchestrator import MissionOrchestratorWorker, build_mission_progress_report, compute_mission_metrics
+from mesh_worktree import (
+    adopt_worktree,
+    discard_worktree,
+    list_mission_worktrees,
+    provision_member_worktree,
+    rollback_worktree,
+    run_worktree_tests,
+)
 from mesh_evidence import (
     add_ledger_entry,
     build_disagreement_summary,
@@ -1346,6 +1355,7 @@ function renderDiffView(detail) {
   }
 
   return '<div class="container">' +
+    renderWorktreeSection(detail) +
     '<div class="surface-card">' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
         '<input type="text" class="modern-input mono" id="diffPathInput" style="flex:1" data-bind="diff-target" value="' + esc(cached.target) + '" placeholder="' + uiLabel("输入 Git 仓库或工作目录路径") + '" />' +
@@ -2286,6 +2296,7 @@ async function refresh(forceMain) {
         activeMissionDetail=next;
         S.threadId = activeMissionDetail.mission?.thread_id || S.threadId;
         if (S.missionTab === "claims") await fetchMissionEvidenceData(S.missionId);
+        if (S.missionTab === "diff") await fetchMissionWorktrees(S.missionId, true);
         await autoAdvanceMissionIfNeeded(activeMissionDetail);
       }
     } else if (S.mode === "thread" && S.threadId) {
@@ -2391,6 +2402,8 @@ document.addEventListener("input", function(e) {
     collabCache.draftLedger.source_message_id = el.value;
   } else if (b === "ledger-sum") {
     collabCache.draftLedger.summary = el.value;
+  } else if (b === "wt-test-cmd") {
+    wtCache.testCmd = el.value;
   } else if (b === "diff-target" && activeMissionDetail?.mission) {
     var mid = activeMissionDetail.mission.mission_id;
     var cur = S.diffCacheByMission[mid] || { target: "", res: null };
@@ -2425,6 +2438,7 @@ document.addEventListener("click", async function(e) {
 
   if (act === "toggle-archive") e.stopPropagation();
   if (await handleCollabAction(act, btn, val)) return;
+  if (await handleWorktreeAction(act, btn, val)) return;
 
   switch (act) {
     case "toggle-sidebar":
@@ -2489,6 +2503,7 @@ document.addEventListener("click", async function(e) {
     case "set-mission-tab":
       S.missionTab = val;
       if (val === "claims" && S.missionId) await fetchMissionEvidenceData(S.missionId);
+      if (val === "diff" && S.missionId) await fetchMissionWorktrees(S.missionId, true);
       lastSubnavHash = "";
       lastMainHash = "";
       renderUI("top");
@@ -3066,7 +3081,7 @@ refresh("top").then(function() { scheduleNextRefresh(); });
 
 
 HTML_PAGE = HTML_PAGE.replace("__MESH_UI_STYLES__", UI_STYLES, 1).replace(
-    "<script>", "<script>" + UI_SCRIPT + WORKSPACE_UI + CONTROLS + COLLAB_UI, 1
+    "<script>", "<script>" + UI_SCRIPT + WORKSPACE_UI + CONTROLS + COLLAB_UI + WORKTREE_UI, 1
 )
 
 def agy_model_status():
@@ -3585,6 +3600,16 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, status=404)
             return
 
+        if path.startswith("/api/missions/") and path.endswith("/worktrees"):
+            mid = path.split("/api/missions/", 1)[1].rsplit("/worktrees", 1)[0].strip("/")
+            qs = parse_qs(parsed.query)
+            inc_diff = qs.get("diff", ["0"])[0] == "1"
+            try:
+                self._send_json(list_mission_worktrees(self.bus, mid, include_diff=inc_diff))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=404)
+            return
+
         if path == "/api/agents":
             self._send_json({"ok": True, "agents": self.bus.list_agents()})
             return
@@ -3853,6 +3878,40 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     reviewed_by="user",
                 )
                 self._send_json({"ok": True, "claim": claim})
+                return
+
+            if path.startswith("/api/missions/") and path.endswith("/worktrees"):
+                mid = path.split("/api/missions/", 1)[1].rsplit("/worktrees", 1)[0].strip("/")
+                wt = provision_member_worktree(self.bus, mid, str(payload.get("agent_id") or ""), actor="user")
+                self._send_json({"ok": True, "worktree": wt})
+                return
+
+            if path.startswith("/api/missions/") and path.endswith("/worktrees/test"):
+                mid = path.split("/api/missions/", 1)[1].rsplit("/worktrees/test", 1)[0].strip("/")
+                res = run_worktree_tests(
+                    self.bus,
+                    mid,
+                    command=str(payload.get("command") or ""),
+                    target=str(payload.get("target") or "main"),
+                    actor="user",
+                    timeout_sec=int(payload.get("timeout_sec") or 120),
+                )
+                self._send_json(res)
+                return
+
+            if re.fullmatch(r"/api/missions/[^/]+/worktrees/[^/]+/(adopt|rollback|discard)", path):
+                parts_p = path.strip("/").split("/")
+                mid, ag_id, wt_act = parts_p[2], parts_p[4], parts_p[5]
+                if wt_act == "adopt":
+                    self._send_json(adopt_worktree(self.bus, mid, ag_id, actor="user"))
+                elif wt_act == "rollback":
+                    self._send_json(rollback_worktree(self.bus, mid, ag_id, actor="user"))
+                else:
+                    self._send_json(
+                        discard_worktree(
+                            self.bus, mid, ag_id, final_status=str(payload.get("status") or "rejected"), actor="user"
+                        )
+                    )
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/cleanup-attachments"):
