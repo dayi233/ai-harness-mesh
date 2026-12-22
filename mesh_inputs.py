@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from bridge_config import STATE_DIR
+from mesh_workspace import _expand_short_path
 
 ROOT = STATE_DIR / "attachments"
 LIMIT = 12 * 1024 * 1024
@@ -182,7 +183,7 @@ def zip_index(data):
 @contextmanager
 def staged_files(items):
     """Keep new attachments only when the associated database operation commits."""
-    bundle = ROOT / uuid.uuid4().hex
+    bundle = (ROOT if _linked(ROOT) else ROOT.resolve()) / uuid.uuid4().hex
     try:
         yield _store_bundle(items, bundle)
     except BaseException:
@@ -324,7 +325,7 @@ def _extract_bundle_dirs(paths, base):
         try:
             if not isinstance(raw, str):
                 continue
-            p = Path(raw)
+            p = _expand_short_path(Path(raw))
             if not p.is_absolute() or not p.is_relative_to(base):
                 continue
             rel = p.relative_to(base)

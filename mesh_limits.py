@@ -58,5 +58,5 @@ def codex_notice(error, accepted, window=None):
         n = int(window["minutes"])
         prefix += f"（{n//60} 小时窗口）" if n % 60 == 0 else f"（{n} 分钟窗口）"
         if window.get("reset"):
-            prefix += time.strftime("，客户端报告重置时间 %Y-%m-%d %H:%M",time.localtime(window["reset"]))
+            prefix += "，客户端报告重置时间 " + time.strftime("%Y-%m-%d %H:%M", time.localtime(window["reset"]))
     return prefix + "。请等额度恢复后重试该成员，或手动改派。"

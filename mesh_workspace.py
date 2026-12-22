@@ -5,7 +5,30 @@ or make an arbitrary third-party client enforce a filesystem sandbox.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+
+def _expand_short_path(path: Path) -> Path:
+    """Expand Windows 8.3 short path components without dereferencing symlinks."""
+    if os.name != "nt":
+        return path
+    raw = str(path)
+    try:
+        import ctypes
+        func = ctypes.windll.kernel32.GetLongPathNameW
+        func.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        func.restype = ctypes.c_uint32
+        needed = func(raw, None, 0)
+        if not needed:
+            return path
+        buf = ctypes.create_unicode_buffer(needed)
+        written = func(raw, buf, needed)
+        if 0 < written < needed:
+            return Path(buf.value)
+    except Exception:
+        pass
+    return path
 
 
 def _directory(value: str) -> Path:
@@ -47,7 +70,7 @@ def validate_write_paths(mounts, paths, *, grants=None) -> list[str]:
     if mounts is None or mounts == []:
         return paths
     rows = normalize_mounts(mounts)
-    if any(Path(item["path"]) != Path(row["path"]) for item, row in zip(mounts, rows)):
+    if any(_expand_short_path(Path(item["path"])) != Path(row["path"]) for item, row in zip(mounts, rows)):
         raise ValueError("挂载目录已变化，请重新确认任务范围")
     if not isinstance(paths, list):
         raise ValueError("授权写入目录必须是列表")
@@ -56,7 +79,7 @@ def validate_write_paths(mounts, paths, *, grants=None) -> list[str]:
         signed = []
         for value in grants:
             directory = _directory(value)
-            if directory != Path(value) or not any(directory.is_relative_to(root) for root in roots):
+            if directory != _expand_short_path(Path(value)) or not any(directory.is_relative_to(root) for root in roots):
                 raise ValueError("已签发的授权目录已变化，请重新核对章程")
             signed.append(directory)
         roots = signed

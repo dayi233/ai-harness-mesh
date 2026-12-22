@@ -195,7 +195,7 @@ class ModelV2Tests(unittest.TestCase):
                 binary.parent.mkdir(parents=True)
                 binary.touch()
                 with patch.dict(mv2.os.environ, {"LOCALAPPDATA":folder, "ANTIGRAVITY_CLI_EXE":""}):
-                    self.assertEqual(Path(mv2._trusted_agy_cli_path({})), binary)
+                    self.assertEqual(Path(mv2._trusted_agy_cli_path({})), binary.resolve())
 
     def test_agy_cli_opt_in_link_roundtrip_conflicts_and_unlink(self):
         import mesh_agy_preferences as pref
