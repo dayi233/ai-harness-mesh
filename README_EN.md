@@ -1,6 +1,6 @@
 # AI Harness Mesh
 
-**v1.8.3 · Windows x64 Release**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.8.3.md) · [Test record](TEST-REPORT-1.8.3.md)
+**v1.8.3 · Windows x64 Release**　[中文](README.md) · [MITNC-1.0](LICENSE) · [Release notes](RELEASE-1.8.3.md) · [Test record](TEST-REPORT-1.8.3.md)
 
 Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
 
@@ -80,4 +80,4 @@ Help test DSH Desktop, other Antigravity models, Codex shared sessions and clien
 
 Magpie informed the design of client discovery and onboarding. Open-source Harness architectures helped shape the requirements for task planning, collaboration and handoff.
 
-[Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 License](LICENSE)

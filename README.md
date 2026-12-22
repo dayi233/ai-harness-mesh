@@ -1,6 +1,6 @@
 # AI Harness Mesh
 
-**v1.8.3 · Windows x64 正式发布版**　[English](README_EN.md) · [MIT](LICENSE) · [更新说明](RELEASE-1.8.3.md) · [验收记录](TEST-REPORT-1.8.3.md) · [参与测试](TESTING.md)
+**v1.8.3 · Windows x64 正式发布版**　[English](README_EN.md) · [MITNC-1.0](LICENSE) · [更新说明](RELEASE-1.8.3.md) · [验收记录](TEST-REPORT-1.8.3.md) · [参与测试](TESTING.md)
 
 把一份任务交给多个本地 AI 编程助手，让它们独立提案、交叉互评，再由你确认主责、写入范围和验收结果。每个助手使用自己的客户端、账号和会话。Mesh 在本机保存编排记录，客户端可能把任务内容发给各自的模型服务商并产生费用。
 
@@ -97,4 +97,4 @@
 
 客户端发现和接入流程借鉴了 Magpie 的设计思路。任务拆分、协作和交接流程参考了开源 Harness 项目的架构与功能设计。感谢相关项目提供的启发。
 
-[贡献与构建](CONTRIBUTING.md) · [第三方说明](THIRD_PARTY_NOTICES.md) · [MIT 许可证](LICENSE)
+[贡献与构建](CONTRIBUTING.md) · [第三方说明](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 许可证](LICENSE)

@@ -1,6 +1,6 @@
 # Third-party notices
 
-AI Harness Mesh and its bundled DSH plugin use the MIT license in [LICENSE](LICENSE). Host clients, model providers and their services are obtained separately. Their own terms apply. Product names identify integrations and do not imply endorsement.
+AI Harness Mesh and its bundled DSH plugin use the MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`) in [LICENSE](LICENSE). Host clients, model providers and their services are obtained separately. Their own terms apply. Product names identify integrations and do not imply endorsement.
 
 Magpie is acknowledged for ideas about client discovery and onboarding. Open-source Harness architectures informed the functional requirements for planning, multi-agent work and handoff. Contributors should identify any incorporated upstream code and preserve the corresponding notices.
 
