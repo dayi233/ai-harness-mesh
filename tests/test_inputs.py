@@ -1,6 +1,7 @@
 """Offline attachment and model adapter checks."""
 import base64
 import io
+import importlib.util
 import json
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from document_samples import sample_docx, sample_pdf
 import mesh_inputs as mesh
 from cli_stream_bridge import build_cli_stream_command
 from codex_appserver_bridge import CodexAppServerClient
@@ -43,6 +45,39 @@ class InputTests(unittest.TestCase):
         self.assertFalse((dest / "notes.txt").exists())
         self.assertFalse(list(self.root.rglob("*.zip")))
 
+    @unittest.skipUnless(importlib.util.find_spec("pypdf"),"Install the documents extra for the PDF integration test")
+    def test_pdf_selection_and_encrypted_or_image_only_pages(self):
+        item=encoded("example.pdf",sample_pdf())
+        data=mesh.preview_text(dict(item,pages="2"))
+        self.assertEqual(data["text"],"[p. 2]\nSecond sample")
+        self.assertNotIn("First sample",data["text"])
+        self.assertEqual(mesh.decode(data["excerpt"]).decode("utf8"),data["text"])
+        for spec in ("0","1-13","2,2","-1","1,","13","1-0"):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError,"页码"):
+                mesh.preview_text(dict(item,pages=spec))
+        with self.assertRaisesRegex(ValueError,"扫描"):
+            mesh.preview_text(dict(item,pages="3"))
+        with self.assertRaisesRegex(ValueError,"加密"):
+            mesh.preview_text(encoded("locked.pdf",sample_pdf(True)))
+        self.assertEqual(list(self.root.iterdir()),[])
+
+    def test_docx_only_confirmed_body_enters_evidence(self):
+        source=encoded("设计.docx",sample_docx("硬件复测"))
+        result=mesh.preview_text(source)
+        self.assertEqual(result["text"], "硬件复测")
+        self.assertFalse(list(self.root.iterdir()))
+        record=mesh.store_files([result["excerpt"]])
+        self.assertEqual(record[0]["name"],"设计.docx.txt")
+        self.assertEqual(Path(record[0]["path"]).read_text(encoding="utf8"),"硬件复测")
+        self.assertFalse(list(self.root.rglob("*.docx")))
+        self.assertIn("> 硬件复测",mesh.with_files("check",record))
+        with self.assertRaises(ValueError):
+            mesh.preview_text(encoded("bad.docx",sample_docx("<!ENTITY bad>")))
+        with self.assertRaisesRegex(ValueError,"超限"):
+            mesh.preview_text(encoded("large.docx",sample_docx("a"*32769)))
+        with self.assertRaises(ValueError):
+            mesh.preview_text(encoded("tree.docx",archive("document.txt")))
+
     def test_limits_and_cleanup(self):
         for name in ("../outside", "C:/test", "aux.txt", "dir/../file"):
             with self.assertRaises(ValueError):
@@ -61,10 +96,55 @@ class InputTests(unittest.TestCase):
         for r in result:
             self.assertIn(r["path"], mesh.with_files("read", result))
 
+    def test_inline_text_preview_protected_data_and_limits(self):
+        item = dict(encoded("diagnostic.log", "只读检查\nline2".encode()), inline=True)
+        before = mesh.preview_text(item)
+        self.assertEqual(before["text"], "只读检查\nline2")
+        self.assertFalse(list(self.root.iterdir()))
+        for invalid in (encoded("secret.pem",b"ok"), encoded("auth.json",b"{}"),
+                        encoded("dump.md",b"\x00binary"),encoded("body.pdf",b"%PDF"),
+                        encoded("code.py",b"sk-"+b"A"*45),
+                        encoded("large.log",b"x"*32769),encoded("empty.txt",b"   ")):
+            with self.assertRaises(ValueError):
+                mesh.store_files([dict(invalid,inline=True)])
+        with self.assertRaises(ValueError):
+            mesh.store_files([dict(encoded("a.py",b"a"*20000),inline=True)]*2)
+        with self.assertRaises(ValueError):
+            mesh.store_files([encoded("tree.zip",archive("profile/.env.local"))])
+        self.assertFalse(list(self.root.iterdir()))
+        files = mesh.store_files([item,encoded("readme.md",b"path only")])
+        prompt = mesh.with_files("inspect",files)
+        self.assertIn("> 只读检查\n> line2",prompt)
+        self.assertNotIn(files[0]["path"],prompt)
+        self.assertNotIn("path only",prompt)
+        self.assertIn(files[1]["path"],prompt)
+        self.assertNotIn("line2",json.dumps(files))
+        Path(files[0]["path"]).write_text("changed")
+        with self.assertRaises(ValueError):
+            mesh.with_files("changed",files)
+
+    def test_native_image_input_and_changed_file(self):
+        image = {"name":"photo.png","data":"iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nO3NQQkAAAgEsLN/MbtYwhQ+hMH+y3SdikAgEAgEAoFAIPgSLB/90FskLWttAAAAAElFTkSuQmCC"}
+        paths = mesh.store_files([dict(image,pathOnly=True)])
+        self.assertFalse(mesh.image_paths(paths))
+        self.assertEqual(mesh.stream_request("claude-code","demo",paths),([],b"demo"))
+        files = mesh.store_files([image])
+        extra,stdin = mesh.stream_request("claude-code","demo",files)
+        self.assertEqual(extra,["--input-format","stream-json"])
+        self.assertEqual(json.loads(stdin)["message"]["content"][1]["source"]["data"],image["data"])
+        self.assertEqual(mesh.stream_request("opencode","demo",files),(["--file",files[0]["path"]],b"demo"))
+        Path(files[0]["path"]).write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            mesh.stream_request("opencode","demo",files)
+
     def test_codex_turn(self):
-        raw = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+        raw = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nO3NQQkAAAgEsLN/MbtYwhQ+hMH+y3SdikAgEAgEAoFAIPgSLB/90FskLWttAAAAAElFTkSuQmCC")
         images = mesh.image_paths(mesh.store_files([encoded("sample.png", raw)]))
         self.assertEqual(Path(images[0]).read_bytes(), raw)
+        with self.assertRaises(ValueError):
+            mesh.store_files([encoded("wrong.jpg",raw)])
+        with self.assertRaises(ValueError):
+            mesh.store_files([encoded("damaged.png",raw[:-16]+b"broken"+raw[-10:])])
         client = CodexAppServerClient()
         client._ensure_started = Mock()
         client._rpc_raw = Mock(return_value={})
@@ -84,6 +164,12 @@ class InputTests(unittest.TestCase):
             "supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]}
         self.assertEqual(mesh.codex_models(client)[0]["levels"], ["medium"])
         self.assertEqual(client.rpc.call_args.args[0], "model/list")
+        self.assertTrue(mesh.codex_models(client)[0]["vision"])
+        from mesh_models_v2 import normalize_catalog_entry
+        for row, expected in (({},None),({"inputModalities":[]},None),
+                            ({"inputModalities":["text"]},False),({"inputModalities":["image"]},True)):
+            client.rpc.return_value={"data":[dict(row,model="example")]}
+            self.assertIs(normalize_catalog_entry(mesh.codex_models(client)[0])["vision"],expected)
 
     def test_claude_options(self):
         for sid in (None,"previous"):

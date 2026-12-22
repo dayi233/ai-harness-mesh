@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
 import shutil
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from urllib.parse import urlsplit
 import webbrowser
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
@@ -60,15 +61,28 @@ def _set_windows_app_id() -> None:
         pass
 
 
-def _read_server_identity(url: str, timeout: float = 0.6) -> Optional[dict]:
+def _read_server_identity(url: str, timeout: float = 1.5) -> Optional[dict]:
+    """Probe only the local listener. Never use system proxies or follow redirects."""
     try:
-        req = urllib.request.Request(f"{url.rstrip('/')}/api/health", headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(data, dict) and data.get("service") == "ai-harness-mesh":
+        target = urlsplit(url)
+        if target.scheme != "http" or target.hostname not in ("127.0.0.1", "localhost"):
+            return None
+        connection = http.client.HTTPConnection("127.0.0.1", target.port, timeout=timeout)
+        try:
+            connection.request("GET", "/api/health", headers={"Accept": "application/json", "Connection": "close"})
+            with connection.getresponse() as resp:
+                if resp.status != 200:
+                    return None
+                body = resp.read(16385)
+                if len(body) > 16384:
+                    return None
+                data = json.loads(body.decode("utf-8"))
+                if (isinstance(data, dict) and data.get("service") == "ai-harness-mesh"
+                        and isinstance(data.get("install_root"), str)):
                     return data
-    except Exception:
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
         pass
     return None
 
@@ -234,6 +248,9 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
     if raw_args:
         head = raw_args[0]
         rest = raw_args[1:]
+        if head == "--document-preview":
+            from mesh_documents import worker
+            return worker(rest)
         if head == "--mcp":
             sys.argv = [sys.argv[0], *rest]
             import bridge_mcp
@@ -274,8 +291,7 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
     url = f"http://{args.host}:{args.port}"
 
     # Single-instance check: if daemon is already listening, just open the Desktop App window!
-    identity = _read_server_identity(url)
-    if identity:
+    def reuse(identity: dict) -> int:
         if identity.get("version") != APP_VERSION or Path(identity.get("install_root", ".")) != ROOT:
             message = f"端口 {args.port} 已由另一个 Mesh 安装使用。请先关闭旧实例再启动新版。"
             if os.name == "nt" and not args.no_window:
@@ -286,6 +302,10 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
             _launch_desktop_window(url, STATE_DIR, prefer_browser=args.browser, wait_for_close=False)
         return 0
 
+    identity = _read_server_identity(url)
+    if identity:
+        return reuse(identity)
+
     from bridge_bus import BridgeBus
     from bridge_gui import BridgeGUIHandler, MeshHTTPServer
     from cli_stream_bridge import UniversalCliStreamBridge
@@ -293,6 +313,12 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
 
     bus = BridgeBus(db_path=args.db)
     if not resources.enter_context(local_process_lock(bus.db_path.with_suffix(".instance.lock"))):
+        # Another launch can own the database briefly before its listener is ready.
+        for _ in range(8):
+            time.sleep(0.15)
+            identity = _read_server_identity(url, timeout=0.3)
+            if identity:
+                return reuse(identity)
         print("已有 Mesh 实例使用该协作数据库。并行测试须使用独立状态目录和数据库。", file=sys.stderr)
         return 2
     try:

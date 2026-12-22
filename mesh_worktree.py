@@ -1,6 +1,7 @@
 """Controlled parallel development via isolated Git worktrees, conflict detection, selective adoption, rollback, and unified testing (1.8.0)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, _FORBIDDEN_FILE_NAMES, _SECRET_PATTERNS
 from bridge_config import STATE_DIR, local_process_lock
-from mesh_recovery import redact_diagnostic_text
+from mesh_recovery import redact_diagnostic_text, write_failure_kind
 from mesh_workspace import validate_write_paths
 
 WORKTREE_ROOT = STATE_DIR / "worktrees"
@@ -55,9 +56,8 @@ def _git(
     timeout: int = 30,
     env_extra: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
-    env = None
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     if env_extra:
-        env = dict(os.environ)
         env.update(env_extra)
     return subprocess.run(
         ["git", "-C", str(cwd), *args],
@@ -121,7 +121,8 @@ def _mission_repo_candidate(mission: Dict[str, Any]) -> Optional[Path]:
     Never trusts an MCP-agent-supplied `workdir` without explicit human mounts.
     """
     brief = mission.get("brief") or {}
-    for mount in brief.get("mounts") or []:
+    mounts = [m for m in brief.get("mounts") or [] if isinstance(m, dict)]
+    for mount in sorted(mounts, key=lambda m: m.get("mode") != "RW"):
         if isinstance(mount, dict) and mount.get("path"):
             p = Path(mount["path"])
             if p.is_absolute() and p.exists():
@@ -147,7 +148,7 @@ def inspect_mission_git_isolation(
     if not mission:
         raise ValueError(f"Mission '{mission_id}' not found.")
     cand = _mission_repo_candidate(mission)
-    if not cand:
+    if not cand or not shutil.which("git"):
         return {
             "ok": True,
             "mission_id": mission_id,
@@ -192,8 +193,8 @@ def inspect_mission_git_isolation(
     base_commit = _decode(head.stdout).strip()
     dirty_files: List[str] = []
     if include_dirty_files:
-        st = _git(repo_root, ["status", "--porcelain", "-z", "-uall"])
-        for e in _parse_porcelain(_decode(st.stdout)):
+        raw_status = _git_bytes(repo_root, ["status", "--porcelain", "-z", "-uall"])
+        for e in _parse_porcelain(_decode(raw_status)):
             for fp in _entry_paths(e):
                 if Path(fp).name.lower() not in _FORBIDDEN_FILE_NAMES and fp not in dirty_files:
                     dirty_files.append(fp)
@@ -275,7 +276,7 @@ def _safe_worktree_dir(mission_id: str, agent_id: str) -> Path:
         raise ValueError("任务 ID 或成员 ID 格式无效")
     base = WORKTREE_ROOT.resolve()
     target = (base / mission_id / agent_id).resolve()
-    if not target.is_relative_to(base) or target == base:
+    if target != base / mission_id / agent_id or _has_symlink_component(base, f"{mission_id}/{agent_id}"):
         raise ValueError("工作树路径越界")
     return target
 
@@ -287,7 +288,7 @@ def _has_symlink_component(root_dir: Path, rel_path: str) -> bool:
         cur = cur / part
         try:
             st = os.lstat(cur)
-            if stat.S_ISLNK(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
                 return True
         except OSError:
             return False
@@ -341,15 +342,21 @@ def provision_member_worktree(
                 "SELECT * FROM mission_worktrees WHERE mission_id = ? AND agent_id = ?",
                 (mission_id, aid),
             ).fetchone()
+        if existing and existing["status"] == "adopted":
+            raise ValueError("请保留已采纳记录以便回退。如需继续开发，请另建任务。")
         if existing and existing["status"] == "active" and Path(existing["worktree_path"]).is_dir():
-            return _format_wt_row(existing)
-
-        if wt_path.exists():
-            _git(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-            if wt_path.exists():
-                shutil.rmtree(wt_path, ignore_errors=True)
-        _git(repo_root, ["worktree", "prune"])
-        _git(repo_root, ["branch", "-D", branch_name])
+            return _working_scope(_format_wt_row(existing), mission)
+        if existing and existing["status"] == "active":
+            raise ValueError("已登记的工作树不在原位置，请先核对，避免覆盖未完成的派单")
+        with bus._connect() as conn:
+            other = conn.execute("""
+                SELECT 1 FROM mission_worktrees WHERE mission_id=? AND status IN ('active','adopted')
+                AND (base_commit<>? OR repo_root<>?) LIMIT 1
+            """, (mission_id, base_commit, str(repo_root))).fetchone()
+        if other:
+            raise ValueError("仓库或基线已变化，请核对已建工作树，或从当前提交另建任务")
+        if wt_path.exists() or not _git(repo_root, ["show-ref", "--verify", "--quiet", "refs/heads/" + branch_name]).returncode:
+            raise ValueError("工作树路径或分支已存在。请先核对并明确清理旧工作树。")
 
         wt_path.parent.mkdir(parents=True, exist_ok=True)
         res = _git(repo_root, ["worktree", "add", "-b", branch_name, str(wt_path), base_commit])
@@ -431,96 +438,315 @@ def _path_in_allowed(rel_file: str, repo_root: Path, allowed_paths: List[str]) -
     return False
 
 
-def _export_worktree_patch(wt: Dict[str, Any]) -> Dict[str, Any]:
-    """Read-only inspection of tracked & untracked edits inside a member worktree using a temporary GIT_INDEX_FILE.
+def _git_bytes(cwd: Path, args: List[str], *, env: Optional[Dict[str, str]] = None,
+               data: Optional[bytes] = None) -> bytes:
+    result = _git(cwd, args, env_extra=env, input_bytes=data)
+    if result.returncode:
+        detail = redact_diagnostic_text(_decode(result.stderr or result.stdout), max_len=280)
+        raise ValueError(f"Git 无法核对当前工作区：{detail}")
+    return result.stdout or b""
 
-    Never mutates the worktree's real Git index or working directory.
-    """
-    wt_path = Path(wt["worktree_path"])
-    repo_root = Path(wt["repo_root"]).resolve()
-    allowed = wt["allowed_paths"]
-    if not wt_path.is_dir():
-        return {
-            "exists": False,
-            "changed_files": [],
-            "all_touched_paths": [],
-            "out_of_scope_files": [],
-            "forbidden_files": [],
-            "symlink_files": [],
-            "diff_stat": "",
-            "diff_text": "",
-            "diff_truncated": False,
-            "patch_bytes": b"",
-        }
 
-    st = _git(wt_path, ["status", "--porcelain", "-z", "-uall"])
-    entries = _parse_porcelain(_decode(st.stdout))
-    changed_files: List[Dict[str, str]] = []
-    all_touched: List[str] = []
-    out_of_scope: List[str] = []
-    forbidden: List[str] = []
-    symlink_files: List[str] = []
-
-    for e in entries:
-        paths = _entry_paths(e)
-        if any(Path(p).name.lower() in _FORBIDDEN_FILE_NAMES for p in paths):
-            forbidden.extend(p for p in paths if p not in forbidden)
+def _name_status(data: bytes) -> List[Dict[str, str]]:
+    """Read --name-status -z, including both paths of a committed rename."""
+    parts = iter(_decode(data).rstrip("\0").split("\0"))
+    entries = []
+    for code in parts:
+        if not code:
             continue
-        changed_files.append(e)
-        for p in paths:
-            if p not in all_touched:
-                all_touched.append(p)
-            if _has_symlink_component(wt_path, p) and p not in symlink_files:
-                symlink_files.append(p)
-            if not _path_in_allowed(p, repo_root, allowed) and p not in out_of_scope:
-                out_of_scope.append(p)
+        path = next(parts)
+        if code[0] in ("R", "C"):
+            entries.append({"code": code[0], "old_file": path, "file": next(parts)})
+        else:
+            entries.append({"code": code, "file": path})
+    return entries
 
-    patch_bytes = b""
-    diff_stat = ""
-    diff_text = ""
-    diff_truncated = False
 
-    if changed_files:
-        with tempfile.TemporaryDirectory(prefix="mesh_wt_idx_") as idx_dir:
-            tmp_idx = str(Path(idx_dir) / "index")
-            env_idx = {"GIT_INDEX_FILE": tmp_idx}
-            _git(wt_path, ["read-tree", wt["base_commit"]], env_extra=env_idx)
-            _git(wt_path, ["add", "-A", "--", *all_touched], env_extra=env_idx)
-            diff_bin = _git(
-                wt_path,
-                ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", wt["base_commit"], "--", *all_touched],
-                env_extra=env_idx,
-            )
-            patch_bytes = diff_bin.stdout or b""
-            stat_res = _git(
-                wt_path,
-                ["diff", "--cached", "--stat", "--no-ext-diff", "--no-textconv", wt["base_commit"], "--", *all_touched],
-                env_extra=env_idx,
-            )
-            diff_stat = _decode(stat_res.stdout).strip()
-            txt_res = _git(
-                wt_path,
-                ["diff", "--cached", "--no-ext-diff", "--no-textconv", wt["base_commit"], "--", *all_touched],
-                env_extra=env_idx,
-            )
-            diff_text, diff_truncated = _scrub(_decode(txt_res.stdout), max_len=40000)
+def _working_scope(wt: Dict[str, Any], mission: Dict[str, Any]) -> Dict[str, Any]:
+    """Intersect the signed scopes at creation and now. A later signature cannot expand an old checkout."""
+    repo = Path(wt["repo_root"]).resolve()
+    current = []
+    if mission.get("status") == "executing":
+        current = _member_effective_write_paths(mission, wt["agent_id"], repo)
+    narrowed = set()
+    for old in map(Path, wt["allowed_paths"]):
+        for new in current:
+            if old.is_relative_to(new):
+                narrowed.add(str(old))
+            elif new.is_relative_to(old):
+                narrowed.add(str(new))
+    return {**wt, "allowed_paths": sorted(narrowed)}
 
-        # Belt-and-suspenders: also catch any Git symlink mode (120000) inside generated patch
-        if b"mode 120000" in patch_bytes and not symlink_files:
-            symlink_files.append("(patch contains git symlink mode 120000)")
 
-    return {
-        "exists": True,
-        "changed_files": changed_files,
-        "all_touched_paths": all_touched,
-        "out_of_scope_files": out_of_scope,
-        "forbidden_files": forbidden,
-        "symlink_files": symlink_files,
-        "diff_stat": diff_stat,
-        "diff_text": diff_text,
-        "diff_truncated": diff_truncated,
-        "patch_bytes": patch_bytes,
+def _mapped_roots(wt: Dict[str, Any]) -> List[str]:
+    repo = Path(wt["repo_root"]).resolve()
+    tree = Path(wt["worktree_path"]).resolve()
+    if tree != _safe_worktree_dir(wt["mission_id"], wt["agent_id"]) or not tree.is_dir():
+        raise ValueError("工作树位置已变化，请重新核对")
+    result = []
+    for original in wt["allowed_paths"]:
+        rel = Path(original).relative_to(repo)
+        folder = (tree / rel).resolve()
+        if _has_symlink_component(tree, str(rel)) or not folder.is_relative_to(tree) or not folder.is_dir():
+            raise ValueError("授权目录在工作树基线中不存在或指向其他位置，请核对目录")
+        result.append(str(folder))
+    if not result:
+        raise ValueError("工作树已不在当前签发范围内")
+    return result
+
+
+def _dispatch_state(bus, mid, worktree_id):
+    with bus._connect() as conn:
+        row = conn.execute("SELECT dispatch_message_id FROM worktree_checks WHERE worktree_id=?",
+                           (worktree_id,)).fetchone()
+        message_id = row[0] if row else ""
+        msg = bus.get_message(message_id) if message_id else None
+        if not msg or msg["delivery_status"] == "withdrawn":
+            return "not_sent", ""
+        if bus.find_reply(message_id):
+            return "replied", message_id
+        if bus.find_delivery_failure(message_id, msg["recipient"]):
+            return "failed", message_id
+        if conn.execute("SELECT 1 FROM delivery_claims WHERE message_id=? AND expires_at>?",
+                        (message_id,time.time())).fetchone():
+            return "running", message_id
+        return ("queued" if msg["delivery_status"] == "unread" else "pending_confirmation"), message_id
+
+
+def check_worktree_resolution(bus: BridgeBus, mission: Dict[str, Any]) -> None:
+    """A lead reply is not acceptance of another member's pending work."""
+    mid = mission["mission_id"]
+    with bus._connect() as conn:
+        active = conn.execute(
+            "SELECT * FROM mission_worktrees WHERE mission_id=? AND status='active'", (mid,)
+        ).fetchall()
+    for row in active:
+        state, _ = _dispatch_state(bus, mid, row["worktree_id"])
+        if state in ("queued", "running", "pending_confirmation"):
+            raise ValueError("仍有成员等待接单或执行中，请先核对工作树再结项")
+        snap = _export_worktree_patch(_working_scope(_format_wt_row(row), mission))
+        if not snap["exists"] or snap["changed_files"]:
+            raise ValueError("仍有未核对的工作树，请先采纳或明确拒绝改动再结项")
+
+
+def retire_worktree_dispatches(bus, mid, agent=None, *, allow_pending=False):
+    """Invalidate queued writes on a re-sign, discard or cancellation. Never claim to stop a running host."""
+    with bus.transaction() as conn:
+        for row in conn.execute("SELECT agent_id, worktree_id FROM mission_worktrees WHERE mission_id=? AND status='active'", (mid,)).fetchall():
+            if agent and row["agent_id"] != agent:
+                continue
+            state, ref = _dispatch_state(bus, mid, row["worktree_id"])
+            if state in ("running", "pending_confirmation") and not allow_pending:
+                raise ValueError("成员仍在执行或状态待确认，请先核对宿主，避免覆盖在途任务")
+            if state == "queued":
+                conn.execute("UPDATE messages SET delivery_status='withdrawn' WHERE message_id=? AND delivery_status='unread'", (ref,))
+            if state not in ("running", "pending_confirmation"):
+                conn.execute("UPDATE worktree_checks SET dispatch_message_id='' WHERE worktree_id=?", (row["worktree_id"],))
+
+
+def resolve_worktree_assignment(bus: BridgeBus, mission, agent, msg):
+    """Only an explicit, current human dispatch can move a native session into a writable checkout."""
+    if not mission or (mission.get("charter") or {}).get("isolation_mode") != "git_worktree":
+        return None
+    if not msg.get("allowed_write_paths"):
+        return None
+    if (mission["status"] != "executing" or msg.get("sender") != "user" or msg.get("recipient") != agent
+            or msg.get("thread_id") != mission["thread_id"] or agent not in ("codex", "dsh")):
+        raise ValueError("隔离写入仅支持当前章程下的人类派单")
+    wt = _working_scope(_get_worktree_row(bus, mission["mission_id"], agent), mission)
+    with bus._connect() as conn:
+        row = conn.execute("SELECT dispatch_message_id FROM worktree_checks WHERE worktree_id=?",
+                           (wt["worktree_id"],)).fetchone()
+    if wt["status"] != "active" or not row or not row[0] or row[0] != msg.get("message_id"):
+        raise ValueError("隔离派单已失效，请重新核对章程")
+    roots = _mapped_roots(wt)
+    if roots != msg["allowed_write_paths"] or (agent == "dsh" and len(roots) != 1):
+        raise ValueError("工作树授权范围已变化，请重新派发")
+    return {"worktree_id": wt["worktree_id"], "cwd": roots[0], "roots": roots}
+
+
+def dispatch_member_worktree(bus: BridgeBus, mission_id: str, agent_id: str, *, worktree_id: str,
+                             actor: str = "user", previous_message_id: str = "") -> Dict[str, Any]:
+    """The control panel must explicitly dispatch after creating the worktree."""
+    _require_human_actor(actor, "dispatch_worktree")
+    aid = str(agent_id).lower().strip()
+    if aid not in ("codex", "dsh"):
+        raise ValueError("该客户端尚未验证工作树目录约束，仅支持人工编辑及审阅")
+    with _WORKTREE_LOCK, local_process_lock(_mission_lock_path(mission_id)) as acquired:
+        if not acquired:
+            raise ValueError("当前任务有其他工作树操作正在进行，请稍后重试")
+        with bus.transaction() as conn:
+            mission = bus.get_mission(mission_id)
+            if not mission or (mission.get("charter") or {}).get("isolation_mode") != "git_worktree":
+                raise ValueError("请重新签发隔离开发章程")
+            wt = _working_scope(_get_worktree_row(bus, mission_id, aid), mission)
+            if wt["status"] != "active" or wt["worktree_id"] != worktree_id:
+                raise ValueError("工作树已变化，请刷新")
+            roots = _mapped_roots(wt)
+            if aid == "dsh" and len(roots) != 1:
+                raise ValueError("DSH 每个会话仅支持一个工作目录，请将授权缩小到一个目录")
+            state, previous = _dispatch_state(bus, mission_id, worktree_id)
+            if previous != previous_message_id or state not in ("not_sent", "failed"):
+                raise ValueError("该工作树已有派单，请刷新并核对成员进展")
+            for others in conn.execute("SELECT * FROM mission_worktrees WHERE mission_id=? AND status='active' AND agent_id<>?",
+                                       (mission_id,aid)).fetchall():
+                other = _working_scope(_format_wt_row(others), mission)
+                if any(Path(a).is_relative_to(b) or Path(b).is_relative_to(a)
+                       for a in wt["allowed_paths"] for b in other["allowed_paths"]):
+                    if _dispatch_state(bus, mission_id, other["worktree_id"])[0] in ("running", "queued", "pending_confirmation"):
+                        raise ValueError("其他在途成员的写入范围重叠，请先协调目录归属")
+            charter = mission["charter"]
+            mem = next(m for m in charter["members"] if m["agent"] == aid)
+            lead = aid == mission["lead"]
+            brief = mission["brief"]
+            from mesh_evidence import build_replacement_context
+            context = build_replacement_context(bus, mission_id)
+            prompt = "\n".join([
+                f"任务：{mission['title']}", f"目标：{brief.get('goal','')}", f"范围：{brief.get('scope','')}",
+                f"职责：{mem['role']}", f"验收：{brief.get('acceptance','')}", f"补充：{charter.get('notes','')}",
+                f"成员独立工作树：{wt['worktree_path']}", "本轮仅允许修改以下工作树目录：", *roots,
+                "禁止修改主项目。仅完成你的分工，返回变更文件、验证方法与未完成项。宿主拒绝写入时如实报告。",
+                context,
+            ])
+            subject = f"[正式章程 -> Lead:{aid}]" if lead else f"[隔离开发 -> {aid}]"
+            msg = bus.send_message(sender="user", recipient=aid, thread_id=mission["thread_id"],
+                    kind="handoff" if lead else "task_request", subject=subject + " " + mission["title"],
+                    body=prompt, evidence=brief.get("attachments", []), allowed_write_paths=roots,
+                    authorization_source=f"Human worktree dispatch {worktree_id}", allow_duplicate=True)
+            conn.execute("""INSERT INTO worktree_checks(worktree_id,dispatch_message_id) VALUES (?,?)
+                         ON CONFLICT(worktree_id) DO UPDATE SET dispatch_message_id=excluded.dispatch_message_id""",
+                         (worktree_id,msg["message_id"]))
+            return {"ok": True, "message_id": msg["message_id"], "worktree_id": worktree_id,
+                    "agent_id": aid, "cwd": roots[0], "roots": roots, "state": "queued"}
+
+
+def _file_digest(path: Path) -> str:
+    try:
+        if not path.exists():
+            return "absent"
+        if path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as f:
+            h = hashlib.sha256()
+            for block in iter(lambda: f.read(128 * 1024), b""):
+                h.update(block)
+            return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _user_edits(bus: BridgeBus, mid: str, repo: Path, paths) -> set:
+    """Only exempt the exact bytes we last applied. Names alone cannot prove ownership."""
+    dirty = set(paths)
+    if not dirty:
+        return dirty
+    with bus._connect() as conn:
+        previous = conn.execute(
+            "SELECT relative_path, digest FROM mission_applied_files WHERE mission_id=? AND repo_root=?",
+            (mid, str(repo)),
+        ).fetchall()
+    for name, digest in previous:
+        if (name in dirty and digest and not _has_symlink_component(repo, name)
+                and _file_digest(repo / name) == digest):
+            dirty.discard(name)
+    return dirty
+
+
+def _remember_applied(conn, mid, repo, paths):
+    conn.executemany(
+        "INSERT OR REPLACE INTO mission_applied_files(mission_id,repo_root,relative_path,digest) VALUES (?,?,?,?)",
+        [(mid, str(repo), name, _file_digest(repo / name)) for name in paths],
+    )
+
+
+def _export_worktree_patch(wt: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare the entire current checkout to the signed base, independent of how often a member committed."""
+    tree = Path(wt["worktree_path"])
+    repo = Path(wt["repo_root"]).resolve()
+    result = {
+        "exists": tree.is_dir(), "changed_files": [], "all_touched_paths": [],
+        "out_of_scope_files": [], "forbidden_files": [], "symlink_files": [],
+        "diff_stat": "", "diff_text": "", "diff_truncated": False, "patch_bytes": b"",
+        "preview_id": "",
     }
+    if not result["exists"]:
+        return result
+    objects = Path(_decode(_git_bytes(tree, ["rev-parse", "--git-path", "objects"])).strip())
+    if not objects.is_absolute():
+        objects = tree / objects
+    # All temporary blobs, even untracked files, disappear with the scratch index.
+    # The real checkout index, staged state and object store are left untouched.
+    with tempfile.TemporaryDirectory(prefix="mesh_wt_") as folder:
+        obj = Path(folder) / "objects"
+        obj.mkdir()
+        env = {"GIT_INDEX_FILE": str(Path(folder) / "index"),
+               "GIT_OBJECT_DIRECTORY": str(obj),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects.resolve())}
+        # Reconstruct tracked entries without reusing a possibly stale stat
+        # cache. Include files explicitly staged with "git add -f".
+        staged = _git_bytes(tree, ["ls-files", "--stage", "-z"])
+        if any(entry.partition(b"\t")[0].endswith((b" 1", b" 2", b" 3"))
+               for entry in staged.split(b"\0") if entry):
+            raise ValueError("工作树存在尚未解决的 Git 冲突，请在工作树中先完成处理")
+        _git_bytes(tree, ["update-index", "-z", "--index-info"], env=env, data=staged)
+        _git_bytes(tree, ["add", "-A", "--", "."], env=env)
+        prefix = ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
+        base = wt["base_commit"]
+        entries = _name_status(_git_bytes(tree, [*prefix, "--name-status", "-z", base, "--"], env=env))
+        paths = sorted({p for e in entries for p in _entry_paths(e)})
+        bad = [p for p in paths if Path(p).name.lower() in _FORBIDDEN_FILE_NAMES]
+        links = [p for p in paths if _has_symlink_component(tree, p) or _has_symlink_component(repo, p)]
+        outside = [p for p in paths if not _path_in_allowed(p, repo, wt["allowed_paths"])]
+        result.update(changed_files=entries, all_touched_paths=paths, forbidden_files=bad,
+                      symlink_files=links, out_of_scope_files=outside)
+        if bad or links or outside:
+            return result
+        if paths:
+            patch = _git_bytes(tree, [*prefix, "--binary", "--full-index", base, "--"], env=env)
+            if re.search(rb"(?m)^(?:old|new|deleted file|new file) mode 120000$", patch):
+                result["symlink_files"] = ["(Git symlink)"]
+                return result
+            stat_data = _git_bytes(tree, [*prefix, "--stat", base, "--"], env=env)
+            visible = _git_bytes(tree, [*prefix, base, "--"], env=env)
+            text, truncated = _scrub(_decode(visible), max_len=40000)
+            result.update(patch_bytes=patch, diff_stat=_decode(stat_data).strip(),
+                          diff_text=text, diff_truncated=truncated)
+        params = [wt["worktree_id"], base, sorted(wt["allowed_paths"])]
+        h = hashlib.sha256(json.dumps(params, ensure_ascii=True).encode())
+        h.update(result["patch_bytes"])
+        result["preview_id"] = h.hexdigest()
+    return result
+
+
+def delivery_preview(bus, thread_id, agent, msg):
+    """Revalidate a specific dispatch and capture its reviewable content, even when clean."""
+    mission = bus.get_mission_by_thread(thread_id)
+    assignment = resolve_worktree_assignment(bus, mission, agent, msg)
+    if not assignment:
+        raise ValueError("隔离派单已失效，请重新核对章程")
+    row = _working_scope(_get_worktree_row(bus, mission["mission_id"], agent), mission)
+    if row["worktree_id"] != assignment["worktree_id"]:
+        raise ValueError("工作树已更换，请重新核对派单")
+    preview = _export_worktree_patch(row)["preview_id"]
+    if not preview:
+        raise ValueError("工作树范围或文件类型不符合章程，请先核对差异")
+    return preview
+
+
+def _main_preview(iso: Dict[str, Any]) -> str:
+    """Identify the visible main checkout for a point-in-time test result."""
+    if not iso.get("base_commit"):
+        return ""
+    repo = Path(iso["repo_root"])
+    parts = [iso["base_commit"]]
+    for name in sorted(iso["dirty_files"]):
+        if _has_symlink_component(repo, name):
+            return ""
+        digest = _file_digest(repo / name)
+        if not digest:
+            return ""
+        parts.extend((name, digest))
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
 
 
 def list_mission_worktrees(
@@ -529,6 +755,8 @@ def list_mission_worktrees(
     *,
     include_diff: bool = False,
     for_mcp_agent: bool = False,
+    requesting_agent: str = "",
+    check_main: bool = False,
 ) -> Dict[str, Any]:
     """List all worktrees for a mission with strictly read-only diff summary, scope checks, and conflict matrix."""
     iso = inspect_mission_git_isolation(bus, mission_id, include_dirty_files=not for_mcp_agent)
@@ -538,13 +766,21 @@ def list_mission_worktrees(
             (mission_id,),
         ).fetchall()
 
+        checks = {c["worktree_id"]: dict(c) for c in conn.execute(
+            "SELECT c.* FROM worktree_checks c JOIN mission_worktrees w USING(worktree_id) WHERE w.mission_id=?",
+            (mission_id,),
+        )}
+    mission = bus.get_mission(mission_id) or {}
+    dirty = (_user_edits(bus, mission_id, Path(iso["repo_root"]), iso["dirty_files"])
+             if iso["repo_root"] else set())
     items: List[Dict[str, Any]] = []
     patches_by_agent: Dict[str, bytes] = {}
     files_by_agent: Dict[str, set] = {}
     active_wt_by_agent: Dict[str, Dict[str, Any]] = {}
 
     for r in rows:
-        wt = _format_wt_row(r)
+        wt = _working_scope(_format_wt_row(r), mission)
+        check = checks.get(wt["worktree_id"], {})
         snap = _export_worktree_patch(wt) if wt["status"] == "active" else {
             "exists": Path(wt["worktree_path"]).is_dir(),
             "changed_files": [],
@@ -561,8 +797,37 @@ def list_mission_worktrees(
             patches_by_agent[wt["agent_id"]] = snap["patch_bytes"]
             files_by_agent[wt["agent_id"]] = set(snap["all_touched_paths"])
             active_wt_by_agent[wt["agent_id"]] = wt
+        preview = snap.get("preview_id", "") if wt["status"] == "active" else check.get("applied_preview", "")
+        overlap = sorted(set(snap["all_touched_paths"]) & dirty)
+        if wt["test_status"] in ("passed", "failed") and (not preview or check.get("tested_preview") != preview):
+            wt["test_status"] = "stale"
+            wt["test_summary"] = ""
+        state, ref = _dispatch_state(bus, mission_id, wt["worktree_id"])
+        failure_kind = ""
+        if state == "failed" and ref:
+            failure = bus.find_delivery_failure(ref, wt["agent_id"])
+            failure_kind = write_failure_kind((failure or {}).get("body") or "")
+        dispatch_roots, dispatch_error = [], ""
+        if wt["status"] == "active" and wt["allowed_paths"] and wt["agent_id"] in ("dsh", "codex"):
+            try:
+                dispatch_roots = _mapped_roots(wt)
+                if wt["agent_id"] == "dsh" and len(dispatch_roots) != 1:
+                    raise ValueError("DSH 每个会话仅支持一个工作目录，请将授权缩小到一个目录")
+            except ValueError as exc:
+                dispatch_error = str(exc)
         item = {
             **wt,
+            "dispatch_state": state,
+            "dispatch_message_id": ref,
+            "dispatch_roots": dispatch_roots,
+            "dispatch_error": dispatch_error,
+            "write_failure_kind": failure_kind,
+            "experimental_write": wt["agent_id"] == "codex" and os.name == "nt",
+            "can_dispatch": bool(dispatch_roots and not dispatch_error and state in ("not_sent","failed")
+                                 and (mission.get("charter") or {}).get("isolation_mode") == "git_worktree"),
+            "user_overlap": overlap,
+            "preview_id": preview,
+            "applied_files": json.loads(check.get("applied_files", "[]")) if wt["status"] == "adopted" else [],
             "exists_on_disk": snap["exists"],
             "changed_files": snap["changed_files"],
             "out_of_scope_files": snap["out_of_scope_files"],
@@ -573,14 +838,26 @@ def list_mission_worktrees(
             "has_changes": bool(snap["changed_files"]),
             "can_adopt": (
                 wt["status"] == "active"
-                and bool(snap["changed_files"])
+                and state not in ("queued","running","pending_confirmation","failed")
+                and bool(snap["patch_bytes"])
+                and bool(wt["allowed_paths"])
+                and not overlap
                 and not snap["out_of_scope_files"]
                 and not snap["forbidden_files"]
                 and not snap["symlink_files"]
             ),
             "can_rollback": wt["status"] == "adopted" and bool(wt["applied_patch_path"]) and Path(wt["applied_patch_path"]).is_file(),
         }
-        if include_diff:
+        if for_mcp_agent:
+            # The peer only needs progress and conflicts. Keep test output,
+            # patch locations and human-only controls in the console.
+            keys = ("agent_id", "status", "dispatch_state", "test_status", "has_changes",
+                    "exists_on_disk", "changed_files", "applied_files")
+            if wt["agent_id"] == requesting_agent:
+                keys += ("worktree_path", "allowed_paths", "branch_name", "base_commit",
+                         "out_of_scope_files", "forbidden_files", "symlink_files")
+            item = {key: item[key] for key in keys}
+        elif include_diff:
             item["diff_text"] = snap["diff_text"]
         items.append(item)
 
@@ -611,13 +888,17 @@ def list_mission_worktrees(
                 "agents": [a, b],
                 "shared_files": shared,
                 "line_conflict": line_conflict,
-                "detail": detail,
+                "detail": "" if for_mcp_agent else detail,
             })
 
+    if for_mcp_agent:
+        iso = {**iso, "repo_root": "", "dirty_files": [],
+               "ownership_overlaps": [{"agents": o["agents"]} for o in iso["ownership_overlaps"]]}
     return {
         "ok": True,
         "mission_id": mission_id,
         "isolation": iso,
+        "main_preview_id": _main_preview(iso) if check_main and not for_mcp_agent else "",
         "worktrees": items,
         "conflicts": {
             "overlapping_files": overlapping_files,
@@ -634,6 +915,7 @@ def adopt_worktree(
     agent_id: str,
     *,
     actor: str = "user",
+    preview_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Selectively apply one member's verified patch to the main repo without overwriting user's dirty files."""
     _require_human_actor(actor, "adopt_worktree")
@@ -647,7 +929,17 @@ def adopt_worktree(
         if not mission:
             raise ValueError(f"Mission '{mission_id}' not found.")
 
+        wt = _working_scope(wt, mission)
+        if not wt["allowed_paths"]:
+            raise ValueError("任务已结束或当前章程未授权该工作树，请重新核对")
+        dstate = _dispatch_state(bus, mission_id, wt["worktree_id"])[0]
+        if dstate in ("queued", "running", "pending_confirmation"):
+            raise ValueError("请等待成员交付后再采纳")
+        if dstate == "failed":
+            raise ValueError("上次工作树派单失败或未完成，禁止直接采纳半成品，请先重新派发或放弃清理")
         snap = _export_worktree_patch(wt)
+        if preview_id is not None and (not preview_id or snap["preview_id"] != preview_id):
+            raise ValueError("成员修改或授权范围已变化，请刷新差异并重新确认")
         if snap["forbidden_files"]:
             raise ValueError(f"检测到敏感凭据文件变更，已阻止采纳：{', '.join(snap['forbidden_files'])}")
         if snap["symlink_files"]:
@@ -658,27 +950,9 @@ def adopt_worktree(
             raise ValueError("该成员工作树中暂无可采纳的文件修改")
 
         repo_root = Path(wt["repo_root"]).resolve()
-        # Distinguish user's own uncommitted edits from files already modified by earlier adopted members of this mission.
-        mission_adopted_files: set = set()
-        base_wt_dir = WORKTREE_ROOT.resolve()
-        with bus._connect() as conn:
-            for row in conn.execute(
-                "SELECT applied_patch_path FROM mission_worktrees WHERE mission_id = ? AND status = 'adopted' AND applied_patch_path != ''",
-                (mission_id,),
-            ).fetchall():
-                pp = Path(row[0]).resolve()
-                if pp.is_file() and pp.is_relative_to(base_wt_dir):
-                    ns = _git(repo_root, ["apply", "--numstat", str(pp)])
-                    if ns.returncode == 0:
-                        for line in _decode(ns.stdout).splitlines():
-                            parts = line.split("\t", 2)
-                            if len(parts) == 3 and parts[2].strip():
-                                mission_adopted_files.add(parts[2].strip().replace("\\", "/"))
-
-        # Guard user's original uncommitted work in repo_root (includes rename/delete source & dest paths!)
-        main_st = _git(repo_root, ["status", "--porcelain", "-z", "-uall"])
-        dirty_main = {p for e in _parse_porcelain(_decode(main_st.stdout)) for p in _entry_paths(e)}
-        user_dirty = dirty_main - mission_adopted_files
+        main_status = _git_bytes(repo_root, ["status", "--porcelain", "-z", "-uall"])
+        dirty_main = {p for e in _parse_porcelain(_decode(main_status)) for p in _entry_paths(e)}
+        user_dirty = _user_edits(bus, mission_id, repo_root, dirty_main)
         touched = set(snap["all_touched_paths"])
         user_overlap = sorted(user_dirty & touched)
         if user_overlap:
@@ -702,13 +976,19 @@ def adopt_worktree(
         patch_file.parent.mkdir(parents=True, exist_ok=True)
         patch_file.write_bytes(snap["patch_bytes"])
 
-        applied = _git(repo_root, ["apply", str(patch_file)])
+        applied = _git(repo_root, ["apply", "-"], input_bytes=snap["patch_bytes"])
         if applied.returncode != 0:
             patch_file.unlink(missing_ok=True)
             raise RuntimeError(f"应用补丁失败：{redact_diagnostic_text(_decode(applied.stderr))}")
 
         now = time.time()
         with bus.transaction() as conn:
+            _remember_applied(conn, mission_id, repo_root, touched)
+            conn.execute("""INSERT INTO worktree_checks(worktree_id,applied_preview,patch_sha256,applied_files)
+                VALUES(?,?,?,?) ON CONFLICT(worktree_id) DO UPDATE SET applied_preview=excluded.applied_preview,
+                patch_sha256=excluded.patch_sha256,applied_files=excluded.applied_files""",
+                (wt["worktree_id"],snap["preview_id"],hashlib.sha256(snap["patch_bytes"]).hexdigest(),
+                 json.dumps(sorted(touched))))
             conn.execute(
                 "UPDATE mission_worktrees SET status = 'adopted', applied_patch_path = ?, updated_at = ? WHERE mission_id = ? AND agent_id = ?",
                 (str(patch_file), now, mission_id, wt["agent_id"]),
@@ -754,17 +1034,25 @@ def rollback_worktree(
             raise ValueError("缺少可回退的补丁快照文件")
 
         repo_root = Path(wt["repo_root"]).resolve()
-        chk = _git(repo_root, ["apply", "-R", "--check", str(patch_path)])
+        data = patch_path.read_bytes()
+        with bus._connect() as conn:
+            check = conn.execute("SELECT * FROM worktree_checks WHERE worktree_id=?", (wt["worktree_id"],)).fetchone()
+        if check and check["patch_sha256"] and hashlib.sha256(data).hexdigest() != check["patch_sha256"]:
+            raise ValueError("回退补丁与采纳记录不符，已中止")
+        tracked = json.loads(check["applied_files"]) if check else []
+        unchanged = set(tracked) - _user_edits(bus, mission_id, repo_root, tracked)
+        chk = _git(repo_root, ["apply", "-R", "--check", "-"], input_bytes=data)
         if chk.returncode != 0:
             err = redact_diagnostic_text(_decode(chk.stderr).strip(), max_len=300)
             raise ValueError(f"无法无损回退（主工作区相关行可能已被后续修改）：{err}")
 
-        rev = _git(repo_root, ["apply", "-R", str(patch_path)])
+        rev = _git(repo_root, ["apply", "-R", "-"], input_bytes=data)
         if rev.returncode != 0:
             raise RuntimeError(f"执行回退失败：{redact_diagnostic_text(_decode(rev.stderr))}")
 
         now = time.time()
         with bus.transaction() as conn:
+            _remember_applied(conn, mission_id, repo_root, unchanged)
             conn.execute(
                 "UPDATE mission_worktrees SET status = 'rolled_back', updated_at = ? WHERE mission_id = ? AND agent_id = ?",
                 (now, mission_id, wt["agent_id"]),
@@ -787,14 +1075,19 @@ def rollback_worktree(
 def _cleanup_worktree_checkout(wt: Dict[str, Any]) -> None:
     repo_root = Path(wt["repo_root"]).resolve()
     wt_path = Path(wt["worktree_path"]).resolve()
-    base_dir = WORKTREE_ROOT.resolve()
-    if wt_path.is_relative_to(base_dir) and wt_path != base_dir:
-        _git(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-    _git(repo_root, ["worktree", "prune"])
-    if str(wt.get("branch_name") or "").startswith("mesh/"):
-        _git(repo_root, ["branch", "-D", wt["branch_name"]])
+    expected = _safe_worktree_dir(wt["mission_id"], wt["agent_id"])
+    branch = f"mesh/{wt['mission_id']}/{wt['agent_id']}"
+    if wt_path != expected or wt["branch_name"] != branch:
+        raise ValueError("工作树位置或分支与创建记录不符，已停止清理")
+    # Only Git may remove this checkout. Never fall back to a directory
+    # deletion or prune unrelated worktrees when a branch is busy/locked.
+    if wt_path.exists():
+        if (not (wt_path / ".git").is_file()
+                or _decode(_git_bytes(wt_path, ["symbolic-ref", "--short", "HEAD"])).strip() != branch):
+            raise ValueError("工作树分支已变化，请核对后再清理")
+        _git_bytes(repo_root, ["worktree", "remove", "--force", str(wt_path)])
+    if _git(repo_root, ["show-ref", "--verify", "--quiet", "refs/heads/" + branch]).returncode == 0:
+        _git_bytes(repo_root, ["branch", "-D", branch])
 
 
 def discard_worktree(
@@ -813,9 +1106,12 @@ def discard_worktree(
         if not acquired:
             raise ValueError("当前任务有其他工作树操作正在进行，请稍后重试")
         wt = _get_worktree_row(bus, mission_id, agent_id)
+        if wt["status"] not in ("active", "rolled_back", "adopted"):
+            raise ValueError("该工作树已清理，请刷新状态")
         if wt["status"] == "adopted":
             raise ValueError("该成员修改已采纳，如需撤销请先执行回退 (rollback)")
 
+        retire_worktree_dispatches(bus, mission_id, wt["agent_id"])
         _cleanup_worktree_checkout(wt)
         now = time.time()
         with bus.transaction() as conn:
@@ -863,6 +1159,44 @@ def _validate_test_argv(argv: List[str]) -> None:
                 raise ValueError("npm/pnpm run 仅允许执行名称包含 test 的测试脚本")
 
 
+def _unittest_issue(stderr: str) -> str:
+    """Read the final standard unittest report, ignoring user output on stdout."""
+    report = re.sub(r"\x1b\[[0-9;]*m", "", stderr).replace("\r", "")
+    runs = list(re.finditer(r"(?m)^Ran (\d+) tests? in [^\n]+$", report))
+    if not runs:
+        return "未找到 unittest 运行摘要，请检查命令是否执行了测试"
+    last = runs[-1]
+    count = int(last.group(1))
+    if count == 0:
+        return "unittest 未发现测试用例"
+    outcome = re.search(r"(?m)^OK(?: \(([^)\n]*)\))?[ \t]*$", report[last.end():])
+    if not outcome:
+        return "未找到 unittest 成功结果"
+    skipped = re.search(r"\bskipped=(\d+)", outcome.group(1) or "")
+    if skipped and int(skipped.group(1)) >= count:
+        return "跳过次数达到或超过用例数，无法确认有用例完整执行"
+    return ""
+
+
+def _pytest_issue(args: List[str], stdout: str) -> str:
+    """Only a terminal summary with a nonzero passed count verifies ordinary pytest runs."""
+    inspection = {"--co", "--collect-only", "--collectonly", "--help", "-h", "--version", "-V",
+                  "--fixtures", "--fixtures-per-test", "--funcargs", "--markers", "--setup-only",
+                  "--setuponly", "--setup-plan", "--setupplan"}
+    options = args[:args.index("--")] if "--" in args else args
+    if any(opt.partition("=")[0] in inspection for opt in options):
+        return "pytest 只显示信息、收集用例或检查配置，未运行测试正文"
+    report = re.sub(r"\x1b\[[0-9;]*m", "", stdout).replace("\r", "").strip()
+    last = report.splitlines()[-1].strip("= \t") if report else ""
+    summary = re.fullmatch(
+        r"(\d+ [a-zA-Z -]+(?:, \d+ [a-zA-Z -]+)*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?", last)
+    if not summary:
+        return "未找到 pytest 最终摘要，请保留标准输出并使用 -q 或常规模式"
+    if not re.search(r"(?:^|, )[1-9]\d* passed(?:, |$)", summary[1]):
+        return "pytest 没有实际通过的测试用例，请检查跳过或筛选条件"
+    return ""
+
+
 def run_worktree_tests(
     bus: BridgeBus,
     mission_id: str,
@@ -899,6 +1233,16 @@ def run_worktree_tests(
         if not run_dir.is_dir():
             raise ValueError(f"成员 '{tgt}' 的工作树目录已不存在")
 
+    tested_preview = _main_preview(iso) if tgt == "main" else ""
+    if tgt != "main":
+        if _dispatch_state(bus, mission_id, wt["worktree_id"])[0] in ("queued", "running", "pending_confirmation"):
+            raise ValueError("请等待成员交付后再运行测试")
+        wt = _working_scope(wt, mission)
+        if wt["status"] != "active" or not wt["allowed_paths"]:
+            raise ValueError("仅可测试当前章程下正在开发的工作树")
+        tested_preview = _export_worktree_patch(wt)["preview_id"]
+        if not tested_preview:
+            raise ValueError("工作树范围或文件类型不符合章程，请先核对差异")
     t0 = time.monotonic()
     bounded_timeout = max(5, min(int(timeout_sec or 120), 180))
     try:
@@ -907,6 +1251,7 @@ def run_worktree_tests(
             cwd=str(run_dir),
             capture_output=True,
             creationflags=_NO_WIN,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             timeout=bounded_timeout,
         )
         rc = proc.returncode
@@ -919,14 +1264,31 @@ def run_worktree_tests(
 
     elapsed = round(time.monotonic() - t0, 2)
     summary_text, _ = _scrub(combined, max_len=4000)
-    passed = rc == 0
+    issue = ""
+    if argv[1:3] == ["-m", "unittest"] and rc in (0, 5):
+        issue = _unittest_issue(_decode(proc.stderr))
+    elif rc in (0, 5) and (Path(argv[0]).stem.lower() == "pytest" or argv[1:3] == ["-m", "pytest"]):
+        options = argv[1:] if Path(argv[0]).stem.lower() == "pytest" else argv[3:]
+        issue = _pytest_issue(options, _decode(proc.stdout))
+    if issue:
+        summary_text = f"未通过：{issue}。\n{summary_text}"
+    passed = rc == 0 and not issue
     status_str = "passed" if passed else "failed"
-
+    if tgt == "main" and tested_preview:
+        if _main_preview(inspect_mission_git_isolation(bus, mission_id)) != tested_preview:
+            status_str, passed = "stale", False
+            summary_text = "测试期间主工作区发生变化，请重新测试。\n" + summary_text
     if tgt != "main":
+        if _export_worktree_patch(wt)["preview_id"] != tested_preview:
+            status_str, passed = "stale", False
+            summary_text = "测试期间工作树发生变化，请重新测试。\n" + summary_text
         with bus.transaction() as conn:
+            conn.execute("""INSERT INTO worktree_checks(worktree_id,tested_preview) VALUES(?,?)
+                         ON CONFLICT(worktree_id) DO UPDATE SET tested_preview=excluded.tested_preview""",
+                         (wt["worktree_id"],tested_preview))
             conn.execute(
-                "UPDATE mission_worktrees SET test_status = ?, test_summary = ?, updated_at = ? WHERE mission_id = ? AND agent_id = ?",
-                (status_str, summary_text[:1000], time.time(), mission_id, tgt),
+                "UPDATE mission_worktrees SET test_status = ?, test_summary = ?, updated_at = ? WHERE worktree_id = ? AND status='active'",
+                (status_str, summary_text[:1000], time.time(), wt["worktree_id"]),
             )
 
     scope_lbl = "主工作区统一测试" if tgt == "main" else f"成员 `{tgt}` 隔离工作树测试"
@@ -946,6 +1308,8 @@ def run_worktree_tests(
         "target": tgt,
         "passed": passed,
         "exit_code": rc,
+        "preview_id": tested_preview,
+        "test_status": status_str,
         "elapsed_seconds": elapsed,
         "output": summary_text,
     }

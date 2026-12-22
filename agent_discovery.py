@@ -16,6 +16,7 @@ When toggled OFF ("关闭接入"):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,8 +36,11 @@ from bridge_config import (
     get_self_invocation,
     is_dsh_ui_profile,
     mesh_agent_token,
+    local_process_lock,
 )
 from cli_stream_bridge import find_agent_cli
+import mesh_jsonc
+import mesh_opencode
 
 
 def _pretty_home_path(p: Path | str) -> str:
@@ -83,68 +87,94 @@ def _backup_adjacent(path: Path) -> Optional[Path]:
 
 
 def _strip_jsonc_comments(raw: str) -> str:
-    """Safely parse JSON files that may contain `//` line comments or trailing commas (e.g. Zed/OpenCode)."""
-    out: List[str] = []
-    i = 0
-    n = len(raw)
-    in_str = False
-    esc = False
-    while i < n:
-        ch = raw[i]
-        if in_str:
-            out.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
-            while i < n and raw[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
-                i += 1
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    cleaned = "".join(out)
-    cleaned = re.sub(r'"(?:\\.|[^"\\])*"|,\s*(?=[}\]])', lambda match: match[0] if match[0].startswith('"') else "", cleaned)
-    return cleaned
+    return mesh_jsonc.masked(raw)
 
 
 def _read_json_dict(path: Path) -> Dict[str, Any]:
-    if not path.is_file():
-        return {}
-    raw = path.read_text(encoding="utf-8-sig", errors="replace").strip()
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = json.loads(_strip_jsonc_comments(raw))
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Expected JSON object in {path}")
-    return parsed
+    return mesh_jsonc.parse(mesh_jsonc.read_bytes(path))
 
 
-def _write_json_dict(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file():
-        _backup_adjacent(path)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def _claude_paths(home: Path) -> Tuple[Path, Path]:
+    directory = os.environ.get("CLAUDE_CONFIG_DIR")
+    root = Path(directory).expanduser() if directory else home / ".claude"
+    return root, (root if directory else home) / ".claude.json"
+
+
+def _profile_file(home: Path, variable: str, *, writing: bool = False) -> Optional[Path]:
+    """Use each CLI's user profile, never a relative path in the current project."""
+    value = os.environ.get(variable, "").strip()
+    if value:
+        root = Path(value).expanduser()
+        if not root.is_absolute():
+            if writing:
+                raise ValueError(f"{variable} 必须是绝对路径，请先核对客户端配置目录")
+            return None
+    else:
+        root = home / ".kimi-code" if variable == "KIMI_CODE_HOME" else home
+    if variable == "KIMI_CODE_HOME":
+        return root / "mcp.json"
+    if variable == "GEMINI_CLI_HOME":
+        return root / ".gemini" / "settings.json"
+    raise ValueError("Unknown CLI profile")
+
+
+def _servers(data: dict, key: str) -> dict:
+    for name in key.split("."):
+        data = data.get(name, {})
+        if not isinstance(data, dict):
+            raise ValueError("MCP 配置字段类型不匹配")
+    return data
+
+
+def _edit_server(path: Path, top_key: str, entry: Any) -> None:
+    with local_process_lock(path.with_name(".mesh-model.lock")) as locked:
+        if not locked:
+            raise ValueError("客户端配置正忙，请稍后重试")
+        before = mesh_jsonc.read_bytes(path)
+        data = mesh_jsonc.parse(before)
+        container = _servers(data, top_key)
+        if "harness_bridge" in container:
+            prior = container["harness_bridge"]
+            if prior == entry:
+                return
+            if not _mesh_managed_stdio(prior):
+                raise ValueError("配置中已存在其他应用的同名 MCP")
+            if entry is mesh_jsonc.DELETE and not _current_install(prior):
+                raise ValueError("注册属于其他安装目录或应用")
+            if entry is not mesh_jsonc.DELETE:
+                if prior.get("disabled") is True or prior.get("enabled") is False:
+                    raise ValueError("宿主已停用此服务，请先在宿主中核对接入状态")
+                # Never broaden the host's own approval policy on re-registration.
+                for name in ("autoApprove", "alwaysAllow", "allowedTools", "disabledTools", "trust"):
+                    if name in prior:
+                        entry[name] = prior[name]
+                if prior == entry:
+                    return
+        elif entry is mesh_jsonc.DELETE:
+            return
+        content = mesh_jsonc.edit(before, [*top_key.split("."), "harness_bridge"], entry)
+        if before and not _backup_adjacent(path):
+            raise ValueError("无法备份客户端配置，未执行写入")
+        mesh_jsonc.replace(path, before, content)
+
+
+def _command_parts(entry: dict) -> list:
+    command = entry.get("command", "")
+    if isinstance(command, list):
+        return command
+    if isinstance(command, dict):
+        # Older Zed registrations used a nested command object.
+        entry = command
+        command = entry.get("path")
+    args = entry.get("args", [])
+    return [command, *args] if isinstance(command, str) and isinstance(args, list) else []
+
+
+def _current_install(entry: dict) -> bool:
+    parts = _command_parts(entry)
+    root = ROOT.resolve().as_posix().casefold()
+    return any(isinstance(p, str) and p.replace("\\", "/").casefold() in
+               (root + "/bridge_mcp.py", root + "/ai-harness-mesh.exe") for p in parts)
 
 
 def _mcp_invocation_for(agent_id: str, cfg: Dict[str, Any]) -> Tuple[str, List[str]]:
@@ -157,9 +187,26 @@ def _mcp_invocation_for(agent_id: str, cfg: Dict[str, Any]) -> Tuple[str, List[s
     return inv[0], inv[1:]
 
 
+def _skill_stamp(body: bytes) -> bytes:
+    owner = os.path.normcase(str(ROOT.resolve())).encode("utf-8")
+    checksum = hashlib.sha256(owner + b"\0" + body).hexdigest().encode("ascii")
+    return b"\n<!-- ai-harness-mesh " + checksum + b" -->\n"
+
+
+def _managed_skill(data: bytes) -> bool:
+    body, marker, tail = data.rpartition(b"\n<!-- ai-harness-mesh ")
+    return bool(marker and marker + tail == _skill_stamp(body))
+
+
+def _skill_is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def _write_agent_skill(skill_dir: Path, agent_id: str, display_name: str, cfg: Dict[str, Any]) -> str:
     from setup_bridge import _build_skill_body_common
 
+    if _skill_is_link(skill_dir):
+        raise ValueError("技能目录是链接，已保留")
     skill_dir.mkdir(parents=True, exist_ok=True)
     skill_file = skill_dir / "SKILL.md"
     content = (
@@ -169,13 +216,30 @@ def _write_agent_skill(skill_dir: Path, agent_id: str, display_name: str, cfg: D
         "---\n\n"
         + _build_skill_body_common(cfg)
     )
-    skill_file.write_text(content, encoding="utf-8")
+    body = content.encode("utf-8")
+    before = mesh_jsonc.read_bytes(skill_file)
+    if (skill_file.exists() and not _managed_skill(before) and
+            before.replace(b"\r\n", b"\n") != body):
+        raise ValueError("保留现有的自定义技能文件")
+    data = body + _skill_stamp(body)
+    if data != before:
+        mesh_jsonc.replace(skill_file, before, data)
     return str(skill_file)
 
 
 def _remove_agent_skill(skill_dir: Path) -> None:
-    if skill_dir.exists():
-        shutil.rmtree(skill_dir, ignore_errors=True)
+    skill = skill_dir / "SKILL.md"
+    if _skill_is_link(skill_dir) or _skill_is_link(skill):
+        raise ValueError("技能路径是链接，已保留")
+    if not skill.is_file():
+        return
+    if not _managed_skill(mesh_jsonc.read_bytes(skill)):
+        raise ValueError("保留已修改或无法确认归属的技能文件")
+    skill.unlink()
+    try:
+        skill_dir.rmdir()
+    except OSError:
+        pass  # Never remove other files placed here by the user.
 
 
 # ---------------------------------------------------------------------------
@@ -187,8 +251,9 @@ def _has_json_mcp_key(mcp_file: Path, top_key: str, server_name: str = "harness_
         return False
     try:
         data = _read_json_dict(mcp_file)
-        container = data.get(top_key)
-        return isinstance(container, dict) and server_name in container
+        entry = _servers(data, top_key).get(server_name)
+        return (_mesh_managed_stdio(entry) and _current_install(entry)
+                and entry.get("enabled") is not False and entry.get("disabled") is not True)
     except Exception:
         return False
 
@@ -203,29 +268,23 @@ def _connect_json_mcp(
     display_name: str,
     cfg: Dict[str, Any],
 ) -> Dict[str, Any]:
-    data = _read_json_dict(mcp_file)
-    container = data.get(top_key)
-    if not isinstance(container, dict):
-        container = {}
-        data[top_key] = container
-    prior = container.get("harness_bridge")
-    if prior and prior != entry_value and not _mesh_managed_stdio(prior):
-        return {"connected": False, "error": "配置中已存在其他应用的同名 MCP", "config_file": str(mcp_file)}
-    container["harness_bridge"] = entry_value
-    _write_json_dict(mcp_file, data)
+    try:
+        _edit_server(mcp_file, top_key, entry_value)
+    except ValueError as exc:
+        return {"connected": False, "error": str(exc), "config_file": str(mcp_file)}
     res: Dict[str, Any] = {"connected": True, "config_file": str(mcp_file)}
     if skill_dir is not None:
-        res["skill_file"] = _write_agent_skill(skill_dir, agent_id, display_name, cfg)
+        try:
+            res["skill_file"] = _write_agent_skill(skill_dir, agent_id, display_name, cfg)
+        except (OSError, ValueError) as exc:
+            res["skill_warning"] = str(exc)
     return res
 
 
 def _mesh_managed_stdio(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
-    command = entry.get("command", "")
-    args = entry.get("args") or []
-    if isinstance(command, list):
-        command, *args = command or [""]
+    command, *args = _command_parts(entry) or [""]
     command = str(command).replace("\\", "/").lower()
     return (command.endswith("/ai-harness-mesh.exe") and "--mcp" in args) or any(
         isinstance(part, str) and part.replace("\\", "/").lower().endswith("/bridge_mcp.py") for part in args
@@ -234,16 +293,15 @@ def _mesh_managed_stdio(entry: Any) -> bool:
 
 def _disconnect_json_mcp(mcp_file: Path, top_key: str, *, skill_dir: Optional[Path] = None) -> Dict[str, Any]:
     if mcp_file.is_file():
-        data = _read_json_dict(mcp_file)
-        container = data.get(top_key)
-        if isinstance(container, dict) and "harness_bridge" in container:
-            entry = container["harness_bridge"]
-            if not _mesh_managed_stdio(entry) or ROOT.resolve().as_posix().casefold() not in json.dumps(entry).replace("\\\\", "/").casefold():
-                return {"connected": True, "error": "注册属于其他安装目录或应用", "config_file": str(mcp_file)}
-            container.pop("harness_bridge", None)
-            _write_json_dict(mcp_file, data)
+        try:
+            _edit_server(mcp_file, top_key, mesh_jsonc.DELETE)
+        except ValueError as exc:
+            return {"connected": True, "error": str(exc), "config_file": str(mcp_file)}
     if skill_dir is not None:
-        _remove_agent_skill(skill_dir)
+        try:
+            _remove_agent_skill(skill_dir)
+        except (OSError, ValueError) as exc:
+            return {"connected": False, "config_file": str(mcp_file), "skill_warning": str(exc)}
     return {"connected": False, "config_file": str(mcp_file)}
 
 
@@ -399,15 +457,21 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     # 1. Google Antigravity
     agy_cfg = Path(cfg["agy_config_dir"])
+    agy_manifest = agy_cfg / "plugins" / "ai-harness-bridge" / "plugin.json"
     agy_signals = [
         home / ".antigravity" / "settings.json",
         home / ".gemini" / "antigravity",
         home / ".gemini" / "antigravity-ide",
         local / "Programs" / "antigravity" / "Antigravity.exe",
+        local / "Programs" / "antigravity-ide" / "Antigravity.exe",
+        local / "Programs" / "antigravity-ide" / "Antigravity IDE.exe",
         Path("/Applications/Antigravity.app"),
+        Path("/Applications/Antigravity IDE.app"),
     ]
     agy_hit = next((p for p in agy_signals if p.exists()), None)
-    agy_conn = (agy_cfg / "plugins" / "ai-harness-bridge" / "plugin.json").is_file()
+    agy_conn = agy_manifest.is_file()
+    if agy_hit is None and agy_conn:
+        agy_hit = agy_manifest
     agy_stream = (agy_cfg / "plugins" / "ai-harness-bridge" / "sidecars" / "mesh-listener" / "sidecar.json").is_file()
 
     # 2. OpenAI Codex
@@ -426,13 +490,13 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     dsh_conn, dsh_conn_profs, dsh_stream = _cordis_home_status(dsh_home)
 
     # 4. Claude Code (`~/.claude/settings.json` / `~/.claude.json` / `claude` CLI)
-    claude_settings = home / ".claude" / "settings.json"
-    claude_global_mcp = home / ".claude.json"
+    claude_dir, claude_global_mcp = _claude_paths(home)
+    claude_settings = claude_dir / "settings.json"
     claude_cli = find_agent_cli("claude-code", cfg)
     claude_hit = (
         Path(claude_cli)
         if claude_cli
-        else (claude_settings if claude_settings.is_file() else (claude_global_mcp if claude_global_mcp.is_file() else (home / ".claude" if (home / ".claude").is_dir() else None)))
+        else (claude_settings if claude_settings.is_file() else (claude_global_mcp if claude_global_mcp.is_file() else (claude_dir if claude_dir.is_dir() else None)))
     )
     claude_conn = _has_json_mcp_key(claude_global_mcp, "mcpServers")
 
@@ -449,17 +513,19 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     cursor_conn = _has_json_mcp_key(cursor_mcp, "mcpServers")
 
     # 6. OpenCode (`~/.config/opencode/opencode.json` / `opencode` CLI)
-    opencode_dir = home / ".config" / "opencode"
-    opencode_cfg = opencode_dir / "opencode.jsonc" if (opencode_dir / "opencode.jsonc").is_file() else (opencode_dir / "opencode.json")
+    opencode_cfg = mesh_opencode.config_path()
     opencode_cli = find_agent_cli("opencode", cfg)
     opencode_hit = Path(opencode_cli) if opencode_cli else (opencode_cfg if opencode_cfg.is_file() else None)
-    opencode_conn = _has_json_mcp_key(opencode_cfg, "mcp")
+    opencode_major = mesh_opencode.major(opencode_cli) if opencode_cfg.exists() else None
+    oc_key = mesh_opencode.mcp_key(opencode_cfg, opencode_major)
+    opencode_conn = _has_json_mcp_key(opencode_cfg, oc_key)
+    oc_stream = opencode_major in (1, 2) and not mesh_opencode.external_config()
 
     # 7. Gemini CLI (`gemini` CLI / `~/.gemini/settings.json`)
-    gem_settings = home / ".gemini" / "settings.json"
+    gem_settings = _profile_file(home, "GEMINI_CLI_HOME")
     gem_cli = find_agent_cli("gemini-cli", cfg)
-    gem_hit = Path(gem_cli) if gem_cli else (gem_settings if gem_settings.is_file() else None)
-    gem_conn = _has_json_mcp_key(gem_settings, "mcpServers")
+    gem_hit = Path(gem_cli) if gem_cli else (gem_settings if gem_settings and gem_settings.is_file() else None)
+    gem_conn = bool(gem_settings and _has_json_mcp_key(gem_settings, "mcpServers"))
 
     # 8. VS Code (GitHub Copilot Agent Mode — `<Code/User>/settings.json` -> `<Code/User>/mcp.json`)
     vsc_user = roam / "Code" / "User"
@@ -502,12 +568,13 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     zed_hit = zed_cfg if zed_cfg.is_file() else (Path(zed_bin) if zed_bin else None)
     zed_conn = _has_json_mcp_key(zed_cfg, "context_servers")
 
-    # 15. Kimi Code (`kimi` CLI or `~/.kimi`)
-    kimi_dir = home / ".kimi"
-    kimi_mcp = kimi_dir / "mcp.json"
+    # 15. Kimi Code 2.x. Leave the legacy Python client's .kimi profile intact.
+    kimi_mcp = _profile_file(home, "KIMI_CODE_HOME")
     kimi_cli = find_agent_cli("kimi-code", cfg)
-    kimi_hit = Path(kimi_cli) if kimi_cli else (kimi_mcp if kimi_mcp.is_file() else (kimi_dir if kimi_dir.is_dir() else None))
-    kimi_conn = _has_json_mcp_key(kimi_mcp, "mcpServers")
+    kimi_hit = Path(kimi_cli) if kimi_cli else None
+    if not kimi_hit and kimi_mcp and kimi_mcp.parent.is_dir():
+        kimi_hit = kimi_mcp if kimi_mcp.is_file() else kimi_mcp.parent
+    kimi_conn = bool(kimi_mcp and _has_json_mcp_key(kimi_mcp, "mcpServers"))
 
     # 16. Qwen Code (`qwen` CLI or `~/.qwen/settings.json`)
     qwen_cfg = home / ".qwen" / "settings.json"
@@ -609,11 +676,11 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "agent_id": "opencode",
             "display_name": "OpenCode",
             "color": "#f59e0b",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if oc_stream else "mcp_stdio",
+            "stream_mode": "cli_live" if oc_stream else "mcp_passive",
+            "auto_stream": oc_stream,
             "cli_exe": opencode_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if oc_stream else "MCP 手动接单",
             "default_role": "终端敏捷编码、跨模型对比验证与脚本自动化",
             "detected": opencode_hit is not None,
             "connected": opencode_conn,
@@ -649,8 +716,8 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "default_role": "超长上下文检索、多模态资料汇总与快速核查",
             "detected": gem_hit is not None,
             "connected": gem_conn,
-            "detected_path": _pretty_home_path(gem_hit or gem_settings),
-            "target_config": _pretty_home_path(gem_settings),
+            "detected_path": _pretty_home_path(gem_hit or gem_settings or ""),
+            "target_config": _pretty_home_path(gem_settings or ""),
         },
         {
             "agent_id": "vscode",
@@ -754,8 +821,8 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "default_role": "长文档理解、逻辑查漏与专项实现",
             "detected": kimi_hit is not None,
             "connected": kimi_conn,
-            "detected_path": _pretty_home_path(kimi_hit or kimi_mcp),
-            "target_config": _pretty_home_path(kimi_mcp),
+            "detected_path": _pretty_home_path(kimi_hit or kimi_mcp or ""),
+            "target_config": _pretty_home_path(kimi_mcp or ""),
         },
         {
             "agent_id": "qwen-code",
@@ -854,10 +921,10 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
 
     if aid == "claude-code":
         return _connect_json_mcp(
-            home / ".claude.json",
+            _claude_paths(home)[1],
             "mcpServers",
             {"type": "stdio", **stdio_entry},
-            skill_dir=home / ".claude" / "skills" / "harness-bridge",
+            skill_dir=_claude_paths(home)[0] / "skills" / "harness-bridge",
             agent_id=aid,
             display_name="Claude Code",
             cfg=effective_cfg,
@@ -873,15 +940,17 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
             cfg=effective_cfg,
         )
     if aid == "opencode":
-        opencode_dir = home / ".config" / "opencode"
-        opencode_cfg = opencode_dir / "opencode.jsonc" if (opencode_dir / "opencode.jsonc").is_file() else (opencode_dir / "opencode.json")
+        opencode_cfg = mesh_opencode.config_path()
+        mesh_opencode.require_standard_path(opencode_cfg)
+        opencode_dir = opencode_cfg.parent
+        key = mesh_opencode.mcp_key(opencode_cfg, mesh_opencode.major(find_agent_cli(aid, effective_cfg)))
         return _connect_json_mcp(
             opencode_cfg,
-            "mcp",
+            key,
             {
                 "type": "local",
                 "command": [cmd_bin, *cmd_args],
-                "enabled": True,
+                **({"enabled": True} if key == "mcp" else {}),
                 "environment": {"PYTHONUTF8": "1"},
             },
             skill_dir=opencode_dir / "skills" / "harness-bridge",
@@ -891,7 +960,7 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
         )
     if aid == "gemini-cli":
         return _connect_json_mcp(
-            home / ".gemini" / "settings.json",
+            _profile_file(home, "GEMINI_CLI_HOME", writing=True),
             "mcpServers",
             stdio_entry,
             agent_id=aid,
@@ -926,13 +995,6 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
             {
                 **stdio_entry,
                 "disabled": False,
-                "autoApprove": [
-                    "bridge_status",
-                    "bridge_inbox",
-                    "bridge_get_thread",
-                    "bridge_list_threads",
-                    "bridge_get_mission",
-                ],
             },
             agent_id=aid,
             display_name="Cline",
@@ -964,14 +1026,14 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
         return _connect_json_mcp(
             zed_cfg,
             "context_servers",
-            {"command": {"path": cmd_bin, "args": cmd_args, "env": {"PYTHONUTF8": "1"}}},
+            stdio_entry,
             agent_id=aid,
             display_name="Zed",
             cfg=effective_cfg,
         )
     if aid == "kimi-code":
         return _connect_json_mcp(
-            home / ".kimi" / "mcp.json",
+            _profile_file(home, "KIMI_CODE_HOME", writing=True),
             "mcpServers",
             stdio_entry,
             agent_id=aid,
@@ -1033,15 +1095,21 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
     if aid == "ds-bot":
         return _disconnect_cordis_home(home / ".ds-bot")
     if aid == "claude-code":
-        return _disconnect_json_mcp(home / ".claude.json", "mcpServers", skill_dir=home / ".claude" / "skills" / "harness-bridge")
+        return _disconnect_json_mcp(_claude_paths(home)[1], "mcpServers", skill_dir=_claude_paths(home)[0] / "skills" / "harness-bridge")
     if aid == "cursor":
         return _disconnect_json_mcp(home / ".cursor" / "mcp.json", "mcpServers", skill_dir=home / ".cursor" / "skills" / "harness-bridge")
     if aid == "opencode":
-        opencode_dir = home / ".config" / "opencode"
-        opencode_cfg = opencode_dir / "opencode.jsonc" if (opencode_dir / "opencode.jsonc").is_file() else (opencode_dir / "opencode.json")
-        return _disconnect_json_mcp(opencode_cfg, "mcp", skill_dir=opencode_dir / "skills" / "harness-bridge")
+        opencode_cfg = mesh_opencode.config_path()
+        mesh_opencode.require_standard_path(opencode_cfg)
+        key = mesh_opencode.mcp_key(opencode_cfg, mesh_opencode.major(find_agent_cli(aid, effective_cfg)))
+        # A previous version may have mounted a legacy entry. Only remove
+        # records positively owned by this copy of Mesh.
+        for section in ("mcp", "mcp.servers"):
+            if section != key and _has_json_mcp_key(opencode_cfg, section):
+                _disconnect_json_mcp(opencode_cfg, section)
+        return _disconnect_json_mcp(opencode_cfg, key, skill_dir=opencode_cfg.parent / "skills" / "harness-bridge")
     if aid == "gemini-cli":
-        return _disconnect_json_mcp(home / ".gemini" / "settings.json", "mcpServers")
+        return _disconnect_json_mcp(_profile_file(home, "GEMINI_CLI_HOME", writing=True), "mcpServers")
     if aid == "vscode":
         return _disconnect_json_mcp(roam / "Code" / "User" / "mcp.json", "servers")
     if aid == "windsurf":
@@ -1058,7 +1126,7 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
         zed_cfg = (roam / "Zed" / "settings.json") if os.name == "nt" else (home / ".config" / "zed" / "settings.json")
         return _disconnect_json_mcp(zed_cfg, "context_servers")
     if aid == "kimi-code":
-        return _disconnect_json_mcp(home / ".kimi" / "mcp.json", "mcpServers")
+        return _disconnect_json_mcp(_profile_file(home, "KIMI_CODE_HOME", writing=True), "mcpServers")
     if aid == "qwen-code":
         return _disconnect_json_mcp(home / ".qwen" / "settings.json", "mcpServers")
     if aid == "codebuddy":

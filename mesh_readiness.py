@@ -17,6 +17,7 @@ from bridge_config import (
     get_config,
 )
 from mesh_preflight import plugin_preflight
+from mesh_models_v2 import agy_link_blocked
 
 READINESS_LABELS: Dict[str, str] = {
     "ready": "可接单",
@@ -156,6 +157,7 @@ def evaluate_agent_readiness(
     mode = (dispatch_mode or "interactive").lower().strip()
 
     telemetry = {
+        "mcp": pres.get("mcp", {}),
         "quota": "unknown",
         "tool_state": "unknown",
         "reasoning_progress": (
@@ -164,6 +166,8 @@ def evaluate_agent_readiness(
             else ("running" if running_jobs else "unknown")
         ),
     }
+    if aid=="codex" and hasattr(bus,"last_quota_rejection"):
+        telemetry["last_quota_rejection"] = bus.last_quota_rejection(aid)
     write_cap = _write_capability(aid)
     write_warning = write_cap["note"] if (requires_write and not write_cap["supported"]) else ""
 
@@ -265,6 +269,20 @@ def evaluate_agent_readiness(
 
     # Antigravity special-case: active execution always takes precedence; otherwise auto-sync on + dispatch off -> sync_only.
     if aid == "antigravity":
+        if pres.get("note") == "agy-host-unavailable" and not fresh_heartbeat:
+            return dict(_pack(
+                "busy" if is_busy else "needs_attention",
+                can_auto_accept=False, manual_pickup_required=True,
+                reason="反重力本机服务暂时无法连接，已暂停领取新任务",
+                action="检查反重力是否运行，等待监听恢复或重启客户端。请先核对原会话再重试",
+            ), queue_confirmation=True)
+        if auto_sync and agy_dispatch_enabled() and agy_link_blocked(cfg.get("overrides") or {}):
+            return dict(_pack(
+                "busy" if is_busy else "needs_attention",
+                can_auto_accept=False, manual_pickup_required=True,
+                reason="CLI 默认模型暂不可核对，请刷新目录或关闭联动",
+                action="核实反重力 CLI 目录后再派发，或仅保留排队消息",
+            ), queue_confirmation=True)
         if is_busy:
             return _pack(
                 "busy",
@@ -355,6 +373,13 @@ def evaluate_agent_readiness(
             action="请在设置中配置 Codex 路径",
         )
 
+    if aid=="opencode" and is_auto_stream and auto_sync and not is_busy:
+        import mesh_opencode
+        try:
+            mesh_opencode.checked_view()
+        except (OSError, ValueError):
+            return _pack("needs_attention",can_auto_accept=False,manual_pickup_required=True,
+                         reason="请检查 OpenCode 模型与派发强度",action="请打开设置核对当前模型")
     # DSH / DS Bot / Claude Code interactive auto-stream clients
     if is_auto_stream:
         if sync_info is not None and not sync_info.get("listening"):
@@ -410,6 +435,14 @@ def evaluate_agent_readiness(
         manual_pickup_required=True,
         reason="通用 MCP 接入且无近期心跳，需人工在客户端领取消息",
         action="留言仍可入箱，请在对应客户端中手动领取并回复",
+    )
+
+
+def needs_queue_confirmation(readiness: Optional[Dict[str, Any]]) -> bool:
+    """Keep asynchronous notes available, but require a choice before queuing work that cannot start."""
+    r = readiness or {}
+    return r.get("queue_confirmation") is True or r.get("state") == "sync_only" or (
+        r.get("agent_id") == "antigravity" and r.get("state") == "busy" and not r.get("can_auto_accept")
     )
 
 
@@ -632,8 +665,9 @@ def build_three_layer_status(
     }
 
 
-def query_tracking_status(bus: Any, identifier: str) -> Dict[str, Any]:
+def query_tracking_status(bus: Any, identifier: str, *, actor: str = 'user') -> Dict[str, Any]:
     """Query unified three-layer status by `job_id` or `message_id`."""
+    from mesh_evidence import require_mission_actor
     ident = (identifier or "").strip()
     if not ident:
         raise ValueError("请提供 job_id 或 message_id")
@@ -650,6 +684,8 @@ def query_tracking_status(bus: Any, identifier: str) -> Dict[str, Any]:
 
     if job:
         mission = bus.get_mission(job["mission_id"])
+        if mission:
+            require_mission_actor(mission, actor, "read_mission")
         req_msg = bus.get_message(job["request_message_id"]) if job.get("request_message_id") else None
         result = build_three_layer_status(bus, job=job, message=req_msg, mission=mission)
         return {"ok": True, "query_id": ident, "kind": "job", **result}
@@ -661,6 +697,7 @@ def query_tracking_status(bus: Any, identifier: str) -> Dict[str, Any]:
     mission = bus.get_mission_by_thread(msg["thread_id"])
     linked_job = None
     if mission:
+        require_mission_actor(mission, actor, "read_mission")
         for candidate in bus.list_jobs(mission["mission_id"]):
             if candidate.get("request_message_id") == ident or candidate.get("reply_message_id") == ident:
                 linked_job = candidate

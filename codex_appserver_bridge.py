@@ -26,9 +26,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, check_compliance_and_secrets
+from mesh_usage import codex_usage, store_usage
 from bridge_config import APP_VERSION, CODEX_MCP_NAME, get_config, load_overrides, resolve_safe_workspace_dir
 from bridge_missions import collect_phase_messages
 from mesh_workspace import validate_write_paths
+from mesh_limits import is_quota_error, codex_notice, exhausted_window
 
 BRIDGE_INPUT_PREFIXES = (
     "[来自总控制台 / ",
@@ -38,8 +40,20 @@ BRIDGE_INPUT_PREFIXES = (
 LOGGER = logging.getLogger(__name__)
 
 
+class CodexUsageError(RuntimeError):
+    """A terminal host limit, formatted without account, prompt or credential data."""
+
+
 class AppServerConnectionError(RuntimeError):
     pass
+
+
+class CodexThreadUnavailable(RuntimeError):
+    """A bound thread could not be read. Never substitute the user's defaults."""
+
+
+class CodexWriteUnconfirmed(RuntimeError):
+    """A mutating RPC lost its reply and must not be sent a second time."""
 
 
 class CodexSessionBusyError(RuntimeError):
@@ -48,13 +62,38 @@ class CodexSessionBusyError(RuntimeError):
 
 def _access_denied(item: Dict[str, Any]) -> bool:
     """Classify failed tools without forwarding tool output, command lines or paths."""
-    if item.get("type") not in ("commandExecution", "fileChange") or item.get("status") != "failed":
+    if item.get("type") not in ("commandExecution", "fileChange"):
+        return False
+    if item.get("status") in ("declined", "denied"):
+        return True
+    if item.get("status") != "failed" and not item.get("exitCode"):
         return False
     output = str(item.get("aggregatedOutput") or item.get("error") or "").lower()
     return any(word in output for word in (
-        "access denied", "access is denied", "permission denied", "unauthorizedaccessexception",
+        "access denied", "access is denied", "permission denied", "permissiondenied", "unauthorizedaccessexception",
         "read-only file system", "拒绝访问", "访问被拒绝", "没有写入权限",
     )) or ("access to the path" in output and "denied" in output)
+
+
+def _wrong_tool_cwd(item: Dict[str, Any]) -> bool:
+    """A scoped command's explicit pre-write check rejected its actual working folder."""
+    if (item.get("type") != "commandExecution"
+            or (item.get("status") != "failed" and not item.get("exitCode"))):
+        return False
+    output = str(item.get("aggregatedOutput") or "")
+    return any(line.strip() == "MESH_TOOL_CWD_MISMATCH" for line in output.splitlines())
+
+
+def _sandbox_failure(item: Dict[str, Any]) -> str:
+    """Keep a bounded error code only, never a tool transcript or local path."""
+    if (item.get("type") not in ("commandExecution", "fileChange")
+            or (item.get("status") != "failed" and not item.get("exitCode"))):
+        return ""
+    output = str(item.get("aggregatedOutput") or item.get("error") or "")
+    if not re.search(r"MXC launcher:\s*backend_error|CreateProcessSecurityEnvironment failed", output, re.I):
+        return ""
+    match = re.search(r"HRESULT\s*=\s*(0x[0-9A-Fa-f]{8})\b", output)
+    return "MXC" + (" " + match[1] if match else "")
 
 
 def _slugify_folder(text: str, fallback: str) -> str:
@@ -97,6 +136,9 @@ class CodexAppServerClient:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._stdin_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._active_turn: Optional[Dict[str, Any]] = None
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 10
         self._mesh_project_id: Optional[str] = None
@@ -134,8 +176,9 @@ class CodexAppServerClient:
 
         def write() -> None:
             try:
-                proc.stdin.write(text)
-                proc.stdin.flush()
+                with self._stdin_lock:
+                    proc.stdin.write(text)
+                    proc.stdin.flush()
             except (OSError, ValueError) as exc:
                 result.put(exc)
             else:
@@ -173,6 +216,50 @@ class CodexAppServerClient:
                 process.terminate()
             except OSError:
                 pass
+
+    def cancel_turn(self, mesh_thread_id: str = "") -> Dict[str, Any]:
+        """Request Codex app-server to interrupt the active turn on this thread via `turn/interrupt`."""
+        with self._active_lock:
+            active = self._active_turn
+            if (not active or (mesh_thread_id and active["mesh_thread_id"] != mesh_thread_id)
+                    or active["proc"].poll() is not None):
+                return {
+                    "ok": False,
+                    "cancelled": False,
+                    "agent_id": "codex",
+                    "host_confirmed": False,
+                    "reason": "当前无正在进行的 Codex 推理",
+                }
+            active["cancelled"] = True
+            proc = active["proc"]
+            codex_tid = active["codex_thread_id"]
+            turn_id = active["turn_id"]
+            done_event = active["done_event"]
+            self._next_id += 1
+            req_id = self._next_id
+        try:
+            self._write_line(proc, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "turn/interrupt",
+                "params": {"threadId": codex_tid, "turnId": turn_id},
+            })
+        except AppServerConnectionError:
+            self.interrupt()
+        self._output.put("")
+        done_event.wait(timeout=3.5)
+        confirmed = bool(active.get("host_confirmed"))
+        return {
+            "ok": True,
+            "cancelled": True,
+            "agent_id": "codex",
+            "host_confirmed": confirmed,
+            "billing_warning": (
+                "Codex 宿主已确认中断本轮推理；已消耗的额度或计费仍以服务商为准。"
+                if confirmed else
+                "已向 Codex 发送中断请求，正在等待宿主收尾；上游计费仍以服务商为准。"
+            ),
+        }
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -311,6 +398,10 @@ class CodexAppServerClient:
                 continue
             if msg.get("id") == req_id and "method" not in msg:
                 if "error" in msg:
+                    if method == "thread/read":
+                        raise CodexThreadUnavailable("Codex 未能读取原会话，请核对绑定或重新打开该会话")
+                    if method in ("thread/start", "thread/resume", "turn/start") and is_quota_error(msg["error"]):
+                        raise CodexUsageError(codex_notice(msg["error"], False))
                     raise RuntimeError(f"codex app-server RPC error on {method}: {msg['error']}")
                 return msg.get("result") or {}
             # Decline unexpected server-to-client interactive prompts cleanly so headless stream never blocks
@@ -326,6 +417,10 @@ class CodexAppServerClient:
                 return self._rpc_raw(proc, method, params)
             except (AppServerConnectionError, OSError):
                 self.close()
+                # Losing the response does not mean the host skipped a write.
+                # Only methods known to be read-only may be replayed here.
+                if method not in ("thread/read", "thread/loaded/list", "config/read", "model/list"):
+                    raise CodexWriteUnconfirmed("Codex 连接已中断，操作结果待核对。请先查看原会话或设置，未自动重试") from None
                 proc = self._ensure_started()
                 return self._rpc_raw(proc, method, params)
 
@@ -352,6 +447,7 @@ class CodexAppServerClient:
         images: Optional[List[str]] = None,
         timeout_sec: int = 240,
         release_for_desktop: bool = False,
+        mesh_thread_id: Optional[str] = None,
         on_thread_ready: Optional[Any] = None,
         on_turn_started: Optional[Any] = None,
         on_delta: Optional[Any] = None,
@@ -416,8 +512,16 @@ class CodexAppServerClient:
                     start_params["model"] = model
                 try:
                     started = self._rpc_raw(proc, "thread/start", start_params)
-                except Exception:
-                    if "projectId" in start_params:
+                except CodexUsageError:
+                    raise
+                except RuntimeError as exc:
+                    # Only the server explicitly rejecting an unknown field proves
+                    # that no thread was started. Never replay a lost response.
+                    reason = str(exc).lower()
+                    if ("projectId" in start_params and "rpc error on thread/start:" in reason
+                            and "projectid" in reason
+                            and any(s in reason for s in ("unknown field", "unrecognized field",
+                                                         "unexpected field", "unsupported field"))):
                         start_params.pop("projectId", None)
                         started = self._rpc_raw(proc, "thread/start", start_params)
                     else:
@@ -430,6 +534,7 @@ class CodexAppServerClient:
                         pass
 
             acknowledged = res if existing_codex_thread_id else started
+            model_source = "session_ack"
             actual_model = str(acknowledged.get("model") or (acknowledged.get("thread") or {}).get("model") or "").strip()
             actual_effort = str(acknowledged.get("reasoningEffort") or (acknowledged.get("thread") or {}).get("reasoningEffort") or "").strip()
             result = None
@@ -437,8 +542,13 @@ class CodexAppServerClient:
                 if scoped:
                     actual = acknowledged.get("runtimeWorkspaceRoots")
                     policy = acknowledged.get("sandbox") or {}
-                    if (not actual or {Path(p).resolve() for p in actual} != set(root_dirs)
-                            or Path(acknowledged.get("cwd") or "").resolve() != cwd
+                    extra = policy.get("writableRoots", []) if isinstance(policy, dict) else None
+                    if (not isinstance(actual, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in actual)
+                            or {Path(p).resolve() for p in actual} != set(root_dirs)
+                            or not acknowledged.get("cwd") or Path(acknowledged["cwd"]).resolve() != cwd
+                            or not isinstance(extra, list)
+                            or any(not isinstance(p, str) or not Path(p).is_absolute()
+                                   or not any(Path(p).resolve().is_relative_to(root) for root in root_dirs) for p in extra)
                             or policy.get("type") != "workspaceWrite"):
                         raise ValueError("Codex 未确认章程中的可写工作目录，本轮已停止。请核对客户端版本和权限。")
                 turn_params: Dict[str, Any] = {
@@ -456,6 +566,17 @@ class CodexAppServerClient:
                     turn_params["input"].append({"type": "localImage", "path": path})
                 turn_started = self._thread_write_rpc(proc, "turn/start", turn_params)
                 turn_id = turn_started["turn"]["id"]
+                active = {
+                    "mesh_thread_id": mesh_thread_id or "",
+                    "codex_thread_id": codex_tid,
+                    "turn_id": turn_id,
+                    "proc": proc,
+                    "cancelled": False,
+                    "host_confirmed": False,
+                    "done_event": threading.Event(),
+                }
+                with self._active_lock:
+                    self._active_turn = active
                 if callable(on_turn_started):
                     on_turn_started(codex_tid, turn_id)
                 if callable(on_thread_ready):
@@ -468,11 +589,41 @@ class CodexAppServerClient:
                 last_delta_emit = 0.0
                 turn_status = "completed"
                 turn_error: Optional[str] = None
+                reported_error = None
+                usage_window = {}
+                last_limit = None
+                last_usage = None
                 access_denied = False
+                wrong_tool_cwd = False
+                sandbox_failure = ""
+
+                def observe_tools(items):
+                    nonlocal access_denied, sandbox_failure, wrong_tool_cwd
+                    if not scoped:
+                        return
+                    for item in items or ():
+                        if isinstance(item, dict):
+                            access_denied |= _access_denied(item)
+                            wrong_tool_cwd |= _wrong_tool_cwd(item)
+                            sandbox_failure = sandbox_failure or _sandbox_failure(item)
 
                 assert proc.stdout is not None
+                cancel_deadline_set = False
                 while time.monotonic() < deadline:
-                    line = self._read_line(proc, deadline, "turn/completed")
+                    if active["cancelled"] and not cancel_deadline_set:
+                        deadline = min(deadline, time.monotonic() + 6.0)
+                        cancel_deadline_set = True
+                    try:
+                        line = self._read_line(proc, deadline, "turn/completed")
+                    except AppServerConnectionError:
+                        if active["cancelled"]:
+                            turn_status = "interrupted"
+                            turn_error = "用户已中止 Codex 本轮推理（连接已结束；上游计费以服务商为准）"
+                            break
+                        if not is_quota_error(reported_error):
+                            raise
+                        turn_status, turn_error = "failed", str(reported_error)
+                        break
                     line = line.strip()
                     if not line:
                         continue
@@ -491,7 +642,18 @@ class CodexAppServerClient:
                     params = evt.get("params") or {}
                     if params.get("turnId") and params["turnId"] != turn_id:
                         continue
-                    if method == "item/agentMessage/delta" and params.get("threadId") == codex_tid:
+                    if method == "thread/tokenUsage/updated":
+                        last_usage = codex_usage(params, codex_tid, turn_id) or last_usage
+                    elif method == "account/rateLimits/updated":
+                        last_limit = params.get("rateLimits")
+                    elif (method == "error" and params.get("threadId") == codex_tid
+                          and params.get("turnId") == turn_id and params.get("willRetry") is False):
+                        reported_error = params.get("error")
+                        if is_quota_error(reported_error):
+                            # A terminal usage rejection can be the final event before disconnection.
+                            # Allow the following completed/account events but never replay this turn.
+                            deadline = min(deadline, time.monotonic()+5)
+                    elif method == "item/agentMessage/delta" and params.get("threadId") == codex_tid:
                         d_txt = params.get("delta")
                         if isinstance(d_txt, str) and d_txt:
                             streaming_buf.append(d_txt)
@@ -504,8 +666,7 @@ class CodexAppServerClient:
                                     pass
                     elif method == "item/completed" and params.get("threadId") == codex_tid:
                         item = params.get("item") or {}
-                        if scoped and _access_denied(item):
-                            access_denied = True
+                        observe_tools([item])
                         if item.get("type") == "agentMessage":
                             txt = (item.get("text") or "").strip()
                             if txt:
@@ -521,49 +682,88 @@ class CodexAppServerClient:
                         turn_obj = params.get("turn") or {}
                         if turn_obj.get("id") and turn_obj.get("id") != turn_id:
                             continue
+                        observe_tools(turn_obj.get("items"))
                         if turn_obj.get("model"):
                             actual_model = str(turn_obj["model"]).strip()
+                            model_source = "turn_report"
+                            actual_effort = ""  # a session default is not a per-turn effort report
                         if turn_obj.get("reasoningEffort"):
                             actual_effort = str(turn_obj["reasoningEffort"]).strip()
                         turn_status = turn_obj.get("status", "completed")
+                        if turn_status == "interrupted":
+                            active["host_confirmed"] = True
                         if turn_obj.get("error"):
                             turn_error = json.dumps(turn_obj["error"], ensure_ascii=False)
                         break
                 else:
-                    try:
-                        self._rpc_raw(proc, "turn/interrupt", {"threadId": codex_tid, "turnId": turn_id})
-                    except Exception:
-                        pass
-                    raise TimeoutError(f"Codex turn {turn_id} timed out after {timeout_sec}s.")
+                    if active["cancelled"]:
+                        turn_status = "interrupted"
+                        turn_error = "用户已请求中止 Codex 本轮推理，并已终止本机进程（上游是否停止计费请核对原会话）"
+                        self.interrupt()
+                    elif is_quota_error(reported_error):
+                        turn_status, turn_error = "failed", str(reported_error)
+                    else:
+                        try:
+                            self._rpc_raw(proc, "turn/interrupt", {"threadId": codex_tid, "turnId": turn_id})
+                        except Exception:
+                            pass
+                        raise TimeoutError(f"Codex turn {turn_id} timed out after {timeout_sec}s.")
 
                 answer = final_answers[-1] if final_answers else (all_agent_texts[-1] if all_agent_texts else "")
-                if not answer:
+                if not answer and not turn_error:
                     # Fallback: read persisted turn items if streaming item notification was elided
                     try:
                         rd = self._rpc_raw(proc, "thread/read", {"threadId": codex_tid, "includeTurns": True})
                         for t in reversed(rd.get("thread", {}).get("turns") or []):
                             if t.get("id") == turn_id:
                                 answer = _extract_turn_agent_text(t)
-                                if scoped:
-                                    access_denied |= any(_access_denied(i) for i in t.get("items") or []
-                                                         if isinstance(i, dict))
+                                if t.get("error"):
+                                    turn_error = json.dumps(t["error"], ensure_ascii=False)
+                                    turn_status = "failed"
+                                observe_tools(t.get("items"))
                                 break
                     except Exception:
                         pass
 
+                if (reported_error and (not answer or turn_status != "completed")
+                        and (not turn_error or is_quota_error(reported_error))):
+                    turn_error = json.dumps(reported_error, ensure_ascii=False)
+                    turn_status = "failed"
+                if is_quota_error(turn_error):
+                    usage_window = exhausted_window(last_limit, actual_model)
+                    if not usage_window and self._proc is proc:
+                        try:
+                            snapshot = self._rpc_raw(proc, "account/rateLimits/read", {})
+                            usage_window = exhausted_window(snapshot.get("rateLimits"), actual_model)
+                        except (OSError, RuntimeError, TimeoutError, ValueError):
+                            pass  # Usage details are optional, never retry the original turn.
+                    turn_status = "failed"
+                    turn_error = codex_notice(turn_error, True, usage_window)
                 result = {
                     "codex_thread_id": codex_tid,
+                    "quota_window": usage_window if is_quota_error(turn_error) else {},
+                    "usage": last_usage,
                     "turn_id": turn_id,
                     "status": turn_status,
-                    "answer_text": answer,
+                    "cancelled": bool(active["cancelled"] or turn_status == "interrupted"),
+                    "host_confirmed": bool(active["host_confirmed"]),
+                    "answer_text": "" if (active["cancelled"] or turn_status == "interrupted") else answer,
                     "access_denied": access_denied,
+                    "wrong_tool_cwd": wrong_tool_cwd,
+                    "sandbox_failure": sandbox_failure,
                     "error": turn_error,
                     "cwd": str(cwd.resolve()),
                     "desktop_ready": False,
                     "actual_model": actual_model,
+                    "model_source": model_source,
                     "actual_effort": actual_effort,
                 }
             finally:
+                with self._active_lock:
+                    cur_active = self._active_turn
+                    self._active_turn = None
+                if cur_active is not None:
+                    cur_active["done_event"].set()
                 if self._proc is proc:
                     try:
                         self._rpc_raw(proc, "thread/unsubscribe", {"threadId": codex_tid})
@@ -808,12 +1008,29 @@ class CodexAppServerBridge:
     def request_reconnect(self) -> None:
         self._reconnect.set()
 
+    def cancel_active_turn(self, thread_id: str) -> Dict[str, Any]:
+        if _SHARED_CLIENT is None:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "agent_id": "codex",
+                "host_confirmed": False,
+                "reason": "当前无正在进行的 Codex 推理",
+            }
+        return _SHARED_CLIENT.cancel_turn(thread_id)
+
     def _resolve_thread_permissions(
         self, bus: BridgeBus, thread_id: str, msg: Dict[str, Any]
     ) -> Tuple[str, List[str], Optional[Path]]:
         """Determine safe sandbox policy (`read-only` default; `workspace-write` only when explicitly granted)."""
         req_writes = [p for p in (msg.get("allowed_write_paths") or []) if p]
         mission = bus.get_mission_by_thread(thread_id)
+        if mission and (mission.get("charter") or {}).get("isolation_mode") == "git_worktree":
+            from mesh_worktree import resolve_worktree_assignment
+            assignment = resolve_worktree_assignment(bus, mission, "codex", msg)
+            if assignment:
+                return "workspace-write", assignment["roots"], Path(assignment["cwd"])
+            return "read-only", [], None
         if mission and mission.get("status") == "executing" and mission.get("charter"):
             members = {m["agent"]: m for m in mission["charter"].get("members", [])}
             role = members.get("codex")
@@ -851,6 +1068,10 @@ class CodexAppServerBridge:
 
         if charter_ws:
             cwd = charter_ws.resolve()
+            if (mission and (mission.get("charter") or {}).get("isolation_mode") == "git_worktree"
+                    and stored_ps and Path(stored_ps.get("workdir") or ".").resolve() != cwd):
+                # Don't resume a thread whose tools are still bound to the main checkout.
+                existing_codex_tid = None
         elif stored_ps and stored_ps.get("workdir"):
             cwd = Path(stored_ps["workdir"]).resolve()
         else:
@@ -901,6 +1122,11 @@ class CodexAppServerBridge:
                 in_reply_to=msg["message_id"],
             )
 
+        isolated = (perm_mode == "workspace-write" and mission
+                    and (mission.get("charter") or {}).get("isolation_mode") == "git_worktree")
+        if isolated:
+            from mesh_worktree import delivery_preview
+            before_write = delivery_preview(bus, tid, "codex", msg)
         try:
             from mesh_inputs import image_paths
             result = client.execute_turn(
@@ -914,6 +1140,7 @@ class CodexAppServerBridge:
                 restrict_to_mounts=bool(mission and mission["brief"].get("mounts")),
                 timeout_sec=240,
                 release_for_desktop=handoff,
+                mesh_thread_id=tid,
                 on_thread_ready=_on_ready,
                 on_turn_started=_on_turn,
                 on_delta=_on_delta,
@@ -921,8 +1148,15 @@ class CodexAppServerBridge:
         finally:
             bus.clear_live_stream(tid, "codex")
 
-        if result.get("status") != "completed":
+        store_usage(bus, msg["message_id"], "codex", result.get("usage"))
+        if result.get("cancelled") or result.get("status") == "interrupted":
+            if result.get("host_confirmed"):
+                raise RuntimeError("用户已中止 Codex 本轮推理（宿主已确认中断；上游计费以服务商为准）")
+            raise RuntimeError(result.get("error") or "用户已请求中止 Codex 本轮推理（上游计费以服务商为准）")
+        if result.get("status") != "completed" or result.get("error"):
             detail = result.get("error") or ""
+            if is_quota_error(detail):
+                raise CodexUsageError(codex_notice(detail, bool(result.get("turn_id")), result.get("quota_window")))
             if detail:
                 try:
                     parsed = json.loads(detail)
@@ -938,12 +1172,18 @@ class CodexAppServerBridge:
         already_replied = bool(existing_reply and existing_reply["sender"] == "codex")
 
         answer_text = (result.get("answer_text") or "").strip()
-        if perm_mode == "workspace-write" and not already_replied:
+        if perm_mode == "workspace-write":
+            if result.get("sandbox_failure"):
+                raise RuntimeError(f"Codex 隔离环境启动失败（{result['sandbox_failure']}）。请保留只读模式并检查原会话。")
+            if result.get("wrong_tool_cwd"):
+                raise RuntimeError("Codex 工具工作目录与签发目录不一致。请保留只读模式，核对宿主工具实际启动位置。")
             if result.get("access_denied") or answer_text.startswith("[MESH_WRITE_FAILED]"):
                 # A completed model turn can still contain a failed tool call. Never
                 # automatically repeat a partially completed write or log its payload.
                 reason = "宿主拒绝了工具访问" if result.get("access_denied") else "主责报告写入未完成"
                 raise RuntimeError(f"{reason}。请在 Codex 原会话核实已产生的文件和权限，再决定是否重试。")
+            if isolated and delivery_preview(bus, tid, "codex", msg) == before_write:
+                raise RuntimeError("未发现本轮可核对的工作树变更。请核对原会话与已有文件，勿直接重复派发。")
         if answer_text and not already_replied:
             recipient = msg["sender"] if msg["sender"] != "codex" else "user"
             bus.send_message(
@@ -961,12 +1201,13 @@ class CodexAppServerBridge:
         elif not already_replied:
             raise RuntimeError("Codex 轮次结束，但没有可回传的回复")
 
-        if result.get("actual_model"):
+        if result.get("actual_model") or msg.get("message_id"):
             try:
                 bus.record_model_trace(
                     "codex",
                     thread_id=tid,
-                    actual_model=str(result["actual_model"]),
+                    actual_model=str(result.get("actual_model") or ""),
+                    message_id=msg["message_id"], source=result.get("model_source") or "unreported",
                     actual_effort=str(result.get("actual_effort") or ""),
                 )
             except Exception:
@@ -1109,6 +1350,9 @@ class CodexAppServerBridge:
             deferred = False
             try:
                 self._dispatch_message(bus, msg, claim_id)
+            except CodexUsageError as exc:
+                bus.clear_live_stream(msg["thread_id"], "codex")
+                bus.fail_delivery("codex", mid, claim_id, str(exc))
             except CodexSessionBusyError:
                 retries = self._busy_retries.get(mid, 0)
                 if retries >= BUSY_RETRY_LIMIT:

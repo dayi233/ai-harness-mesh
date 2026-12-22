@@ -31,6 +31,44 @@ class EvidenceAndIsolationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_disagreement_requires_two_traceable_same_mission_claims(self):
+        tasks=[self.bus.create_mission(title=title,brief={"goal":"Compare"},
+               participants=["codex","dsh"]) for title in ["A","B"]]
+        mid=tasks[0]["mission_id"]
+        def claim(task,agent,text):
+            msg=self.bus.send_message(sender=agent,recipient="user",thread_id=task["thread_id"],
+                                      kind="review",body="source "+text)
+            return create_claim(self.bus, task["mission_id"], source_message_id=msg["message_id"],
+                                claim_text=text, reviewed_by=agent)
+        a=claim(tasks[0],"codex","first")
+        b=claim(tasks[0],"dsh","second")
+        c=claim(tasks[1],"dsh","private")
+        def link(x,y,how="read clock register"):
+            return add_ledger_entry(self.bus,mid,category="disagreement",summary="different clocks",
+                       claim_pair=[x["claim_id"],y["claim_id"]],verification_method=how)
+        for args in ((a,a),(a,c),(b,a,"")):
+            with self.assertRaises(ValueError):
+                link(*args)
+        self.assertEqual(list_ledger_entries(self.bus,mid),[])
+        link(a,b)
+        changed=update_claim_status(self.bus,mid,a["claim_id"],status="",rationale="datasheet",
+                        expected_updated_at=a["updated_at"])
+        self.assertEqual(changed["reviewed_by"],"codex")
+        self.assertEqual(changed["status"],"pending")
+        with self.assertRaises(ValueError):
+            update_claim_status(self.bus,mid,a["claim_id"],status="",expected_updated_at=a["updated_at"])
+        summary=build_disagreement_summary(self.bus,mid)
+        self.assertEqual(summary["counts"]["verified"],0)
+        item=summary["disagreements"][0]
+        self.assertEqual([x["author_agent"] for x in item["positions"]],["codex","dsh"])
+        self.assertEqual(item["positions"][0]["rationale"],"datasheet")
+        self.assertEqual(item["verification_method"],"read clock register")
+        ctx=build_replacement_context(self.bus,mid)
+        self.assertIn(a["source_message_id"],ctx)
+        self.assertIn(b["source_message_id"],ctx)
+        self.assertIn("read clock register",ctx)
+        self.assertNotIn("private",ctx)
+
     def test_anonymous_review_hides_authors_in_prompt_while_bus_preserves_sender(self) -> None:
         m = self.bus.create_mission(
             title="Anon Review Test",
@@ -204,6 +242,31 @@ class EvidenceAndIsolationTests(unittest.TestCase):
         detail4 = mesh_directives.annotate(self.bus, self.bus.get_thread(tid))
         msg_dsh_read = [x for x in detail4["messages"] if x["message_id"] == out_dsh["message"]["message_id"]][0]
         self.assertEqual(msg_dsh_read["directive_stage"], "read_in_progress")
+
+    def test_mcp_manage_claims_enforces_expected_updated_at(self) -> None:
+        from bridge_mcp import BridgeMCPServer
+        m = self.bus.create_mission(title="MCP Lock", brief={"goal": "G"}, participants=["codex", "dsh"])
+        req = self.bus.send_message(sender="user", recipient="dsh", kind="task_request", body="check", thread_id=m["thread_id"])
+        rep = self.bus.send_message(sender="dsh", recipient="user", kind="reply", body="10 MHz", thread_id=m["thread_id"], in_reply_to=req["message_id"])
+        c = create_claim(self.bus, m["mission_id"], source_message_id=rep["message_id"], claim_text="10 MHz")
+        mcp = BridgeMCPServer("codex", db_path=str(self.bus.db_path))
+        updated = mcp._dispatch_tool("bridge_manage_claims", {
+            "mission_id": m["mission_id"],
+            "action": "update",
+            "claim_id": c["claim_id"],
+            "status": "rejected",
+            "rationale": "实测不符",
+            "expected_updated_at": c["updated_at"],
+        })
+        self.assertEqual(updated["claim"]["status"], "rejected")
+        with self.assertRaisesRegex(ValueError, "已更新"):
+            mcp._dispatch_tool("bridge_manage_claims", {
+                "mission_id": m["mission_id"],
+                "action": "update",
+                "claim_id": c["claim_id"],
+                "status": "unreproducible",
+                "expected_updated_at": c["updated_at"],
+            })
 
 
 if __name__ == "__main__":

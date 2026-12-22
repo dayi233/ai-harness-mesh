@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -44,6 +45,13 @@ def main() -> int:
 
     # status
     sub.add_parser("status", help="Show bridge configuration, runtime paths, and unread counts.")
+    sub.add_parser("db-info", help="Check schema, integrity and counts without starting Mesh or upgrading the database.")
+    backup = sub.add_parser("db-backup", help="Save a private, consistent SQLite backup to a new file.")
+    backup.add_argument("destination", help="New database file in an existing private directory.")
+    restore = sub.add_parser("db-restore", help="Verify and restore a private snapshot to a new, inactive file.")
+    restore.add_argument("snapshot", help="Standalone database from db-backup.")
+    restore.add_argument("destination", help="New database file. Existing files are never overwritten.")
+    restore.add_argument("--sha256", help="Verify the original backup digest before restoring.")
 
     # send
     p_send = sub.add_parser("send", help="Send a structured message on the bus.")
@@ -126,6 +134,22 @@ def main() -> int:
     p_rev.add_argument("review_status", choices=list(VALID_REVIEW_STATUSES))
 
     args = parser.parse_args()
+    if args.cmd in ("db-info", "db-backup", "db-restore"):
+        # Never construct BridgeBus here. Its normal startup applies schema migrations.
+        from mesh_backup import copy_database, inspect_database
+        try:
+            if args.cmd == "db-restore":
+                if args.db is not None:
+                    parser.error("db-restore takes SNAPSHOT DESTINATION directly. Omit --db.")
+                result = copy_database(args.snapshot, args.destination, restore=True, expected_sha256=args.sha256)
+            else:
+                path = args.db or get_config()["db_path"]
+                result = inspect_database(path) if args.cmd == "db-info" else copy_database(path, args.destination)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _print_json({"ok": False, "error": str(exc)})
+            return 2
+        _print_json(result)
+        return 0
     bus = BridgeBus(db_path=args.db)
 
     if args.cmd == "status":

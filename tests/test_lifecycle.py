@@ -10,6 +10,45 @@ from bridge_bus import BridgeBus
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_probe_is_direct_bounded_and_never_follows_redirects(self):
+        import json
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        hits = []
+        identity = {"service": "ai-harness-mesh", "version": "test", "install_root": "有空格 a"}
+
+        class LocalHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                body = json.dumps(identity, ensure_ascii=False).encode("utf-8")
+                self.send_response(302 if len(hits) == 2 else 200)
+                if len(hits) == 2:
+                    self.send_header("Location", "/elsewhere")
+                if len(hits) == 3:
+                    body += b" " * 17000
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}):
+                    url = f"http://localhost:{server.server_port}"
+                    self.assertEqual(launcher._read_server_identity(url), identity)
+                    self.assertIsNone(launcher._read_server_identity(url))
+                    self.assertIsNone(launcher._read_server_identity(url))
+                    self.assertIsNone(launcher._read_server_identity("http://example.invalid:80"))
+                    self.assertEqual(hits, ["/api/health"] * 3)
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+
     def test_early_response_finishes_with_a_bounded_read(self):
         from bridge_gui import BridgeGUIHandler
         from unittest.mock import Mock

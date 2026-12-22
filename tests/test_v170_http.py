@@ -77,10 +77,27 @@ class V170HttpAndMcpTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
+    def test_invalid_policy_cannot_leave_mission_or_attachment_behind(self):
+        import urllib.error
+        root=self.tmp_path/"uncommitted"
+        with mock.patch.object(mesh_inputs,"ROOT",root):
+            for policy in ({"workflow_mode":"single"},{"auto_advance":"false"},{"preferred_lead":"missing"}):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self._req("POST","/api/missions",{"title":"invalid","participants":["codex","dsh"],
+                              "files":[{"name":"demo.txt","data":"eA=="}],"policy":policy})
+                self.assertEqual(raised.exception.code,400)
+                self.assertFalse(list(root.iterdir()))
+                self.assertFalse(self.bus.list_missions())
+
     def test_http_endpoints_policy_claims_ledger_metrics_cleanup_acceptance(self) -> None:
         att_root = self.tmp_path / "attachments"
         att_root.mkdir()
-        with mock.patch.object(mesh_inputs, "ROOT", att_root):
+        # Overview refreshes the roster from the installed clients. Keep this
+        # fixture independent from the developer's actual MCP registrations.
+        roster = [{"agent_id": a, "connected": True, "detected": True} for a in ("codex", "dsh")]
+        with mock.patch.object(mesh_inputs, "ROOT", att_root), mock.patch.object(
+            bridge_gui, "discover_all_agents", return_value=roster
+        ):
             st, created = self._req(
                 "POST",
                 "/api/missions",
@@ -163,25 +180,39 @@ class V170HttpAndMcpTests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(cln["removed_bundles"], 1)
 
-    def test_mcp_21_tools_and_human_only_gates(self) -> None:
+    def test_mcp_mission_tools_and_human_only_gates(self) -> None:
         srv = BridgeMCPServer(agent_id="antigravity", db_path=str(self.bus.db_path))
         listed = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = listed["result"]["tools"]
-        self.assertEqual(len(tools), 22)
+        self.assertEqual(len(tools), 23)
         by_name = {t["name"]: t for t in tools}
         self.assertTrue(by_name["bridge_mission_progress"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["bridge_suggest_team"]["annotations"]["readOnlyHint"])
+        from unittest.mock import patch
+        with patch("bridge_mcp.evaluate_all_readiness", return_value={
+                "codex":{"state":"ready","can_auto_accept":True},
+                "dsh":{"state":"sync_only","can_auto_accept":False}}):
+            plan = srv._dispatch_tool("bridge_suggest_team", {
+                "participants":["dsh","codex"],"description":"review","write":True})
+        self.assertEqual(plan["participants"], ["codex"])
+        self.assertEqual(plan["excluded"], ["dsh"])
+        self.assertNotIn("allowed_write_paths", plan)
         self.assertFalse(by_name["bridge_create_mission"]["annotations"]["readOnlyHint"])
 
         # Create read-only mission via MCP
         c_res = srv._dispatch_tool(
             "bridge_create_mission",
-            {"title": "MCP Mission", "goal": "Audit safely", "participants": ["codex", "dsh"], "preset": "deep_review"},
+            {"title": "MCP Mission", "goal": "Audit safely", "participants": ["codex", "dsh"], "preset": "deep_review",
+             "lead":"dsh", "roles":{"codex":"inspect"}, "stage_advice":{"codex":{"proposal":"low"}}},
         )
         self.assertTrue(c_res["ok"])
         self.assertTrue(c_res["read_only_enforced"])
         self.assertEqual(c_res["mission"]["brief"]["mounts"], [])
         self.assertEqual(c_res["mission"]["brief"]["candidate_write_paths"], "")
         self.assertTrue(c_res["policy"]["anonymous_review"])
+        self.assertEqual(c_res["policy"]["preferred_lead"],"dsh")
+        self.assertEqual(c_res["mission"]["brief"]["roles"]["codex"],"inspect")
+        self.assertEqual(c_res["mission"]["brief"]["stage_advice"]["codex"]["proposal"],"low")
         mid = c_res["mission"]["mission_id"]
 
         # Dispatch proposal phase via MCP
@@ -237,6 +268,43 @@ class V170HttpAndMcpTests(unittest.TestCase):
         self.assertTrue(can_res["ok"])
         self.assertEqual(can_res["mission"]["status"], "cancelled")
         self.assertFalse(can_res["stop_semantics"]["host_stop_confirmed"])
+
+    def test_mission_queries_and_broadcasts_use_the_current_roster(self):
+        from bridge_missions import mission_control
+        creator, member, other = [BridgeMCPServer(agent_id=a, db_path=str(self.bus.db_path))
+                                  for a in ("antigravity", "dsh", "claude-code")]
+        created = creator._dispatch_tool("bridge_create_mission", {
+            "title": "Scoped task", "goal": "Check recipient selection", "participants": ["codex", "dsh"]})
+        mid, tid = (created["mission"][key] for key in ("mission_id", "thread_id"))
+        creator._dispatch_tool("bridge_dispatch_mission", {"mission_id": mid, "phase": "proposal"})
+        job = next(j for j in self.bus.list_jobs(mid) if j["agent"] == "dsh")
+        private = self.bus.send_message(sender="user", recipient="broadcast", thread_id=tid,
+                                        kind="status", body="Scoped progress")
+        public = self.bus.send_message(sender="user", recipient="broadcast", kind="status", body="Group news")
+        for server in (creator, member):
+            self.assertTrue(server._dispatch_tool("bridge_get_mission", {"thread_id": tid})["mission"])
+            self.assertTrue(server._dispatch_tool("bridge_mission_progress", {"mission_id": mid})["ok"])
+            self.assertIn(private["message_id"], {m["message_id"] for m in self.bus.fetch_inbox(server.agent_id)})
+        self.assertNotIn(mid, {m["mission_id"] for m in other._dispatch_tool("bridge_get_mission", {})["missions"]})
+        self.assertNotIn(tid, {t["thread_id"] for t in other._dispatch_tool("bridge_list_threads", {})["threads"]})
+        incoming = other._dispatch_tool("bridge_inbox", {"mark_read": True})["messages"]
+        self.assertIn(public["message_id"], {m["message_id"] for m in incoming})
+        self.assertNotIn(private["message_id"], {m["message_id"] for m in incoming})
+        for name, args in (
+            ("bridge_get_mission", {"mission_id": mid}), ("bridge_get_thread", {"thread_id": tid}),
+            ("bridge_mission_progress", {"mission_id": mid}), ("bridge_query_status", {"id": job["job_id"]}),
+            ("bridge_query_status", {"id": private["message_id"]}),
+            ("bridge_manage_claims", {"action": "list_ledger", "mission_id": mid}),
+            ("bridge_manage_claims", {"action": "list", "mission_id": mid}),
+            ("bridge_manage_claims", {"action": "disagreements", "mission_id": mid}),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                other._dispatch_tool(name, args)
+        mission_control(self.bus, mid, "replace", job_id=job["job_id"], replacement=other.agent_id)
+        self.assertTrue(other._dispatch_tool("bridge_get_mission", {"mission_id": mid})["mission"])
+        self.assertIn(private["message_id"], {m["message_id"] for m in self.bus.fetch_inbox(other.agent_id)})
+        with self.assertRaises(ValueError):
+            member._dispatch_tool("bridge_get_thread", {"thread_id": tid})
 
     def test_gui_modularization_and_js_syntax(self) -> None:
         gui_lines = len(Path(bridge_gui.__file__).read_text(encoding="utf-8").splitlines())

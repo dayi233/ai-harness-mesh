@@ -19,7 +19,7 @@ from bridge_runners import delegate_headless_task
 from cli_stream_bridge import find_agent_cli
 from mesh_workspace import mount_context, validate_write_paths
 from mesh_directives import withdraw_pending, recipients
-from mesh_readiness import build_three_layer_status, evaluate_agent_readiness, evaluate_all_readiness
+from mesh_readiness import build_three_layer_status, evaluate_agent_readiness, evaluate_all_readiness, needs_queue_confirmation
 from mesh_recovery import classify_error, compute_job_timing, redact_diagnostic_text, snapshot_directory, stop_semantics
 from mesh_evidence import build_disagreement_summary, build_replacement_context, list_ledger_entries
 
@@ -35,13 +35,17 @@ def _is_auto_stream_agent(agent_id: str) -> bool:
     return aid == "claude-code" and bool(find_agent_cli(aid))
 
 
-def _format_brief_text(mission: Dict[str, Any]) -> str:
+def _format_brief_text(mission: Dict[str, Any], *, show_roles: bool = True) -> str:
     b = mission["brief"]
     parts = [
         f"任务标题: {mission['title']}",
         f"任务 ID: {mission['mission_id']} (thread_id={mission['thread_id']})",
         f"参与智能体: {', '.join(mission['participants'])}",
     ]
+    if show_roles and b.get("roles"):
+        roles = [f"{a} · {b['roles'][a]}" for a in mission["participants"] if a in b["roles"]]
+        if roles:
+            parts.append("建议分工（不授予文件权限）\n" + "\n".join(roles))
     if b.get("max_reply_chars"):
         parts.append(f"提案和互评均不得超过 {b['max_reply_chars']} 个字符（含空格和标点），请压缩格式。")
     if b.get("goal"):
@@ -125,9 +129,11 @@ def _review_prompt(
         intro
         + f"1. 值得采纳的亮点{ref_hint}；\n"
         + "2. 潜在遗漏、冲突、不可复现点或写入边界风险；\n"
-        + "3. 你建议用户最终拍板时如何整合（主导方、分工微调、最小验证步骤）。\n\n"
+        + "3. 你建议用户最终拍板时如何整合（主导方、分工微调、最小验证步骤）。\n"
+        + "每项分歧单独列出双方结论、各自依据、最小验证步骤和可区分两者的预期结果。"
+        + "缺少资料时列出待补项，重复结论可合并并保留引用。不得凭多数票判定已验证。\n\n"
         + "--- 任务书 ---\n"
-        + _format_brief_text(mission)
+        + _format_brief_text(mission,show_roles=not anonymous)
         + "\n\n--- 已收集方案 ---\n"
         + "\n\n".join(prop_blocks)
     )
@@ -150,6 +156,8 @@ def recover_background_jobs(bus: BridgeBus) -> Dict[str, Any]:
             SELECT j.job_id, j.mission_id, j.phase FROM mission_jobs j
             JOIN missions m ON m.mission_id=j.mission_id
             WHERE j.status IN ('queued','running') AND j.request_message_id IS NULL
+              AND NOT (j.status='queued' AND EXISTS (SELECT 1 FROM member_holds h
+                       WHERE h.thread_id=m.thread_id AND h.agent_id=j.agent))
               AND ((m.status='proposing' AND j.phase='proposal')
                 OR (m.status='reviewing' AND j.phase='review'))
         """).fetchall()
@@ -196,11 +204,36 @@ def _stalled(bus, job):
             )""", (job["request_message_id"], time.time() - 900, time.time())).fetchone())
 
 
-def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous: bool = True) -> Dict[str, Any]:
+def _manual_queue_warning(bus: BridgeBus, mid: str, agent: str, confirmed: bool):
+    if agent != "antigravity":
+        return None
+    readiness = evaluate_agent_readiness(bus, agent)
+    if needs_queue_confirmation(readiness) and not confirmed:
+        return {"ok": False, "mission_id": mid, "queue_confirmation": True,
+                "readiness": {agent: readiness}, "error": readiness["reason"]}
+    return None
+
+
+def _check_auto_policy(bus: BridgeBus, mid: str, expected: Optional[Dict[str, Any]]) -> None:
+    # Recheck under the phase-change transaction. An operator may have paused
+    # or changed policy while the worker was evaluating clients.
+    if expected is not None:
+        live = bus.get_mission_policy(mid)
+        if not live.get("auto_advance") or live != expected:
+            raise ValueError("后台编排设置已变化，请按当前设置继续")
+
+
+def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous: bool = True,
+              queue_if_sync_only: bool = False) -> Dict[str, Any]:
     with bus.transaction():
         mission = bus.get_mission(mission_id)
         job = next((j for j in bus.list_jobs(mission_id) if j["job_id"] == job_id), None)
-        if job and job["status"] == "awaiting_reply" and job.get("request_message_id"):
+        if mission and job and job["status"] in ("awaiting_reply", "failed") and job.get("request_message_id"):
+            # A status notification can arrive before the successful final response.
+            # Make the decision under the same transaction that would enqueue a retry.
+            reply = bus.find_reply(job["request_message_id"])
+            if reply and reply["sender"] == job["agent"] and reply["thread_id"] == mission["thread_id"]:
+                raise ValueError("原任务已有回复，请刷新")
             with bus._connect() as conn:
                 has_claim = conn.execute(
                     "SELECT 1 FROM delivery_claims WHERE message_id=? AND expires_at>?",
@@ -215,9 +248,11 @@ def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous
             ]
             if streams:
                 raise ValueError("该成员仍在流式处理中，请勿重复派发")
+        if job and job["status"] in ("awaiting_reply", "failed"):
+            warning = _manual_queue_warning(bus, mission_id, job["agent"], queue_if_sync_only)
+            if warning:
+                return warning
         if job and _stalled(bus, job):
-            if bus.find_reply(job["request_message_id"]):
-                raise ValueError("原任务已有回复，请刷新")
             if not confirm_ambiguous:
                 raise ValueError("该作业执行状态不明，请先核对原客户端后再确认重试")
             bus.update_job(job_id, status="failed", error="用户确认已中断")
@@ -258,7 +293,7 @@ def retry_job(bus: BridgeBus, mission_id: str, job_id: str, *, confirm_ambiguous
     return {"ok": True, "job_id": new_id}
 
 
-def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=None):
+def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=None, *, queue_if_sync_only=False):
     """User decisions are serialised with job collection. Never terminate another process."""
     with bus.transaction() as conn:
         m = bus.get_mission(mid)
@@ -282,8 +317,14 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
             if conn.execute("SELECT 1 FROM delivery_claims WHERE message_id=? AND expires_at>?",
                             (job_id, time.time())).fetchone():
                 raise ValueError("主责仍在处理上一轮派单，请先核对原会话")
+            warning = _manual_queue_warning(bus, mid, m["lead"], queue_if_sync_only)
+            if warning:
+                return warning
             original = bus.get_message(job_id)
             role = next(x for x in m["charter"]["members"] if x["agent"] == m["lead"])
+            if m["charter"].get("isolation_mode") == "git_worktree" and (
+                    role.get("dispatch_mode") == "isolated" or original["allowed_write_paths"]):
+                raise ValueError("请在代码变更审阅页核对目录后重新派发隔离任务")
             roots = validate_write_paths(m["brief"].get("mounts"), original["allowed_write_paths"],
                                          grants=role["allowed_write_paths"])
             bus.send_message(sender="user", recipient=m["lead"], kind="handoff", thread_id=tid,
@@ -294,10 +335,16 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
         elif action == "resolve":
             if not receipt or detail["receipt_id"] != receipt or m["status"] != "executing":
                 raise ValueError("尚无本次章程的主责回执，或回执已变化")
+            from mesh_worktree import check_worktree_resolution, retire_worktree_dispatches
+            check_worktree_resolution(bus, m)
             withdraw_pending(conn, tid)
+            retire_worktree_dispatches(bus, mid)
+            conn.execute("DELETE FROM member_holds WHERE thread_id=?", (tid,))
             bus.update_mission(mid, status="resolved")
             note = "用户已验收主责回执并结项"
         elif action == "cancel":
+            from mesh_worktree import retire_worktree_dispatches
+            retire_worktree_dispatches(bus, mid, allow_pending=True)
             for j in jobs:
                 if j["status"] in ("awaiting_reply", "queued", "running"):
                     retire(j, "cancelled")
@@ -305,6 +352,7 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
                 WHERE thread_id=? AND sender='user' AND kind='handoff'
                 AND delivery_status='unread' AND recipient=?""", (time.time(),tid,m.get("lead")))
             withdraw_pending(conn, tid)
+            conn.execute("DELETE FROM member_holds WHERE thread_id=?", (tid,))
             bus.update_mission(mid, status="cancelled")
             note = "用户已取消后续编排，已接单的宿主仍可能回传"
         elif action in ("skip","replace"):
@@ -319,12 +367,16 @@ def mission_control(bus, mid, action, job_id=None, replacement=None, receipt=Non
             if action == "replace":
                 if replacement not in bus.registered_agent_ids() or replacement in parts:
                     raise ValueError("请选择未参与的已注册成员")
+                warning = _manual_queue_warning(bus, mid, replacement, queue_if_sync_only)
+                if warning:
+                    return warning
                 parts[parts.index(old)] = replacement
             else:
                 parts.remove(old)
                 if not parts:
                     raise ValueError("至少保留一名成员，请改用替换或取消")
             withdraw_pending(conn, tid, agent=old)
+            conn.execute("DELETE FROM member_holds WHERE thread_id=? AND agent_id=?", (tid,old))
             retire(j, "skipped")
             conn.execute("UPDATE missions SET participants_json=?,status=?,updated_at=? WHERE mission_id=?",
                          (json.dumps(parts),active,time.time(),mid))
@@ -359,6 +411,7 @@ def _current_handoff(messages, mission):
         return None
     return next((x for x in reversed(messages) if x["kind"] == "handoff" and
                  x["sender"] == "user" and x["recipient"] == mission["lead"] and
+                 x.get("created_at", 0) >= (mission.get("charter") or {}).get("approved_at", 0) and
                  x["subject"].startswith("[正式章程") and x["delivery_status"] != "withdrawn"), None)
 
 
@@ -378,14 +431,16 @@ def _collect_phase_messages(bus: BridgeBus, mission: Dict[str, Any]) -> Dict[str
     # Sync any interactive jobs whose request_message_id has received a reply
     advanced_phases = set()
     for job in jobs:
-        if job["status"] == "awaiting_reply" and job.get("request_message_id"):
+        late = (job["status"] == "failed" and
+                mission["status"] in ("proposing", "reviewing", job["phase"] + "_failed"))
+        if (job["status"] == "awaiting_reply" or late) and job.get("request_message_id"):
             rep = bus.find_reply(job["request_message_id"])
             if rep and rep["sender"] == job["agent"] and rep["thread_id"] == mission["thread_id"]:
-                bus.update_job(job["job_id"], status="completed", reply_message_id=rep["message_id"])
+                bus.update_job(job["job_id"], status="completed", reply_message_id=rep["message_id"], error="")
                 job["status"] = "completed"
                 job["reply_message_id"] = rep["message_id"]
                 advanced_phases.add(job["phase"])
-            elif bus.find_delivery_failure(job["request_message_id"], job["agent"]):
+            elif not late and bus.find_delivery_failure(job["request_message_id"], job["agent"]):
                 failure = bus.find_delivery_failure(job["request_message_id"], job["agent"])
                 error = (failure.get("body") or "投递或执行失败，详见任务时间线")[:200]
                 bus.update_job(job["job_id"], status="failed", error=error)
@@ -522,8 +577,16 @@ def _run_headless_job(
             bus.update_job(job_id, **fields)
             return True
 
-    if not update_active(status="running"):
-        return
+    # The initial worker and a racing Resume may both arrive. Only the winner
+    # of this transaction owns the queued job. In-flight jobs are never killed.
+    with bus.transaction() as conn:
+        if agent in bus.held_members(thread_id):
+            return
+        if bus.get_mission(mission_id)["status"] not in ("proposing","reviewing"):
+            return
+        if not conn.execute("UPDATE mission_jobs SET status='running',updated_at=? WHERE job_id=? AND status='queued'",
+                            (time.time(), job_id)).rowcount:
+            return
     try:
         from mesh_inputs import image_paths
         files = bus.get_mission(mission_id)["brief"].get("attachments", [])
@@ -570,9 +633,9 @@ def _advance_locked(bus: BridgeBus, mission_id: str, phase: str) -> None:
         if not m:
             return
         any_failed = any(j["status"] == "failed" for j in jobs)
-        if phase == "proposal" and m["status"] == "proposing":
+        if phase == "proposal" and (m["status"] == "proposing" or (m["status"] == "proposal_failed" and not any_failed)):
             bus.update_mission(mission_id, status="proposal_failed" if any_failed else "proposals_ready")
-        elif phase == "review" and m["status"] == "reviewing":
+        elif phase == "review" and (m["status"] == "reviewing" or (m["status"] == "review_failed" and not any_failed)):
             bus.update_mission(mission_id, status="review_failed" if any_failed else "ready_to_approve")
 
 
@@ -581,6 +644,7 @@ def start_proposals(
     mission_id: str,
     timeout_sec: int = 180,
     dispatch_mode: str = "interactive",
+    *, queue_if_sync_only: bool = False,
 ) -> Dict[str, Any]:
     mission = bus.get_mission(mission_id)
     if not mission:
@@ -589,6 +653,13 @@ def start_proposals(
     if mode not in ("interactive", "headless"):
         raise ValueError("dispatch_mode must be 'interactive' or 'headless'")
 
+    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
+    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
+    blocked = [r for r in warnings if needs_queue_confirmation(r)]
+    if blocked and not queue_if_sync_only:
+        return {"ok": False, "mission_id": mission_id, "jobs": [], "queue_confirmation": True,
+                "error": "；".join(r["reason"] for r in blocked),
+                "readiness": readiness_map, "readiness_warnings": warnings}
     pending_workers = []
     with bus.transaction():
         if not bus.transition_mission(mission_id, ("draft",), "proposing"):
@@ -643,8 +714,6 @@ def start_proposals(
     for worker in pending_workers:
         worker.start()
 
-    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
-    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
     return {
         "ok": True,
         "mission_id": mission_id,
@@ -661,6 +730,7 @@ def start_peer_reviews(
     mission_id: str,
     timeout_sec: int = 180,
     dispatch_mode: str = "interactive",
+    *, queue_if_sync_only: bool = False, expected_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     mission = bus.get_mission(mission_id)
     if not mission:
@@ -673,8 +743,16 @@ def start_peer_reviews(
     if not proposals:
         raise ValueError("尚未收到任何方案，无法启动互评阶段。")
 
+    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
+    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
+    blocked = [r for r in warnings if needs_queue_confirmation(r)]
+    if blocked and not queue_if_sync_only:
+        return {"ok": False, "mission_id": mission_id, "jobs": [], "queue_confirmation": True,
+                "error": "；".join(r["reason"] for r in blocked),
+                "readiness": readiness_map, "readiness_warnings": warnings}
     pending_workers = []
     with bus.transaction():
+        _check_auto_policy(bus, mission_id, expected_policy)
         if not bus.transition_mission(mission_id, ("proposals_ready",), "reviewing"):
             raise ValueError("任务当前无法启动互评，或互评已经启动")
         workdir = (mission["brief"].get("workdir") or "").strip() or None
@@ -719,8 +797,6 @@ def start_peer_reviews(
     for worker in pending_workers:
         worker.start()
 
-    readiness_map = evaluate_all_readiness(bus, mission["participants"], dispatch_mode=mode)
-    warnings = [r for r in readiness_map.values() if not r.get("can_auto_accept")]
     return {
         "ok": True,
         "mission_id": mission_id,
@@ -739,6 +815,8 @@ def approve_charter(
     lead: str,
     members: List[Dict[str, Any]],
     notes: str = "",
+    queue_if_sync_only: bool = False,
+    expected_policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     mission = bus.get_mission(mission_id)
     if not mission:
@@ -776,6 +854,30 @@ def approve_charter(
             0, {"agent": lead, "role": "主导编排与验收", "allowed_write_paths": [], "permission_mode": "read-only"}
         )
 
+    writers = [m for m in normalized_members if m["allowed_write_paths"]]
+    isolation = "read_only"
+    fallback_writer = ""
+    if writers:
+        from mesh_worktree import inspect_mission_git_isolation
+        info = inspect_mission_git_isolation(bus, mission_id, include_dirty_files=False)
+        isolation = info["isolation_mode"]
+        if isolation == "git_worktree":
+            root = Path(info["repo_root"]).resolve()
+            mounts = mission["brief"].get("mounts") or []
+            if not mounts:
+                raise ValueError("请先挂载可写的 Git 目录，再签发隔离开发章程")
+            for mem in writers:
+                if any(not Path(p).resolve().is_relative_to(root) for p in mem["allowed_write_paths"]):
+                    raise ValueError("同一隔离任务的可写目录必须位于同一个 Git 仓库内")
+                mem["dispatch_mode"] = ("isolated" if mem["agent"] in ("codex", "dsh") else "manual")
+        else:
+            # Never grant an extra writer merely because more than one was requested.
+            writer = next((m for m in writers if m["agent"] == lead), writers[0])
+            fallback_writer = writer["agent"]
+            for mem in writers:
+                if mem is not writer:
+                    mem.update(permission_mode="read-only", allowed_write_paths=[])
+
     ro_baseline = {}
     for mount in (mission["brief"].get("mounts") or []):
         if mount.get("mode") == "RO" and mount.get("path"):
@@ -791,13 +893,21 @@ def approve_charter(
         "approved_at": time.time(),
         "brief": mission["brief"],
         "ro_baseline": ro_baseline,
+        "isolation_mode": isolation,
+        "fallback_writer": fallback_writer,
     }
 
+    isolated = isolation == "git_worktree"
+    scope_instruction = (
+        "本指令只读。主项目禁止写入，章程中的 allowed_write_paths 仅标明审阅范围。"
+        "只有用户另行派发到独立工作树后，才可按该次派单给出的工作树目录写入。"
+        if isolated else "严格遵守章程中每个成员的 `allowed_write_paths` 边界。"
+    )
     kickoff_prompt = (
         f"请读取任务章程 `{mission_id}`（线程 `{mission['thread_id']}`，调用 `bridge_get_mission`）。"
         f"你已被指定为本次任务的主导智能体（Lead={lead}）。\n"
         f"1) 优先使用 `bridge_consult_peer` / `bridge_send_message` 与其他已在线的端内智能体窗口交互，保证交流在各端窗口显化；\n"
-        f"2) 严格遵守章程中每个成员的 `allowed_write_paths` 边界；\n"
+        f"2) {scope_instruction}\n"
         f"3) 每当我在你的窗口内给出指导或纠偏时，请先调用 `bridge_log_guidance` 将我的指导与你的调整同步回总控制台。"
     )
     charter["kickoff_prompt"] = kickoff_prompt
@@ -810,10 +920,11 @@ def approve_charter(
     ]
     # A new native session (or a replacement lead) may not have seen a proposal.
     # Repeat the goal, constraints and evidence. Candidate paths are never grants.
-    charter_lines.insert(2, _format_brief_text(mission))
+    charter_lines.insert(2, _format_brief_text(mission,show_roles=False))
     for m in normalized_members:
         w = ", ".join(m["allowed_write_paths"]) if m["allowed_write_paths"] else "只读 (read-only)"
-        charter_lines.append(f"  * {m['agent']}: {m['role']} | 写入权限: {w}")
+        scope_label = "主目录仅供只读参考，工作树审阅范围" if isolated else "写入权限"
+        charter_lines.append(f"  * {m['agent']}: {m['role']} | {scope_label}: {w}")
     if notes.strip():
         charter_lines.append(f"- 指挥官补充说明: {notes.strip()}")
     lead_member = next(m for m in normalized_members if m["agent"] == lead)
@@ -823,17 +934,30 @@ def approve_charter(
                          "遵守宿主实际权限。候选目录需另行授权，禁止扩大读写范围。"
                          "仅在用户允许且确有需要时向已签发的成员分派子任务。")
 
+    hold_lead = isolated and lead_member.get("dispatch_mode") == "isolated"
+    if isolated:
+        charter_lines.append(scope_instruction)
+    elif fallback_writer:
+        charter_lines.append(f"无隔离工作树，本次仅授权 {fallback_writer} 写入，其余成员只读。")
     with bus.transaction() as conn:
+        _check_auto_policy(bus, mission_id, expected_policy)
         current = bus.get_mission(mission_id)
+        if expected_policy is not None and current["status"] not in ("proposals_ready", "ready_to_approve"):
+            raise ValueError("任务阶段已变化，已停止自动签发")
         if current["participants"] != mission["participants"]:
             raise ValueError("成员已变更，请刷新")
         if current["status"] not in ("draft", "proposals_ready", "ready_to_approve", "executing"):
             raise ValueError("任务当前无法批准章程")
         if current["status"] == "executing":
             prior = current.get("charter") or {}
-            if all(prior.get(key) == charter.get(key) for key in ("lead", "members", "notes")):
+            if all(prior.get(key) == charter.get(key) for key in ("lead", "members", "notes", "isolation_mode")):
                 return {"ok": True, "mission": current, "kickoff_prompt": prior.get("kickoff_prompt", "")}
+        warning = _manual_queue_warning(bus, mission_id, lead, queue_if_sync_only)
+        if warning:
+            return warning
         if current["status"] == "executing":
+            from mesh_worktree import retire_worktree_dispatches
+            retire_worktree_dispatches(bus, mission_id)
             conn.execute("""UPDATE messages SET delivery_status='withdrawn'
                          WHERE thread_id=? AND sender='user' AND kind='handoff'
                          AND delivery_status='unread' AND subject LIKE '[正式章程%'
@@ -842,7 +966,13 @@ def approve_charter(
                          (mission["thread_id"], time.time()))
         for removed in set(recipients(current)) - {member["agent"] for member in normalized_members}:
             withdraw_pending(conn, mission["thread_id"], agent=removed)
+            conn.execute("DELETE FROM member_holds WHERE thread_id=? AND agent_id=?", (mission["thread_id"],removed))
         bus.update_mission(mission_id, lead=lead, charter=charter, status="executing")
+        # A writable lead must never receive main-checkout permissions while
+        # the human is still preparing member worktrees.
+        if hold_lead:
+            return {"ok": True, "mission": bus.get_mission(mission_id), "charter_message": None,
+                    "kickoff_prompt": kickoff_prompt, "awaiting_worktree_dispatch": True}
         charter_msg = bus.send_message(
             sender="user",
             recipient=lead,

@@ -1,0 +1,62 @@
+const {chromium} = require(process.env.PW_MODULE||"playwright");
+const assert = require("node:assert/strict");
+(async()=>{
+  const [origin,mid,other,cid]=process.argv.slice(2);
+  const browser=await chromium.launch({channel:"chrome",headless:true});
+  const page=await browser.newPage({viewport:{width:1320,height:860}});
+  const errors=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("response",r=>{if(!r.ok()&&r.url().includes("/api/missions"))errors.push(r.url()+" "+r.status())});
+  page.setDefaultTimeout(14000);
+  const act=(a,v)=>page.locator('[data-act="'+a+'"]'+(v?'[data-val="'+v+'"]':"")+':visible').first();
+  const go=async id=>{
+    await act("select-mission",id).click();
+    await act("set-mission-tab","claims").click();
+    await page.locator('[data-bind="ledger-sum"]:visible').waitFor();
+  };
+  const dlg=page.locator("dialog[open]");
+  try{
+    await page.goto(origin);
+    await act("open-settings").click();
+    const drawer=page.locator("#settingsDrawer");
+    const observed=drawer.locator("[data-agy-observed]");
+    assert.match(await observed.innerText(),/桌面会话最近执行.*gemini-4-neon-high.*high/);
+    const sources=drawer.locator("[data-agy-sources]");
+    await sources.locator("summary").click();
+    assert.match(await sources.innerText(),/claude-sonnet-5-5-low/);
+    assert.match(await sources.innerText(),/gemini-4-hydrogen-tiered-high/);
+    await act("close-settings").click();
+    await go(mid);
+    const entry=page.locator('[data-bind="ledger-sum"]:visible');
+    await act("link-claims").waitFor();
+    const usage=page.locator(".metric-tile").filter({hasText:"Token /"});
+    assert.match(await usage.innerText(),/15.*1\/2.*USD 0\.002.*1\/2.*70/);
+    await entry.fill("scoped note");
+    await go(other);
+    await act("link-claims").waitFor({state:"hidden"});
+    assert.equal(await entry.inputValue(),"");
+    await go(mid);
+    await act("link-claims").waitFor();
+    assert.equal(await entry.inputValue(),"scoped note");
+    await act("edit-evidence",cid).click();
+    await dlg.locator("[data-rationale]").fill("register evidence");
+    await dlg.locator("[data-method]").fill("verify timing");
+    await dlg.locator("[data-save-evidence]").click();
+    await page.locator(".claim-item").filter({hasText:"register evidence"}).waitFor();
+    await act("link-claims").click();
+    await dlg.locator("[data-rationale]").fill("Clock disagreement");
+    await dlg.locator("[data-method]").fill("read PLL");
+    await dlg.locator("[data-save-evidence]").click();
+    const dispute=page.locator("[data-dispute]");
+    await dispute.waitFor();
+    await dispute.locator("summary").first().click();
+    assert.match(await dispute.innerText(),/Original 8 MHz <b>scope<\/b>/);
+    assert.match(await dispute.innerText(),/read PLL/);
+    assert.equal(await dispute.locator("details b").count(),0);
+    assert.deepEqual(errors,[]);
+  }catch(e){
+    console.log("Browser errors",errors);
+    console.log((await page.locator("body").innerText()).slice(-750));
+    throw e;
+  }finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});

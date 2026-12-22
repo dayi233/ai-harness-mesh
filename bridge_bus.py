@@ -22,7 +22,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-from bridge_config import VALID_AGENTS, get_config
+from bridge_config import APP_VERSION, VALID_AGENTS, get_config
+from mesh_backup import SCHEMA_REVISION, schema_revision
 
 VALID_RECIPIENTS = ("antigravity", "codex", "dsh", "user", "broadcast")
 VALID_KINDS = ("question", "proposal", "review", "evidence", "handoff", "task_request", "reply", "status", "guidance")
@@ -30,6 +31,7 @@ VALID_REVIEW_STATUSES = ("draft", "verified", "integrated", "rejected", "not_app
 
 # Patterns that must never cross the bridge (credentials, session tokens, auth files)
 _SECRET_PATTERNS = [
+    (re.compile(r"\bdsb_live_[A-Za-z0-9_-]{20,}"), "DS Bot API credential"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"), "OpenAI/DeepSeek-style secret key (sk-...)"),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"), "Google API key (AIza...)"),
     (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{24,}=*\b", re.IGNORECASE), "Bearer token"),
@@ -107,10 +109,19 @@ def compute_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-SCHEMA_SQL = """
+CONNECTION_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+"""
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS mesh_schema_history (
+    revision INTEGER PRIMARY KEY,
+    app_version TEXT NOT NULL,
+    applied_at REAL NOT NULL,
+    origin TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS threads (
     thread_id TEXT PRIMARY KEY,
@@ -147,10 +158,19 @@ CREATE TABLE IF NOT EXISTS messages (
     replied_at REAL
 );
 
+CREATE INDEX IF NOT EXISTS idx_messages_sender_recent ON messages(sender, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_status ON messages(recipient, delivery_status, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_in_reply_to ON messages(in_reply_to);
 CREATE INDEX IF NOT EXISTS idx_messages_fingerprint ON messages(input_fingerprint);
+
+CREATE TABLE IF NOT EXISTS usage_reports (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK(scope IN ('turn','last_request')),
+    token_count INTEGER CHECK(token_count BETWEEN 0 AND 1000000000000),
+    cost_usd TEXT,
+    observed_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS broadcast_reads (
     message_id TEXT NOT NULL REFERENCES messages(message_id),
@@ -227,6 +247,30 @@ CREATE TABLE IF NOT EXISTS job_dispatch (
     timeout_sec INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mcp_activity (
+    agent_id TEXT PRIMARY KEY,
+    initialized_at REAL,
+    tools_listed_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS member_holds (
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    paused_at REAL NOT NULL,
+    PRIMARY KEY(thread_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS directive_batches (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS directive_effects (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    reply_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE CASCADE,
+    effect TEXT NOT NULL CHECK(effect IN ('applied_current','deferred','not_applied'))
+);
+
 CREATE TABLE IF NOT EXISTS agent_presence (
     agent_id TEXT PRIMARY KEY,
     status TEXT NOT NULL DEFAULT 'online',
@@ -278,6 +322,21 @@ CREATE TABLE IF NOT EXISTS model_traces (
     updated_at REAL NOT NULL
 );
 
+-- Keep delivery-time choices separate from a later preference change.
+CREATE TABLE IF NOT EXISTS model_turns (
+    message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    requested_model TEXT NOT NULL DEFAULT '',
+    requested_effort TEXT NOT NULL DEFAULT '',
+    actual_model TEXT NOT NULL DEFAULT '',
+    actual_effort TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    started_at REAL NOT NULL,
+    completed_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_model_turns_thread ON model_turns(agent_id, thread_id, started_at DESC);
+
 CREATE TABLE IF NOT EXISTS mission_policies (
     mission_id TEXT PRIMARY KEY REFERENCES missions(mission_id) ON DELETE CASCADE,
     workflow_mode TEXT NOT NULL DEFAULT 'full_team',
@@ -317,6 +376,14 @@ CREATE TABLE IF NOT EXISTS mission_claims (
 );
 CREATE INDEX IF NOT EXISTS idx_mission_claims_mission ON mission_claims(mission_id, created_at);
 
+CREATE TABLE IF NOT EXISTS mission_disputes (
+    entry_id TEXT PRIMARY KEY REFERENCES mission_ledger(entry_id) ON DELETE CASCADE,
+    claim_a TEXT NOT NULL REFERENCES mission_claims(claim_id) ON DELETE CASCADE,
+    claim_b TEXT NOT NULL REFERENCES mission_claims(claim_id) ON DELETE CASCADE,
+    verification_method TEXT NOT NULL,
+    CHECK(claim_a != claim_b)
+);
+
 CREATE TABLE IF NOT EXISTS mission_worktrees (
     worktree_id TEXT PRIMARY KEY,
     mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
@@ -335,6 +402,23 @@ CREATE TABLE IF NOT EXISTS mission_worktrees (
     UNIQUE(mission_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mission_worktrees_mission ON mission_worktrees(mission_id, status);
+
+CREATE TABLE IF NOT EXISTS mission_applied_files (
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    repo_root TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY (mission_id, repo_root, relative_path)
+);
+CREATE TABLE IF NOT EXISTS worktree_checks (
+    worktree_id TEXT PRIMARY KEY,
+    tested_preview TEXT NOT NULL DEFAULT '',
+    applied_preview TEXT NOT NULL DEFAULT '',
+    applied_files TEXT NOT NULL DEFAULT '[]',
+    patch_sha256 TEXT NOT NULL DEFAULT '',
+    dispatch_message_id TEXT NOT NULL DEFAULT ''
+);
+
 """
 
 BUILTIN_AGENTS = [
@@ -344,6 +428,29 @@ BUILTIN_AGENTS = [
 ]
 
 _AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+
+
+def may_read_mission(mission: Dict[str, Any], actor: str) -> bool:
+    """Keep console access and the task's own participants, lead, and creator."""
+    who = (actor or "").strip().lower()
+    if not who:
+        return False
+    if who == "user":
+        return True
+    actors = [*(mission.get("participants") or []), mission.get("lead"),
+              (mission.get("brief") or {}).get("created_via_mcp_agent")]
+    return any(who == str(agent or "").strip().lower() for agent in actors)
+
+
+def _mission_visible_to(participants_json, lead, brief_json, actor):
+    """Filter mission rows before inbox acknowledgements, ordering and limits."""
+    if actor == "user":
+        return True
+    participants = json.loads(participants_json or "[]")
+    if actor in participants or actor == lead:
+        return True
+    brief = json.loads(brief_json or "{}")
+    return may_read_mission({"participants": participants, "lead": lead, "brief": brief}, actor)
 
 
 class BridgeBus:
@@ -378,6 +485,14 @@ class BridgeBus:
         bad = [p for p in parts if p not in known]
         if bad or not parts:
             raise ValueError(f"Participants must be a non-empty subset of registered agents {sorted(known)} (got {participants}).")
+        roles = brief.get("roles", {})
+        from mesh_advice import validate_brief
+        validate_brief(brief.get("stage_advice", {}), parts)
+        if not isinstance(roles,dict) or any(
+            agent not in parts or not isinstance(role,str) or not 1 <= len(role.strip()) <= 120
+            or any(ord(char) < 32 for char in role) for agent,role in roles.items()
+        ):
+            raise ValueError("每名参与成员的建议分工须为 1 至 120 字的单行文字")
         check_compliance_and_secrets(payload_text=title + "\n" + json.dumps(brief, ensure_ascii=False))
         mid = f"msn_{uuid.uuid4().hex[:10]}"
         thread = self.ensure_thread(
@@ -476,10 +591,14 @@ class BridgeBus:
                     "dispatch_mode": str(brief.get("dispatch_mode") or "interactive"),
                     "paused_reason": "",
                 }
+            if any(flag is not None and not isinstance(flag,bool) for flag in (auto_advance,include_review,anonymous_review)):
+                raise ValueError("任务策略开关必须是布尔值")
             if workflow_mode is not None:
                 wm = str(workflow_mode).strip().lower()
                 if wm not in ("single", "quick_review", "full_team"):
                     raise ValueError("workflow_mode 必须为 single、quick_review 或 full_team")
+                if wm == "single" and len(m["participants"]) != 1:
+                    raise ValueError("单智能体模式只能选择一名成员")
                 cur["workflow_mode"] = wm
             if preset is not None:
                 pr = str(preset).strip().lower()
@@ -543,10 +662,11 @@ class BridgeBus:
             row = conn.execute("SELECT * FROM missions WHERE thread_id = ?", (thread_id,)).fetchone()
             return self._format_mission(row) if row else None
 
-    def list_missions(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_missions(self, limit: int = 50, *, actor: str = "user") -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM missions ORDER BY updated_at DESC LIMIT ?", (limit,)
+                "SELECT * FROM missions WHERE mesh_can_read(participants_json, lead, brief_json, ?) "
+                "ORDER BY updated_at DESC LIMIT ?", (actor, limit)
             ).fetchall()
             return [self._format_mission(r) for r in rows]
 
@@ -640,6 +760,14 @@ class BridgeBus:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def note_mcp_request(self, agent_id: str, method: str) -> None:
+        # A protocol handshake proves contact, never inbox polling or availability.
+        column = {"initialize": "initialized_at", "tools/list": "tools_listed_at"}[method]
+        with self._connect() as conn:
+            conn.execute(f"INSERT INTO mcp_activity (agent_id, {column}) VALUES (?, ?) "
+                         f"ON CONFLICT(agent_id) DO UPDATE SET {column} = excluded.{column}",
+                         (agent_id, time.time()))
+
     def touch_presence(
         self,
         agent_id: str,
@@ -669,6 +797,7 @@ class BridgeBus:
         now = time.time()
         out: Dict[str, Dict[str, Any]] = {}
         with self._connect() as conn:
+            activity = {r["agent_id"]:dict(r) for r in conn.execute("SELECT * FROM mcp_activity")}
             rows = conn.execute("SELECT * FROM agent_presence").fetchall()
             by_id = {r["agent_id"]: dict(r) for r in rows}
         for ag in self.registered_agent_ids():
@@ -686,6 +815,9 @@ class BridgeBus:
                     "note": rec.get("note", ""),
                     "last_seen_at": rec["last_seen_at"],
                 }
+            if ag in activity:
+                out[ag]["mcp"] = {k[:-3]+"_seconds_ago":round(max(0, now-activity[ag][k]), 1) for k in
+                                  ("initialized_at", "tools_listed_at") if activity[ag][k] is not None}
         return out
 
     @contextmanager
@@ -696,6 +828,7 @@ class BridgeBus:
             return
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.create_function("mesh_can_read", 4, _mission_visible_to)
         conn.execute("PRAGMA busy_timeout = 15000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         try:
@@ -722,8 +855,15 @@ class BridgeBus:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
-            conn.executescript(SCHEMA_SQL)
-            conn.executescript(MISSION_SCHEMA_SQL)
+            # Reject future formats before changing journal mode or adding tables.
+            schema_revision(conn)
+            had_messages = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
+            ).fetchone()
+            # executescript commits any transaction opened by the caller on older
+            # Python versions. Put BEGIN inside the same script as all the DDL.
+            conn.executescript(CONNECTION_SQL + "BEGIN IMMEDIATE;\n" + SCHEMA_SQL + MISSION_SCHEMA_SQL)
+            schema_revision(conn)
             now = time.time()
             for aid, dname, color, transport, role in BUILTIN_AGENTS:
                 conn.execute(
@@ -733,6 +873,11 @@ class BridgeBus:
                     """,
                     (aid, dname, color, transport, role, now),
                 )
+            conn.execute(
+                "INSERT OR IGNORE INTO mesh_schema_history(revision,app_version,applied_at,origin) "
+                "VALUES(?,?,?,?)", (SCHEMA_REVISION, APP_VERSION, now, "legacy" if had_messages else "new")
+            )
+            conn.commit()
 
     # ------------------------------------------------------------------ dynamic agent registry
     def list_agents(self, include_disabled: bool = False) -> List[Dict[str, Any]]:
@@ -832,6 +977,7 @@ class BridgeBus:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM agents WHERE agent_id = ?", (aid,))
             conn.execute("DELETE FROM agent_presence WHERE agent_id = ?", (aid,))
+            conn.execute("DELETE FROM mcp_activity WHERE agent_id = ?", (aid,))
             return {"agent_id": aid, "removed": cur.rowcount > 0}
 
     def ensure_thread(
@@ -892,6 +1038,10 @@ class BridgeBus:
         recipient = recipient.lower().strip()
         kind = kind.lower().strip()
         known_agents = set(self.registered_agent_ids())
+        if thread_id and self.is_bot_chat(thread_id):
+            if (sender,recipient) not in (("user","ds-bot"),("ds-bot","user")):
+                raise ValueError("DS Bot 专用对话不可转投其他成员")
+            known_agents.add("ds-bot")
         valid_senders = known_agents | {"user"}
         valid_recipients = known_agents | {"user", "broadcast"}
         if sender not in valid_senders:
@@ -1026,6 +1176,7 @@ class BridgeBus:
                         read_at = COALESCE(read_at, ?),
                         replied_at = ?
                     WHERE message_id = ? AND (recipient = ? OR recipient = 'broadcast')
+                      AND delivery_status != 'withdrawn'
                     """,
                     (now, now, in_reply_to, sender),
                 )
@@ -1052,6 +1203,24 @@ class BridgeBus:
             row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
             return self._format_message(row) if row else None
 
+    def last_quota_rejection(self, agent_id):
+        """Only signal a confirmed historical rejection. Never infer a live balance or a reset."""
+        with self._connect() as conn:
+            row = conn.execute("""SELECT kind,subject FROM messages WHERE sender=?
+                AND in_reply_to IS NOT NULL AND (kind='reply' OR (kind='status' AND subject LIKE '%失败%'))
+                ORDER BY created_at DESC, rowid DESC LIMIT 1""", (agent_id,)).fetchone()
+            return bool(row and row[0]=="status" and "受额度限制" in row[1])
+
+    def held_members(self, thread_id: str) -> List[str]:
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT agent_id FROM member_holds WHERE thread_id=? ORDER BY agent_id", (thread_id,))]
+
+    def is_bot_chat(self, thread_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT metadata_json FROM threads WHERE thread_id=?", (thread_id,)).fetchone()
+            return bool(row and json.loads(row[0]).get("ds_bot_chat"))
+
     def fetch_inbox(
         self,
         agent_id: str,
@@ -1062,10 +1231,18 @@ class BridgeBus:
         limit: int = 25,
         direct_only: bool = False,
         available_only: bool = False,
+        bot_chat: bool = False,
     ) -> List[Dict[str, Any]]:
         agent_id = agent_id.lower().strip()
         params: List[Any] = [agent_id, agent_id]
         where = ["(m.recipient = ? OR (m.recipient = 'broadcast' AND m.sender != ?))"]
+        # Apply before LIMIT. One held member must never starve another mission.
+        where.append("""NOT EXISTS (SELECT 1 FROM member_holds h WHERE h.thread_id=m.thread_id
+                       AND h.agent_id=m.recipient AND m.delivery_status='unread'
+                       AND m.kind NOT IN ('reply','status','guidance'))""")
+        if agent_id == "ds-bot":
+            dedicated = "EXISTS (SELECT 1 FROM threads t WHERE t.thread_id=m.thread_id AND json_extract(t.metadata_json, '$.ds_bot_chat') IS NOT NULL)"
+            where.append(dedicated if bot_chat else "NOT "+dedicated)
         if unread_only:
             where.append(
                 "((m.recipient != 'broadcast' AND m.delivery_status = 'unread') OR "
@@ -1079,6 +1256,13 @@ class BridgeBus:
             params.append(thread_id)
         if direct_only:
             where.append("m.recipient != 'broadcast' AND m.kind NOT IN ('guidance','reply','status')")
+        elif agent_id != "user":
+            # Broadcasts in a mission follow its audience, including when the
+            # caller fetches every thread and requests mark_read in one call.
+            where.append("(m.recipient != 'broadcast' OR NOT EXISTS (SELECT 1 FROM missions ms "
+                         "WHERE ms.thread_id=m.thread_id AND NOT mesh_can_read("
+                         "ms.participants_json, ms.lead, ms.brief_json, ?)))")
+            params.append(agent_id)
         if available_only:
             where.append("NOT EXISTS (SELECT 1 FROM delivery_claims c JOIN messages pending ON pending.message_id=c.message_id "
                          "WHERE c.agent_id=m.recipient AND pending.thread_id=m.thread_id AND c.expires_at>?)")
@@ -1091,7 +1275,7 @@ class BridgeBus:
             ORDER BY m.created_at ASC, m.seq ASC
             LIMIT ?
         """
-        with self._connect() as conn:
+        with (self.transaction() if mark_read else self._connect()) as conn:
             rows = conn.execute(sql, params).fetchall()
             messages = [self._format_message(r) for r in rows]
             if mark_read and messages:
@@ -1109,13 +1293,32 @@ class BridgeBus:
                 """INSERT INTO delivery_claims (message_id, agent_id, claim_id, expires_at)
                    SELECT m.message_id, m.recipient, ?, ? FROM messages m
                    WHERE m.message_id=? AND m.recipient=? AND m.delivery_status='unread'
+                   AND NOT EXISTS (SELECT 1 FROM member_holds h WHERE h.thread_id=m.thread_id AND h.agent_id=m.recipient)
                    AND NOT EXISTS (SELECT 1 FROM delivery_claims d JOIN messages other ON other.message_id=d.message_id
                                    WHERE d.agent_id=m.recipient AND other.thread_id=m.thread_id AND d.expires_at>?)
                    ON CONFLICT(message_id) DO UPDATE SET claim_id=excluded.claim_id, expires_at=excluded.expires_at
                    WHERE delivery_claims.expires_at <= ?""",
                 (claim_id, now + timeout_sec, message_id, agent_id, now, now),
             )
-            return claim_id if result.rowcount == 1 else None
+            if result.rowcount != 1:
+                return None
+            if agent_id in ("codex", "dsh", "antigravity"):
+                # Freeze the requested settings now, not when a delayed reply arrives.
+                conn.execute("""
+                    INSERT INTO model_turns (message_id,agent_id,thread_id,requested_model,requested_effort,started_at)
+                    SELECT m.message_id,m.recipient,m.thread_id,
+                           COALESCE(NULLIF(t.requested_model,''),d.requested_model,''),
+                           COALESCE(CASE WHEN t.requested_model != '' THEN t.requested_effort END,d.requested_effort,''),?
+                    FROM messages m
+                    LEFT JOIN model_traces t ON t.scope_key=m.recipient || ':' || m.thread_id
+                        AND NOT (m.recipient='antigravity' AND t.verification='host_reported')
+                    LEFT JOIN model_traces d ON d.scope_key=m.recipient || ':default'
+                    WHERE m.message_id=?
+                    ON CONFLICT(message_id) DO UPDATE SET requested_model=excluded.requested_model,
+                        requested_effort=excluded.requested_effort,started_at=excluded.started_at
+                    WHERE model_turns.completed_at IS NULL
+                """, (now,message_id))
+            return claim_id
 
     def has_delivery_claim(self, agent_id: str, message_id: str, claim_id: str) -> bool:
         with self._connect() as conn:
@@ -1148,8 +1351,13 @@ class BridgeBus:
         safe_error = str(error)[:1000]
         for secret_pattern, _ in _SECRET_PATTERNS:
             safe_error = secret_pattern.sub("[REDACTED]", safe_error)
+        subject = f"[{agent_id} 投递或执行失败]"
+        if agent_id == "codex" and safe_error.startswith("Codex 已送达，额度受限"):
+            subject = "[Codex 已送达 · 受额度限制执行失败]"
+        elif agent_id=="codex" and safe_error.startswith("Codex 额度受限，未确认接单"):
+            subject = "[Codex 未确认接单 · 受额度限制执行失败]"
         self.send_message(sender=agent_id, recipient=original["sender"], kind="status", thread_id=original["thread_id"],
-                          in_reply_to=message_id, subject=f"[{agent_id} 投递或执行失败]", body=safe_error or "投递失败")
+                          in_reply_to=message_id, subject=subject, body=safe_error or "投递失败")
         self.confirm_delivery(agent_id, message_id, claim_id)
         self.release_delivery(message_id, claim_id)
         return True
@@ -1303,29 +1511,21 @@ class BridgeBus:
                 rows = conn.execute("SELECT * FROM live_streams ORDER BY updated_at DESC").fetchall()
             return [dict(r) for r in rows]
 
-    def list_threads(self, status: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+    def list_threads(self, status: Optional[str] = None, limit: int = 20, *, actor: str = "user") -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            if status:
-                rows = conn.execute(
-                    """
-                    SELECT t.*, COUNT(m.message_id) AS message_count, COALESCE(MAX(m.seq), 0) AS latest_seq
-                    FROM threads t LEFT JOIN messages m ON t.thread_id = m.thread_id
-                    WHERE t.status = ?
-                    GROUP BY t.thread_id
-                    ORDER BY t.updated_at DESC LIMIT ?
-                    """,
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT t.*, COUNT(m.message_id) AS message_count, COALESCE(MAX(m.seq), 0) AS latest_seq
-                    FROM threads t LEFT JOIN messages m ON t.thread_id = m.thread_id
-                    GROUP BY t.thread_id
-                    ORDER BY t.updated_at DESC LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT t.*, COUNT(m.message_id) AS message_count, COALESCE(MAX(m.seq), 0) AS latest_seq
+                FROM threads t LEFT JOIN messages m ON t.thread_id = m.thread_id
+                WHERE (? IS NULL OR t.status = ?) AND NOT EXISTS (
+                    SELECT 1 FROM missions ms WHERE ms.thread_id=t.thread_id AND NOT
+                    mesh_can_read(ms.participants_json, ms.lead, ms.brief_json, ?)
+                )
+                GROUP BY t.thread_id
+                ORDER BY t.updated_at DESC LIMIT ?
+                """,
+                (status or None, status, actor, limit),
+            ).fetchall()
             result = []
             for r in rows:
                 d = dict(r)
@@ -1408,7 +1608,14 @@ class BridgeBus:
                 msgs = raw
             if msgs:
                 if mark_read:
-                    self.ack_messages(ag, [m["message_id"] for m in msgs])
+                    with self.transaction():
+                        # The pause or withdrawal may have committed during a long poll.
+                        wanted = {m["message_id"] for m in msgs}
+                        msgs = [m for m in self.fetch_inbox(ag,unread_only=True,thread_id=thread_id)
+                                if m["message_id"] in wanted]
+                        if not msgs:
+                            continue
+                        self.ack_messages(ag, [m["message_id"] for m in msgs])
                 self.touch_presence(ag, status="online", active_thread_id=msgs[0]["thread_id"], note="processing message")
                 return msgs
             if now_mono >= deadline:
@@ -1462,6 +1669,8 @@ class BridgeBus:
         next_pending_model: Optional[str] = None,
         next_pending_effort: Optional[str] = None,
         verification: Optional[str] = None,
+        message_id: str = "",
+        source: str = "",
     ) -> Dict[str, Any]:
         """Persist genuine requested vs actual vs next-pending model execution trace."""
         aid = (agent_id or "").lower().strip()
@@ -1482,6 +1691,46 @@ class BridgeBus:
                 "next_pending_effort": "",
                 "verification": "unconfirmed",
             }
+            if message_id:
+                if source == "native_guidance" and aid == "antigravity":
+                    # A desktop-initiated turn never claimed an outbound request.
+                    # Bind the observation only to its own mirrored status message.
+                    conn.execute("""
+                        INSERT OR IGNORE INTO model_turns
+                            (message_id,agent_id,thread_id,requested_model,requested_effort,started_at)
+                        SELECT message_id,sender,thread_id,?,?,? FROM messages
+                        WHERE message_id=? AND sender=? AND thread_id=? AND recipient='user'
+                          AND kind='status' AND authorization_source LIKE 'Antigravity native reply %'
+                    """, (requested_model or "", requested_effort or "", now, message_id, aid, tid))
+                turn = conn.execute(
+                    "SELECT * FROM model_turns WHERE message_id=? AND agent_id=? AND thread_id=?",
+                    (message_id,aid,tid),
+                ).fetchone()
+                if turn:
+                    if turn["completed_at"] is not None:
+                        return cur
+                    # An explicit dispatch override is more precise than a stored default.
+                    wanted = requested_model if requested_model is not None else turn["requested_model"]
+                    effort = requested_effort if requested_effort is not None else turn["requested_effort"]
+                    conn.execute("""UPDATE model_turns SET requested_model=?, requested_effort=?,
+                        actual_model=?, actual_effort=?, source=?, completed_at=? WHERE message_id=?""",
+                        (wanted,effort,actual_model or "",actual_effort or "",source,now,message_id))
+                    # A preference change or a newer delivery must not be overwritten by an old response.
+                    newer = conn.execute(
+                        "SELECT 1 FROM model_turns WHERE agent_id=? AND thread_id=? AND started_at>? AND completed_at IS NOT NULL",
+                        (aid,tid,turn["started_at"]),
+                    ).fetchone()
+                    if newer or (existing and existing["updated_at"] > turn["started_at"] and
+                                 (existing["requested_model"],existing["requested_effort"]) != (wanted,effort)):
+                        return cur
+                    requested_model, requested_effort = wanted, effort
+                    actual_model, actual_effort = actual_model or "", actual_effort or ""
+            if requested_model is not None or requested_effort is not None:
+                # An edit is a choice for a subsequent request. Retain the completed
+                # turn in model_turns, but don't compare it to the new choice.
+                if ((requested_model is not None and cur["requested_model"] != str(requested_model).strip()) or
+                        (requested_effort is not None and cur["requested_effort"] != str(requested_effort).strip())):
+                    cur.update(actual_model="", actual_effort="")
             if requested_model is not None:
                 cur["requested_model"] = str(requested_model).strip()
             if requested_effort is not None:
@@ -1526,6 +1775,15 @@ class BridgeBus:
             row = conn.execute("SELECT * FROM model_traces WHERE scope_key = ?", (scope_key,)).fetchone()
             return dict(row)
 
+    def latest_model_turn(self, agent_id: str, thread_id: str) -> Optional[Dict[str, Any]]:
+        if not thread_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("""SELECT * FROM model_turns
+                WHERE agent_id=? AND thread_id=? AND completed_at IS NOT NULL
+                ORDER BY started_at DESC, rowid DESC LIMIT 1""", (agent_id.lower(),thread_id)).fetchone()
+            return dict(row) if row else None
+
     def get_model_trace(self, agent_id: str, thread_id: str = "") -> Optional[Dict[str, Any]]:
         aid = (agent_id or "").lower().strip()
         tid = (thread_id or "").strip()
@@ -1537,7 +1795,8 @@ class BridgeBus:
                     "SELECT * FROM model_traces WHERE scope_key = ?", (f"{aid}:default",)
                 ).fetchone()
                 return dict(default_row) if default_row else None
-            if row and tid and not row["requested_model"]:
+            if (row and tid and not row["requested_model"]
+                    and not (aid == "antigravity" and row["verification"] == "host_reported")):
                 default_row = conn.execute(
                     "SELECT requested_model, requested_effort FROM model_traces WHERE scope_key = ?",
                     (f"{aid}:default",),

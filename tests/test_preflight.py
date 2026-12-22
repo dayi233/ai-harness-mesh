@@ -43,7 +43,8 @@ class Preflight(unittest.TestCase):
         setup.install_codex_integration()
         self.check("codex", "ok")
         config = directory / "config.toml"
-        config.write_text(config.read_text().replace("test.db","other.db"))
+        content = config.read_text(encoding="utf-8")
+        config.write_text(content.replace("test.db", "other.db"), encoding="utf-8")
         self.check("codex", "warning")
         setup.install_codex_integration()
         self.check("codex", "ok")
@@ -111,6 +112,28 @@ class Preflight(unittest.TestCase):
         (manifest.parent / "lib/index.js").unlink()
         self.check("dsh", "warning")
 
+    def test_web_and_unlinked_custom_profiles_have_separate_results(self):
+        self.profile.mkdir(parents=True)
+        (self.profile / "cordis.patch.yml").write_text("")
+        headless = self.profile.parent / "headless"
+        headless.mkdir()
+        (headless / "cordis.patch.yml").write_text("")
+        setup.install_dsh_integration()
+        other = self.profile.parent / "private-other"
+        other.mkdir()
+        path = other / "cordis.patch.yml"
+        path.write_text("# keep private settings\n")
+        check = plugin_preflight(self.cfg)["dsh"]
+        self.assertEqual(check["status"], "ok")
+        self.assertEqual([(p["profile"], p["status"]) for p in check["profiles"]],
+                         [("Web", "ok"), ("Headless", "ok"), ("custom", "unlinked")])
+        self.assertNotIn("private", str(check))
+        self.assertEqual(path.read_text(), "# keep private settings\n")
+        (self.profile/"dsh-plugin-harness-bridge-v1/lib/index.js").unlink()
+        self.check("dsh", "warning")
+        (self.profile / "cordis.patch.yml").write_text("")
+        self.check("dsh", "unknown")
+
     def test_dsh_missing_bundle_does_not_claim_web_ready(self):
         self.profile.mkdir(parents=True)
         path = self.profile / "cordis.patch.yml"
@@ -119,6 +142,68 @@ class Preflight(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "缺少 DSH"):
                 setup.install_dsh_integration()
         self.assertEqual(path.read_text(), "# local patch\n")
+
+    def test_model_appended_before_end_survives_reconnect_and_disconnect(self):
+        self.profile.mkdir(parents=True)
+        file = self.profile / "cordis.patch.yml"
+        file.write_text("", encoding="utf-8")
+        setup.install_dsh_integration()
+        original = file.read_text(encoding="utf-8")
+        model = ('# Keep model and reasoning setting\n- id: agent-default-model\n'
+                 '  name: "@test/model"\n  config:\n    provider: local\n'
+                 '    model: "example"\n    reasoningEffort: high\n')
+        for mode in ("mcp", "stream"):
+            for opening in (True,False):
+                with self.subTest(mode=mode, opening=opening):
+                    # The previous case uninstalled its plugin files as well.
+                    file.write_text("", encoding="utf-8")
+                    setup.install_dsh_integration()
+                    begin = f"# --- BEGIN mesh-v1-cordis-{mode} ---"
+                    end = f"# --- END mesh-v1-cordis-{mode} ---"
+                    text = original.replace(end, model+"\n"+end)
+                    if not opening:
+                        text = text.replace(begin+"\n","")
+                    file.write_text(text, encoding="utf-8")
+                    self.check("dsh","ok")
+                    self.assertTrue(setup.install_dsh_integration()["connected"])
+                    first = file.read_text(encoding="utf-8")
+                    self.assertIn(model.strip(), first)
+                    self.assertLess(first.index(end), first.index("agent-default-model"))
+                    self.assertEqual(first.count("agent-default-model"), 1)
+                    setup.install_dsh_integration()
+                    self.assertEqual(first, file.read_text(encoding="utf-8"))
+                    self.assertFalse(setup.uninstall_dsh_integration()["connected"])
+                    self.assertEqual(file.read_text(encoding="utf-8").strip(), model.strip())
+
+    def test_siblings_inside_both_markers_preserve_order_and_crlf(self):
+        self.profile.mkdir(parents=True)
+        file = self.profile / "cordis.patch.yml"
+        file.write_text("", encoding="utf-8")
+        setup.install_dsh_integration()
+        text = file.read_text(encoding="utf-8")
+        begin = "# --- BEGIN mesh-v1-cordis-stream ---"
+        end = "# --- END mesh-v1-cordis-stream ---"
+        first = "- id: user-one\n  config:\n    x: 1\n"
+        last = "- insert:\n    - id: user-two\n      name: custom\n"
+        mixed = text.replace(begin+"\n", begin+"\n"+first).replace(end,last+end)
+        normalized = setup.normalize_markers(mixed.replace("\n","\r\n"))
+        self.assertEqual(setup.normalize_markers(normalized),normalized)
+        self.assertIn(first.replace("\n","\r\n")+begin, normalized)
+        self.assertIn(end+"\r\n"+last.replace("\n","\r\n"), normalized)
+
+    def test_ambiguous_nested_unmanaged_plugin_prevents_replacement(self):
+        self.profile.mkdir(parents=True)
+        file = self.profile / "cordis.patch.yml"
+        file.write_text("", encoding="utf-8")
+        setup.install_dsh_integration()
+        original = file.read_text(encoding="utf-8")
+        end = "# --- END mesh-v1-cordis-stream ---"
+        text = original.replace(end, "    - id: user-plugin\n      name: user-owned\n"+end)
+        file.write_text(text, encoding="utf-8")
+        for change in (setup.install_dsh_integration,setup.uninstall_dsh_integration):
+            with self.assertRaises(ValueError):
+                change()
+            self.assertEqual(file.read_text(encoding="utf-8"),text)
 
     def test_reformatted_patch_retains_other_settings(self):
         self.profile.mkdir(parents=True)

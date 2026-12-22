@@ -21,6 +21,24 @@ const {chromium}=require(process.env.PW_MODULE||"playwright");
  }
  await p.waitForFunction(()=>document.querySelector('#settingsDrawer [data-option="model"]')?.selectedOptions[0].textContent.includes("host-demo"));
  const fs=require('fs'),cfg=require('path').join(require('path').dirname(process.argv[3]),"config.toml");
+ const prefs=require("path").join(require("path").dirname(process.argv[3]),"fixture-agy.json");
+ await p.locator('#settingsDrawer details[data-adapter-options="antigravity"] summary').click();
+ await p.locator('#settingsDrawer [data-agy-evidence]').waitFor();
+ if(!(await p.locator('#settingsDrawer [data-agy-evidence]').innerText()).includes("2"))
+   throw Error("Expected two CLI IDs, independent of the history entry");
+ await act("agy-catalog").click();
+ p.once("dialog",dialog=>dialog.accept());
+ await act("agy-follow").click();
+ await p.waitForFunction(()=>overviewData.agy_model.cli_linked&&overviewData.agy_model.model==="demo-test-low");
+ const strengthAgy=p.locator('#settingsDrawer [data-agy-effort]');
+ const [updated]=await Promise.all([p.waitForResponse(r=>r.url().endsWith("/api/agy-model")),strengthAgy.selectOption("demo-test-high")]);
+ if(!updated.ok()||JSON.parse(fs.readFileSync(prefs,"utf8")).model!=="Demo High")throw Error("AGY preference did not reach isolated CLI config");
+ await p.waitForFunction(()=>document.querySelector("#settingsDrawer [data-agy-model]")?.value==="demo-test-high");
+ fs.writeFileSync(prefs,'{"model":"Demo Low","unrelated":3}');
+ await p.waitForFunction(()=>document.querySelector("#settingsDrawer [data-agy-effort]")?.value==="demo-test-low");
+ await act("agy-follow").click();
+ await p.waitForFunction(()=>!overviewData.agy_model.cli_linked&&overviewData.agy_model.model==="");
+ console.log("PASS opt-in CLI default, variant, config refresh and unlink (fixture catalog)");
  fs.writeFileSync(cfg,'model = "example-v2"\nmodel_reasoning_effort = "high"');
  await p.waitForFunction(()=>document.querySelector('#settingsDrawer [data-option="model"]')?.selectedOptions[0].textContent.includes("example-v2") && document.querySelector('#settingsDrawer [data-option="effort"]')?.selectedOptions[0].textContent.includes("high"));
  await p.locator('#settingsDrawer [data-runtime="codex"]').screenshot({path:"build/follow.png"});
@@ -41,12 +59,21 @@ const {chromium}=require(process.env.PW_MODULE||"playwright");
 
  await strength.waitFor();
  if(await strength.inputValue()!=="high" || await p.locator('#settingsDrawer [data-runtime="codex"] select[data-option="model"]').inputValue()!==first) throw Error("refresh mismatch");
+ if(await p.locator("#sharedScan").isVisible() || await p.locator('[data-act="agy-dispatch"]').isVisible())
+   throw Error("Advanced adapter actions leaked into the everyday card");
+ await p.locator('#settingsDrawer details[data-adapter-options="codex"] summary').click();
  await p.click("#sharedScan");
  await p.waitForFunction(()=>document.querySelector("#sharedTarget")?.options.length>1);
  await p.selectOption("#sharedTarget",{index:1});
  await p.waitForFunction(()=>document.querySelector('#settingsDrawer [data-option="effort"]')?.value==="low");
  await strength.selectOption("medium");
  await p.waitForFunction(()=>document.querySelector('#settingsDrawer [data-option="effort"]')?.value==="medium"&&!document.querySelector('#settingsDrawer [data-option="effort"]').disabled);
+ const chosen=await p.locator("#sharedTarget").inputValue();
+ await p.reload();
+ await act("open-settings").click();
+ await p.waitForFunction(x=>document.querySelector('#settingsDrawer [data-runtime="codex"]')?.dataset.thread===x &&
+    document.querySelector('#settingsDrawer [data-runtime="codex"] [data-option="effort"]')?.value==="medium",chosen);
+ if(await p.locator("#sharedScan").isVisible())throw Error("Advanced actions should start collapsed");
  await p.locator('#settingsDrawer [data-runtime="codex"]').screenshot({path:"build/shared-row.png"});
  await p.locator('#settingsDrawer [data-act="close-settings"]').click();
  await act('open-new-mission').click();
@@ -74,7 +101,7 @@ const {chromium}=require(process.env.PW_MODULE||"playwright");
  const [chooser]=await Promise.all([p.waitForEvent("filechooser"),act('file-add').click()]);
  await chooser.setFiles(file);
  }
- await attach({name:'image.png',mimeType:'image/png',buffer:Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=","base64")});
+ await attach({name:'image.png',mimeType:'image/png',buffer:Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR4nO3NQQkAAAgEsLN/MbtYwhQ+hMH+y3SdikAgEAgEAoFAIPgSLB/90FskLWttAAAAAElFTkSuQmCC","base64")});
  await act('file-remove').waitFor();await act("submit-new-mission").evaluate(el=>{el.click();el.click()});
  await p.locator('#composerInput').waitFor();
  await p.click('#mountRefBtn');await p.click('[data-ref="0"]');
@@ -105,7 +132,17 @@ const {chromium}=require(process.env.PW_MODULE||"playwright");
  if(!stopped.ok() || (await stopped.json()).mission.status!=="cancelled")throw Error("cancel failed");
  await act("open-new-mission").click();
  if(await p.locator('[data-act="file-remove"]:visible').count())throw Error("draft crossed threads");
+ await p.fill('[data-key="goal"]',"Summarize the notes");
+ await act("suggest-team").click();
+ await p.locator("dialog [data-close-team]").click();
+ if(await p.locator('[data-bind="nm-role"]').count())throw Error("Preview changed draft");
+ await act("suggest-team").click();
+ await p.locator("dialog [data-apply-team]").click();
+ const role=p.locator('[data-bind="nm-role"]');
+ await role.fill("Check timing evidence");
  await act("toggle-nm-auto").click();
+ if(await role.inputValue()!=="Check timing evidence")throw Error("Role edit lost");
+ console.log("PASS suggested team preview, opt-in draft and role editing");
  await p.getByText("手动分步确认",{exact:true}).first().waitFor();
  if(errors.length)throw Error(errors.join(",")); console.log("Browser OK");
  }finally{await browser.close()}

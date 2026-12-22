@@ -25,6 +25,7 @@ import threading
 import time
 import mesh_inputs
 import mesh_directives
+import mesh_dsbot
 import mesh_native
 from mesh_controls import CONTROLS
 from mesh_i18n import UI_SCRIPT
@@ -33,14 +34,17 @@ from mesh_workspace_ui import WORKSPACE_UI, pick_folder
 from mesh_preflight import plugin_preflight
 from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
 from mesh_recovery import classify_error, inspect_mission_recovery, verify_write_delivery
-from mesh_models_v2 import agy_model_status_v2, enrich_native_model_result
+from mesh_models_v2 import agy_model_status_v2, enrich_native_model_result, save_agy_selection
 from mesh_ui_styles import UI_STYLES
 from mesh_collab_ui import COLLAB_UI
 from mesh_worktree_ui import WORKTREE_UI
-from mesh_orchestrator import MissionOrchestratorWorker, build_mission_progress_report, compute_mission_metrics
+from mesh_orchestrator import suggest_team, MissionOrchestratorWorker, build_mission_progress_report, compute_mission_metrics
+from mesh_advice import remember_default, recent_defaults
 from mesh_worktree import (
     adopt_worktree,
     discard_worktree,
+    dispatch_member_worktree,
+    resolve_worktree_assignment,
     list_mission_worktrees,
     provision_member_worktree,
     rollback_worktree,
@@ -298,6 +302,7 @@ __MESH_UI_STYLES__
                   <span style="color:var(--text-3)" data-ui-label="发送至">发送至</span>
                   <select id="recipientSelect"></select>
                 </label>
+                <button class="micro-act hidden" id="quoteTaskBtn" data-act="quote-mission" data-ui-label="引用任务书">引用任务书</button>
                 <button class="micro-act hidden" id="mountRefBtn" data-folder="reference" data-ui-label="@ 目录">@ 目录</button>
                 <button class="micro-act" data-act="file-add" title="支持图片、PDF、文件、ZIP，合计 12 MiB" data-ui-title="支持图片、PDF、文件、ZIP，合计 12 MiB" data-ui-label="＋ 附件">＋ 附件</button>
               </div>
@@ -361,7 +366,6 @@ function saveMissionPrefs(map) {
 }
 
 let missionPrefs = loadMissionPrefs();
-let autoStepGuard = {};
 
 const S = {
   palette: (function() { try { return localStorage.getItem(PALETTE_KEY) || "deepseek"; } catch (_) { return "deepseek"; } })(),
@@ -462,13 +466,13 @@ function emblemHTML(id, sizeCls) {
   return '<span class="ag-emblem ' + (sizeCls || "") + '" style="background:' + a.grad + '">' + a.glyph + '</span>';
 }
 
-function toast(msg, isErr) {
+function toast(msg, isErr, duration=2500) {
   var el = document.getElementById("toastPill");
   var col = isErr ? "var(--danger)" : "var(--ok)";
   el.innerHTML = '<span style="color:' + col + ';display:inline-flex">' + IC.check + '</span><span>' + esc(uiNotice(msg)) + '</span>';
   el.classList.add("show");
   clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(function() { el.classList.remove("show"); }, 2500);
+  window.__toastTimer = setTimeout(function() { el.classList.remove("show"); }, duration);
 }
 
 function copyTextRaw(text, label) {
@@ -562,91 +566,8 @@ function setMissionPref(mid, patch) {
   saveMissionPrefs(missionPrefs);
 }
 
-function pauseAutoAdvance(mid, guardKey) {
-  delete autoStepGuard[guardKey];
-  setMissionPref(mid,{auto:false});
-  toast(uiLabel("自动流转未获确认，已暂停。请核实当前阶段，再决定是否继续。"), true);
-}
-
-async function autoAdvanceMissionIfNeeded(detail) {
-  if (!detail || !detail.mission) return;
-  var m = detail.mission;
-  var mid = m.mission_id;
-  // When backend MissionOrchestratorWorker is running and mission policy has auto_advance enabled,
-  // let the backend exclusively advance phases so tabs can close safely without double-firing.
-  if (overviewData.orchestrator_running && detail.policy && detail.policy.auto_advance) return;
-  var pref = missionPrefs[mid];
-  if (!pref || !pref.auto) return;
-  if ((detail.jobs||[]).some(j=>j.overflow && j.phase===(m.status==="proposals_ready"?"proposal":"review"))){
-    setMissionPref(mid,{auto:false});
-    return;
-  }
-
-  var st = m.status;
-  var guardKey = mid + ":" + st;
-  if (autoStepGuard[guardKey]) return;
-
-  if (st === "proposals_ready") {
-    autoStepGuard[guardKey] = true;
-    if (pref.includeReview !== false && (m.participants || []).length > 1) {
-      try {
-        var rResp = await fetch("/api/missions/" + encodeURIComponent(mid) + "/review", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ dispatch_mode: pref.dispatchMode || "interactive" })
-        });
-        if (rResp.ok) {
-          toast(uiLabel("各方方案已就绪，已自动启动交叉互评审阅"));
-        } else {
-          pauseAutoAdvance(mid,guardKey);
-        }
-      } catch (_) {
-        pauseAutoAdvance(mid,guardKey);
-      }
-    } else {
-      await executeAutoCharterApprove(m, pref, true, guardKey);
-    }
-  } else if (st === "ready_to_approve") {
-    autoStepGuard[guardKey] = true;
-    await executeAutoCharterApprove(m, pref, false, guardKey);
-  }
-}
-
-async function executeAutoCharterApprove(m, pref, skippedReview, guardKey) {
-  var mid = m.mission_id;
-  var parts = (m.participants && m.participants.length) ? m.participants : overviewData.agents.map(function(a) { return a.agent_id; });
-  var chosenLead = (pref.lead && parts.indexOf(pref.lead) >= 0) ? pref.lead : (parts.indexOf("antigravity") >= 0 ? "antigravity" : parts[0]);
-  if (String(pref.candidatePaths || m.brief?.candidate_write_paths || "").trim() || m.brief?.mounts?.some(row=>row.mode==="RW")) {
-    setMissionPref(mid,{auto:false});
-    toast(uiLabel("候选写入范围需要在章程中手动确认"));
-    return;
-  }
-  var members = parts.map(function(ag) {
-    return {
-      agent: ag,
-      role: uiLabel(actorOf(ag).role),
-      allowed_write_paths: []
-    };
-  });
-  var noteStr = skippedReview
-    ? uiLabel("自动流水线签发（已按任务书设定省去交叉互评审阅环节）")
-    : uiLabel("自动流水线签发（并行方案与交叉互评已全部完成）");
-  try {
-    var aResp = await fetch("/api/missions/" + encodeURIComponent(mid) + "/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ lead: chosenLead, members: members, notes: noteStr })
-    });
-    if (aResp.ok) {
-      toast(skippedReview ? uiLabel("方案已收齐（省去互评），已自动签发章程进入智能体对话") : uiLabel("交叉互评完成，已自动定稿章程进入智能体对话"));
-      if (S.missionId === mid) S.missionTab = "dialogue";
-    } else {
-      pauseAutoAdvance(mid,guardKey);
-    }
-  } catch (_) {
-    pauseAutoAdvance(mid,guardKey);
-  }
-}
+// Only the backend worker advances persisted missions. An older browser tab
+// must not resume a paused policy or start another review from local storage.
 
 /* ==========================================================================
    Sidebar, Header & Sub-Navigation Renderers
@@ -892,9 +813,16 @@ function renderPipelineBanner(detail) {
 
   if(st==="executing"){
     const lead=detail.handoff;
+    const isolated=m.charter?.members?.some(x=>x.agent===m.lead && x.dispatch_mode==="isolated");
+    const review='<button class="btn sm" data-act="set-mission-tab" data-val="diff">'+uiLabel("前往工作树派发")+'</button>';
     if(detail.receipt_id)rightCtrl+='<span class="pill-badge">' + uiLabel("收到回复 · 请核实结果") + '</span>'+button("resolve",uiLabel("验收结项"));
-    else if(lead?.failed)rightCtrl+='<span style="color:var(--warn);overflow-wrap:anywhere">'+esc(uiNotice(lead.error)||uiLabel("主责派单失败"))+'</span>'+button("retry-handoff",uiLabel("重试主责"),lead.message_id);
+    else if(lead?.failed)rightCtrl+='<span style="color:var(--warn);overflow-wrap:anywhere">'+esc(uiNotice(lead.error)||uiLabel("主责派单失败"))+'</span>'+(isolated?review:button("retry-handoff",uiLabel("重试主责"),lead.message_id));
+    else if(isolated && !lead?.message_id)rightCtrl+=review;
     else rightCtrl+='<span class="pill-badge">'+(lead?.delivery==="read"?uiLabel("主责已读，等待回执"):uiLabel("等待主责接单"))+'</span>';
+  }
+  if(!["resolved","cancelled"].includes(st)){
+    const n=(detail.held_members||[]).length;
+    rightCtrl+='<button class="micro-act" data-act="member-dispatch">'+(n?uiLabel("已暂停接单")+" · "+n:uiLabel("接单管理"))+'</button>';
   }
   rightCtrl+=cancel;
   return '<div class="pipeline-bar"><div class="pipe-steps">' + stepsHTML + '</div>' + rightCtrl + '</div>';
@@ -997,11 +925,13 @@ function renderDialogueView(messages, bannerHTML, liveStreams) {
             '<div class="turn-meta-right">' +
               '<span>#' + String(m.seq).padStart(2, "0") + '</span>' +
               '<span>' + esc(fmtTime(m.created_at)) + '</span>' +
+              (m.delivery_status!=="withdrawn"?'<button class="micro-act" data-act="quote-message" data-val="'+esc(m.message_id)+'">'+uiLabel("引用")+'</button>':"")+
               (m.directive_status==="unread"?'<button class="micro-act" data-act="withdraw-directive" data-val="'+esc(m.message_id)+'">' + uiLabel("撤回") + '</button>':"") + verifyBtn +
               '<button class="micro-act" data-act="copy-raw" data-val="' + encodeURIComponent(bodyStr) + '">' + IC.copy + uiLabel(" 复制") + '</button>' +
             '</div>' +
           '</div>' +
           (m.subject ? '<div class="turn-subject">' + esc(m.subject) + '</div>' : '') +
+          inputRouteNote(m) +
           '<div class="fold-wrap ' + (isCollapsed ? "collapsed" : "") + '">' +
             '<div class="md-body">' + renderMarkdown(bodyStr) + '</div>' +
           '</div>' +
@@ -1039,7 +969,11 @@ function renderDialogueView(messages, bannerHTML, liveStreams) {
               (waiting ? '<span class="pill-badge">' + uiLabel("等待原会话") + '</span>' : '<span class="pill-badge ok"><span class="pulse-dot" style="margin-right:5px"></span>' + uiLabel("⚡ 实时流式生成中") + '</span>') +
               refChip +
             '</div>' +
-            '<div class="turn-meta-right"><span>' + esc(sNote) + '</span></div>' +
+            '<div class="turn-meta-right"><span>' + esc(sNote) + '</span>' +
+              (!waiting && ["codex", "claude-code", "opencode"].includes(ls.agent_id)
+                ? '<button type="button" class="btn sm danger" data-act="cancel-live-turn" data-val="' + esc(ls.agent_id) + '">' + uiLabel("中止本轮") + '</button>'
+                : '') +
+            '</div>' +
           '</div>' +
           (sBody
             ? '<div class="md-body">' + renderMarkdown(sBody) + '<span class="stream-cursor"></span></div>'
@@ -1077,8 +1011,9 @@ function renderProposalsView(detail) {
   var reviews = detail.reviews || [];
   var jobs = detail.jobs || [];
   var hasRunning = jobs.some(j=>["running","queued","awaiting_reply"].includes(j.status));
-  var pref = getMissionPref(m.mission_id);
-  var curDisp = pref.dispatchMode || "interactive";
+  var policy = getEffectivePolicy(detail);
+  var pref = {auto:policy.auto_advance,includeReview:policy.include_review};
+  var curDisp = policy.dispatch_mode || "interactive";
 
   var propCards = proposals.length ? proposals.map(function(p) {
     var a = actorOf(p.sender);
@@ -1213,7 +1148,7 @@ function getCharterDraft(detail) {
     if (ch && Array.isArray(ch.members)) {
       ch.members.forEach(function(x) { memberMap[x.agent] = x; });
     }
-    var requestedLead = m.lead || getMissionPref(mid).lead;
+    var requestedLead = m.lead || detail.policy?.preferred_lead || getMissionPref(mid).lead;
     var lead = ch ? ch.lead : (m.participants.includes(requestedLead) ? requestedLead : m.participants[0]);
     var members = (m.participants || []).map(function(id) {
       var a=agentsById[id] || {agent_id:id,default_role:actorOf(id).role};
@@ -1221,7 +1156,7 @@ function getCharterDraft(detail) {
       return {
         agent: a.agent_id,
         on: ch ? !!ex : true,
-        role: ex ? ex.role : null,
+        role: ex ? ex.role : (m.brief?.roles?.[id]||null),
         defaultRole: a.default_role || "",
         paths: ex ? (ex.allowed_write_paths || []).join("\n") : ""
       };
@@ -1372,18 +1307,44 @@ function renderAgentAutoSync(agent, busy, thread="") {
   let controls = integrationNote(agent,busy) + runtimeRow(agent.agent_id,"",thread);
   if(agent.agent_id==="antigravity" && agent.connected && overviewData.agy_model){
     const agy=overviewData.agy_model;
-    const {model,history,dispatch,catalog,catalog_note,trace}=agy;
-    const catIds=(catalog||[]).map(x=>x.raw_id||x.model).filter(Boolean);
-    const ids=[...new Set([model,...catIds,...history].filter(Boolean))];
-    const nameById={};
-    (catalog||[]).forEach(x=>{ if(x.raw_id) nameById[x.raw_id]=x.name||x.raw_id; });
-    const mismatchHTML=trace?.mismatch?'<span style="color:var(--warn)">'+esc(uiLabel("模型不一致提示")+' · '+(trace.mismatch_note||""))+'</span>':"";
+    const {model,dispatch,catalog,catalog_note,trace}=agy;
+    const current=(catalog||[]).find(x=>x.raw_id===model);
+    const variants=current?.effort_variants||[];
+    const detail=agy.catalog_status==="refreshing" ? uiLabel("正在读取 CLI 目录") :
+      agy.catalog_stale ? uiLabel("CLI 目录暂时离线，缓存仅供查阅") :
+      agy.dispatch_blocked ? uiLabel("CLI 默认模型暂不可核对，请刷新目录或关闭联动") :
+      agy.catalog_status==="profile_changed" ? uiLabel("CLI 账号、配置或模型目录已变化，请刷新后重新选择") :
+      agy.catalog_status==="sign_in" ? uiLabel("请先登录反重力 CLI，仍可按历史或完整 ID 派发") :
+      ["timeout","unavailable","empty","too_large"].includes(agy.catalog_status) ? uiLabel("CLI 目录不可用，请查看高级设置") :
+      agy.cli_linked ? uiLabel("联动 CLI 默认模型，桌面仅按次派发") : uiNotice(catalog_note||"");
+    const group=(source,title)=>{
+      const choices=(catalog||[]).filter(x=>x.source===source && x.raw_id);
+      if(!choices.length)return "";
+      return '<optgroup label="'+esc(title)+'">'+choices.map(x=>
+        '<option value="'+esc(x.raw_id)+'" '+(model===x.raw_id?'selected':'')+'>'+esc(x.name||x.raw_id)+'</option>'
+      ).join("")+'</optgroup>';
+    };
+    const mismatchHTML=trace?.mismatch?'<span style="color:var(--warn)">'+esc(uiLabel("模型不一致提示")+' · '+uiLabel("上轮请求与回报不同")+' · '+trace.requested+' → '+trace.actual)+'</span>':"";
     controls+='<div class="sync-row"><div class="setting-info"><strong>' + uiLabel("派发模型") + '</strong>'+
-      '<select class="modern-input" data-agy-model aria-label="' + uiLabel("反重力派发模型") + '">'+
-      '<option value="">' + uiLabel("宿主默认") + '</option>'+ids.map(id=>'<option value="'+esc(id)+'" '+(model===id?'selected':'')+'>'+esc(nameById[id]||id)+'</option>').join("")+
-      '<option value="*">' + uiLabel("输入其他模型 ID…") + '</option></select>'+
-      '<span>' + esc(uiNotice(catalog_note||"")) + (history[0]?(" · "+uiLabel("最近回读 · ")+esc(history[0])):"") + '</span>'+mismatchHTML+'</div>'+
-      '<button class="btn" data-act="agy-dispatch" '+(busy?"disabled":"")+'>' + uiLabel("主动派发 · ")+(dispatch?uiLabel("开"):uiLabel("关"))+'</button></div>';
+      '<select class="modern-input" data-agy-model '+(agy.dispatch_blocked?"disabled ":"")+'aria-label="' + uiLabel("反重力派发模型") + '">'+
+      '<option value="">' + uiLabel("宿主默认") + '</option>'+
+      group("agy_cli",uiLabel("CLI 返回的模型"))+
+      (agy.cli_linked?"":group("history_readback",uiLabel("历史使用，当前可用性未核实"))+
+      group("user_override",uiLabel("手动指定，当前可用性未核实"))+
+      '<option value="*">' + uiLabel("输入其他模型 ID…") + '</option>')+'</select>'+
+      (variants.length?'<label class="field-lbl">'+uiLabel("推理强度")+'<select class="modern-input" data-agy-effort>'+
+        variants.map(v=>'<option value="'+esc(v.raw_id)+'" '+(v.raw_id===model?'selected':'')+'>'+esc(v.effort)+'</option>').join("")+
+        '</select></label>':'')+
+      '<span>' + esc(detail) + '</span>'+mismatchHTML+
+      (trace?.actual?'<small data-agy-observed>'+uiLabel(agy.last_origin==="desktop"?"桌面会话最近执行":"Mesh 派发最近执行")+
+        ' · '+esc(trace.actual)+(trace.actual_effort?' · '+esc(trace.actual_effort):'')+'</small>':'')+
+      (agy.desktop_observations?.length?'<details data-agy-sources><summary>'+uiLabel("桌面回执与 CLI 目录")+'</summary>'+
+        '<small>'+uiLabel("仅列出本机已回报的模型，未回报的档位不推断。")+'</small>'+
+        agy.desktop_observations.map(row=>'<div style="overflow-wrap:anywhere">'+esc(row.raw_id)+' · '+
+          (row.effort?esc(row.effort)+' · ':'')+uiLabel(row.in_cli===true?"CLI 同名":row.in_cli===false?"CLI 暂无同名 ID":"CLI 待核对")+'</div>').join("")+'</details>':'')+
+      (agy.catalog_stale?'<details><summary>'+uiLabel("上次目录，仅供查阅")+'</summary><div class="mono">'+
+        (catalog||[]).filter(m=>m.source==="agy_cli_cached").map(m=>esc(m.raw_id)).join("<br>")+"</div></details>":"")+
+      (!dispatch?'<small>'+uiLabel("仅同步，可在高级设置开启派发")+'</small>':'')+'</div></div>';
   }
   if (!sync) return controls;
   var status = { on: uiLabel("已开启"), off: uiLabel("已暂停"), partial: uiLabel("部分开启") }[sync.state];
@@ -1527,7 +1488,8 @@ function renderNewMissionForm() {
   var validIds = ags.map(function(a) { return a.agent_id; });
   if (validIds.length) {
     nm.parts = nm.parts.filter(function(id) { return validIds.indexOf(id) >= 0; });
-    if (!nm.parts.length) nm.parts = validIds.slice();
+    if (!nm.parts.length && !nm.initialRoster) nm.parts = validIds.slice();
+    nm.initialRoster = true;
   } else {
     nm.parts = [];
   }
@@ -1579,7 +1541,7 @@ function renderNewMissionForm() {
   var leadPills = nm.parts.map(function(pid) {
     var a = actorOf(pid);
     return '<button class="fpill ' + (nm.lead === pid ? "on" : "") + '" data-act="set-nm-lead" data-val="' + esc(pid) + '">' +
-      '<span>' + esc(a.name) + (pid === "antigravity" ? uiLabel(" (推荐)") : "") + '</span>' +
+      '<span>' + esc(a.name) + '</span>' +
     '</button>';
   }).join("");
 
@@ -1631,7 +1593,7 @@ function renderNewMissionForm() {
           '<div style="display:grid;gap:8px;margin-top:8px">' + ags.filter(a=>nm.parts.includes(a.agent_id)).map(a=>runtimeRow(a.agent_id,a.display_name)).join("") + '</div>' +
         '</div>' +
         '<div class="field-box full"><span class="field-lbl">' + uiLabel("本次任务主导智能体 (Lead · 负责汇总拍板与章程主控)") + '</span><div class="filter-pills">' + leadPills + '</div></div>' +
-        renderWorkflowAndPresets(nm) +
+        renderWorkflowAndPresets(nm) + renderRoleDraft(nm) +
 
         '<div class="field-box full" style="margin-top:4px">' +
           '<span class="field-lbl">' + uiLabel("交叉互评审阅环节（可选项开关）") + '</span>' +
@@ -1871,10 +1833,27 @@ function renderSettingsDrawer() {
       var advUpdate = (h.connected && check && check.status === "ok" && ["dsh","codex","antigravity"].includes(h.agent_id))
         ? '<div><button class="micro-act" data-act="toggle-integration" data-target="' + esc(h.agent_id) + '" data-connect="1" ' + (busy ? "disabled" : "") + '>' + uiLabel("手动重新检查或更新插件") + '</button></div>'
         : "";
-      var advHTML = '<details class="adv-fold"><summary>' + uiLabel("高级设置与诊断") + '</summary><div class="adv-fold-body">' +
+      const agy=overviewData.agy_model;
+      var advHTML = '<details class="adv-fold" data-adapter-options="'+esc(h.agent_id)+'" '+(expandedAdapters.has(h.agent_id)?"open":"")+'><summary>' + uiLabel("高级设置与诊断") + '</summary><div class="adv-fold-body">' +
+        (h.agent_id==="codex"?sharedPicker():"")+
+        (h.agent_id==="antigravity" && h.connected && agy?
+          '<div><button type="button" class="btn sm" data-act="agy-dispatch" aria-pressed="'+String(!!agy.dispatch)+'" '+(busy?"disabled":"")+'>' + uiLabel("主动派发 · ")+(agy.dispatch?uiLabel("开"):uiLabel("关"))+'</button></div>'+
+          '<div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn sm" data-act="agy-catalog">'+uiLabel("刷新 CLI 目录")+'</button>'+
+          (agy.cli_linked || agy.cli_preference?.status==="ready"?'<button type="button" class="btn sm" data-act="agy-follow" aria-pressed="'+String(!!agy.cli_linked)+'">'+
+            (agy.cli_linked?uiLabel("关闭 CLI 联动"):uiLabel("联动 CLI 默认模型"))+'</button>':'')+'</div>'+
+          (agy.cli_preference?.status==="ready"?'<div>'+uiLabel("CLI 默认模型")+' · '+esc(agy.cli_preference.model||uiLabel("宿主默认"))+'</div>':"")+
+          (["invalid","unmatched"].includes(agy.cli_preference?.status)?'<div>'+uiLabel("CLI 未返回唯一对应的模型，请先刷新")+'</div>':"")+
+          '<div data-agy-evidence>'+uiLabel("桌面默认值未联动")+' · '+uiLabel("目录数量")+' '+
+            (agy.catalog||[]).filter(m=>m.source==="agy_cli").length+'</div>'+
+          (agy.last_reported_at?'<div class="mono">'+uiLabel("上轮请求")+' '+esc(agy.trace.requested||uiLabel("宿主默认"))+
+            ' → '+uiLabel("实际回报")+' '+esc(agy.trace.actual||uiLabel("未确认"))+' · '+esc(fmtTime(agy.last_reported_at))+'</div>':"")+
+          '<div class="mono">'+uiLabel("下轮派发")+' '+esc(agy.dispatch_blocked?uiLabel("未确认"):agy.model||uiLabel("宿主默认"))+'</div>':"")+
+
         '<div>' + uiLabel("探测路径 · ") + '<span class="mono">' + esc(h.detected_path || "—") + '</span></div>' +
         '<div>' + uiLabel("心跳状态 · ") + '<span class="mono">' + esc(hbText) + '</span></div>' +
         (check ? '<div><span data-plugin="' + esc(check.status) + '">' + esc(uiPluginNote(check.detail)) + '</span></div>' : '') +
+        (h.agent_id==="dsh" ? dshProfileNotes(check) : "") +
+        (h.agent_id==="antigravity" && agy?.catalog_fetched_at?'<div>'+uiLabel("CLI 目录获取时间 · ")+esc(fmtTime(agy.catalog_fetched_at))+'</div>':"")+
         (h.agent_id==="antigravity" && overviewData.agy_model?.model ? '<div>' + uiLabel("原始模型 ID · ") + '<span class="mono">' + esc(overviewData.agy_model.model) + '</span></div>' : '') +
         advUpdate +
       '</div></details>';
@@ -1885,7 +1864,7 @@ function renderSettingsDrawer() {
           '<div style="font-size:11px;color:var(--text-3)">' + badge + '</div></div>' +
         '</div>' +
         '<button class="ios-switch ' + (h.connected ? "on" : "") + '" ' + (busy ? "disabled" : "") + ' data-act="toggle-integration" data-target="' + esc(h.agent_id) + '" data-connect="' + (h.connected ? "0" : "1") + '"></button>' +
-      '</div>' + (h.agent_id==="codex"?sharedPicker():"") + renderAgentAutoSync(h, busy, h.agent_id==="codex"?sharedTarget:"") + advHTML + '</div>';
+      '</div>' + renderAgentAutoSync(h, busy, h.agent_id==="codex"?sharedTarget:"") + advHTML + '</div>';
     }).join("");
 
     var draft = ensureEnvDraft();
@@ -1946,7 +1925,7 @@ function renderSettingsDrawer() {
         '</div>' +
         '<div class="kv-list">' + harnessCards + '</div>' +
         envFieldsHTML +
-      '</div>' +
+      '</div>' + botPanel() +
       '<div>' +
         '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">' +
           '<span style="font-size:12px;font-weight:600;color:var(--text-2)">' + uiLabel("已入网智能体节点 (") + (overviewData.agents || []).length + ')</span>' +
@@ -2115,34 +2094,44 @@ function syncComposerBar() {
   if(!show){meshId("sendMsgBtn").disabled=sendingDirective;return;}
 
   const m=detail.mission, team=selectedTeam(m);
-  const active=(overviewData.agents||[]).map(a=>a.agent_id);
+  const isBot=!!detail.thread?.metadata?.ds_bot_chat;
+  const disconnected=isBot&&overviewData.bot_chat?.thread_id!==detail.thread.thread_id;
+  const active=isBot?["ds-bot"]:(overviewData.agents||[]).map(a=>a.agent_id);
   const list=m?team:active;
-  const closed=["resolved","cancelled"].includes(m?.status)||detail.thread?.status==="archived";
-  const sig=JSON.stringify([uiLanguage,active,list,m?.lead,closed,!!m]);
+  const closed=disconnected||["resolved","cancelled"].includes(m?.status)||detail.thread?.status==="archived";
+  const sig=JSON.stringify([uiLanguage,active,list,m?.lead,closed,!!m,isBot]);
   if(sig!==lastRecipientSig){
     const before=lastRecipientSig?sel.value:savedDrafts.get(key)?.to;
     const suggested=m?(m.lead||list[0]):(list[0]||"broadcast");
-    const missing=before && before!=="broadcast" && !list.includes(before);
+    const canSelect=!!m&&team.length>1;
+    const missing=before && before!=="broadcast" && !(canSelect&&before==="selected") && !list.includes(before);
     sel.innerHTML=(missing?'<option value="" disabled>' + uiLabel("请重新选择收件人") + '</option>':"")+
       list.map(id=>'<option value="'+esc(id)+'" '+(!active.includes(id)?'disabled':'')+'>@ '+
         esc(actorOf(id).name)+(!active.includes(id)?uiLabel(" · 未连接"):'')+'</option>').join("")+
-      (m?'<option value="broadcast">' + uiLabel("@ 本次编队 · ")+uiCount(team.length," 人逐一投递","individual delivery") + '</option>':
+      (canSelect?'<option value="selected">'+uiLabel("@ 指定成员 · 发送前勾选")+'</option>':"")+
+      (isBot?"":m?'<option value="broadcast">' + uiLabel("@ 本次编队 · ")+uiCount(team.length," 人逐一投递","individual delivery") + '</option>':
       '<option value="broadcast">' + uiLabel("@ 全员公告 · 不自动接单") + '</option>');
     sel.value=missing?"":before||suggested;
     lastRecipientSig=sig;
   }
   sel.disabled=closed;
   input.disabled=closed;
-  input.placeholder=closed?uiLabel("会话已结束或归档"):uiLabel("补充本轮要求，忙碌的自动监听端将在后续轮次接收。Enter 发送，Shift + Enter 换行");
+  input.placeholder=disconnected?uiLabel("请重新连接原 DS Bot 对话"):closed?uiLabel("会话已结束或归档"):uiLabel("补充本轮要求，忙碌的自动监听端将在后续轮次接收。Enter 发送，Shift + Enter 换行");
   meshId("sendMsgBtn").disabled=closed||sendingDirective;
-  dock.querySelector('[data-act="file-add"]').disabled=closed;
+  dock.querySelector('[data-act="file-add"]').disabled=closed||isBot;
+  meshId("quoteTaskBtn").classList.toggle("hidden",!m||closed);
+  sel.onchange=()=>syncComposerBar();
   meshId("meshChips").innerHTML=chips(key);
   syncRuntimeComposer();
   const crEl=meshId("composerReadiness");
   if(crEl){
     const targetId=sel.value;
-    const rInfo=(!closed && targetId && targetId!=="broadcast")?overviewData.readiness?.[targetId]:null;
-    if(rInfo && !rInfo.can_auto_accept){
+    const rInfo=(!isBot && !closed && targetId && targetId!=="broadcast")?overviewData.readiness?.[targetId]:null;
+    const held=(detail.held_members||[]).filter(a=>a===targetId||targetId==="broadcast");
+    if(held.length){
+      crEl.textContent=held.map(a=>actorOf(a).name).join(", ")+" · "+uiLabel("已暂停接单，补充指令将排队，可撤回");
+      crEl.hidden=false;
+    }else if(rInfo && !rInfo.can_auto_accept){
       crEl.textContent=uiLabel("派发前接单检查：")+actorOf(targetId).name+" · "+uiLabel(rInfo.label)+" — "+uiNotice(rInfo.reason);
       crEl.hidden=false;
     }else{
@@ -2296,8 +2285,7 @@ async function refresh(forceMain) {
         activeMissionDetail=next;
         S.threadId = activeMissionDetail.mission?.thread_id || S.threadId;
         if (S.missionTab === "claims") await fetchMissionEvidenceData(S.missionId);
-        if (S.missionTab === "diff") await fetchMissionWorktrees(S.missionId, true);
-        await autoAdvanceMissionIfNeeded(activeMissionDetail);
+        if (S.missionTab === "diff") await fetchMissionWorktrees(S.missionId, true, true);
       }
     } else if (S.mode === "thread" && S.threadId) {
       var tResp = await fetch("/api/thread/" + encodeURIComponent(S.threadId));
@@ -2305,18 +2293,6 @@ async function refresh(forceMain) {
         const next=await tResp.json();
         if(serial!==refreshSerial||S.mode!=="thread"||S.threadId!==next.thread?.thread_id)return;
         activeThreadDetail=next;
-      }
-    }
-
-    // Advance any other background auto-missions cleanly
-    for (var i = 0; i < (overviewData.missions || []).length; i++) {
-      var ms = overviewData.missions[i];
-      if(serial!==refreshSerial)return;
-      if (S.mode==="mission" && ms.mission_id === S.missionId) continue;
-      var mp = missionPrefs[ms.mission_id];
-      if (mp && mp.auto && ["proposing", "proposals_ready", "reviewing", "ready_to_approve"].indexOf(ms.status) >= 0) {
-        var bgResp = await fetch("/api/missions/" + encodeURIComponent(ms.mission_id));
-        if (bgResp.ok) await autoAdvanceMissionIfNeeded(await bgResp.json());
       }
     }
 
@@ -2346,13 +2322,15 @@ async function sendCommanderMessage() {
   sendingDirective=true;
   meshId("sendMsgBtn").disabled=true;
   try{
-    const res=await meshPost("/api/send",{thread_id:tid,recipient:rec,team,body:text,files});
+    const recipients=rec==="selected"?await chooseGuidanceRecipients(team,detail.held_members||[],key):undefined;
+    if(rec==="selected"&&(!recipients?.length||composerKey!==key||input.value!==draft))return;
+    const res=await meshPost("/api/send",{thread_id:tid,recipient:rec,recipients,team,body:text,files,reference:draftRefs.get(key)?.reference});
     forgetFiles(key);
     if(composerKey===key){
       if(input.value===draft)input.value="";
       drawFiles();
     } else if(savedDrafts.get(key)?.text===draft)savedDrafts.delete(key);
-    toast(rec==="broadcast"?detail.mission?uiLabel("已分别投递给 ")+uiCount(res.count," 名成员","team member"):uiLabel("已发布全员公告"):uiLabel("指令已加入 ")+actorOf(rec).name+uiLabel(" 的收件箱"));
+    toast(["broadcast","selected"].includes(rec)?detail.mission?uiLabel("已分别投递给 ")+uiCount(res.count," 名成员","team member"):uiLabel("已发布全员公告"):uiLabel("指令已加入 ")+actorOf(rec).name+uiLabel(" 的收件箱"));
     lastMainHash="";
     refresh(composerKey===key?"bottom":true);
   }catch(err){toast(err.message,true);}
@@ -2382,6 +2360,13 @@ document.addEventListener("input", function(e) {
     renderUI(true);
     var sIn = document.getElementById("chatSearchInput");
     if (sIn) { sIn.focus(); sIn.setSelectionRange(pos, pos); }
+  } else if (b === "nm-effort") {
+    const row=S.newMission.effortAdvice?.[el.dataset.member];
+    if(row && Object.hasOwn(row.stages, el.dataset.phase) && (!el.value||row.options.includes(el.value)))
+      row.stages[el.dataset.phase]=el.value;
+  } else if (b === "nm-role") {
+    const nm=S.newMission;
+    if(nm.roles&&nm.parts.includes(el.dataset.member))nm.roles[el.dataset.member]=el.value;
   } else if (b === "nm") {
     S.newMission[el.dataset.key] = el.value;
   } else if (b === "na") {
@@ -2402,6 +2387,8 @@ document.addEventListener("input", function(e) {
     collabCache.draftLedger.source_message_id = el.value;
   } else if (b === "ledger-sum") {
     collabCache.draftLedger.summary = el.value;
+  } else if (b === "wt-delivery-path" && activeMissionDetail?.mission) {
+    wtCache.deliveryPaths[activeMissionDetail.mission.mission_id] = el.value;
   } else if (b === "wt-test-cmd") {
     wtCache.testCmd = el.value;
   } else if (b === "diff-target" && activeMissionDetail?.mission) {
@@ -2460,6 +2447,12 @@ document.addEventListener("click", async function(e) {
       lastDrawerHash = "";
       renderUI(false);
       break;
+    case "bot-connect": botConnect();break;
+    case "bot-open": await botOpen(overviewData.bot_chat);break;
+    case "bot-drop":
+      try{await meshPost("/api/ds-bot/chat",{action:"disconnect"});lastDrawerHash="";await refresh(true);}
+      catch(err){toast(uiNotice(err.message),true);}
+      break;
     case "close-settings":
       S.settingsOpen = false;
       renderUI(false);
@@ -2469,6 +2462,7 @@ document.addEventListener("click", async function(e) {
       lastDrawerHash = "";
       renderUI(false);
       break;
+    case "member-dispatch": memberDispatchDialog(activeMissionDetail);break;
     case "withdraw-directive": {
       const detail=currentDialogue();
       if(!detail)return;
@@ -2594,6 +2588,12 @@ document.addEventListener("click", async function(e) {
       picker.type="file"; picker.multiple=true;
       picker.onchange=()=>addFiles(picker.files); picker.click(); break;
     }
+    case "file-vision":
+    case "file-inline":
+    case "quote-mission":
+    case "quote-message":
+    case "drop-ref":
+      await attachMaterial(act,val); break;
     case "file-remove": {
       if(sendingDirective||S.submitting||addingFiles)break;
       const f=draftFiles.get(fileKey()).splice(Number(val),1)[0];
@@ -2609,10 +2609,10 @@ document.addEventListener("click", async function(e) {
     case "toggle-mission-auto": {
       var polCur = activeMissionDetail?.mission?.mission_id === val ? getEffectivePolicy(activeMissionDetail) : { auto_advance: !!getMissionPref(val).auto };
       var nextAuto = !polCur.auto_advance;
-      setMissionPref(val, { auto: nextAuto });
       try {
         await meshPost("/api/missions/" + encodeURIComponent(val) + "/policy", { auto_advance: nextAuto, paused_reason: "" });
-      } catch (_) {}
+        setMissionPref(val, { auto: nextAuto });
+      } catch (err) { toast(uiNotice(err.message),true); break; }
       lastMainHash = "";
       await refresh(true);
       toast(nextAuto ? uiLabel("后台自动流转已开启（关闭页面后仍按安全边界推进，遇写权限自动暂停）") : uiLabel("后台自动流转已暂停"));
@@ -2621,8 +2621,10 @@ document.addEventListener("click", async function(e) {
     case "set-mission-disp":
       if (activeMissionDetail?.mission) {
         var dmMid = activeMissionDetail.mission.mission_id;
-        setMissionPref(dmMid, { dispatchMode: val });
-        try { await meshPost("/api/missions/" + encodeURIComponent(dmMid) + "/policy", { dispatch_mode: val }); } catch (_) {}
+        try {
+          await meshPost("/api/missions/" + encodeURIComponent(dmMid) + "/policy", { dispatch_mode: val });
+          setMissionPref(dmMid, { dispatchMode: val });
+        } catch (err) { toast(uiNotice(err.message),true); break; }
         lastMainHash = "";
         await refresh(true);
       }
@@ -2667,6 +2669,7 @@ document.addEventListener("click", async function(e) {
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
       break;
     }
+    case "cancel-live-turn": await cancelLiveTurn(val, btn); break;
     case "mission-retry-handoff":
     case "mission-skip":
     case "mission-replace":
@@ -2698,11 +2701,11 @@ document.addEventListener("click", async function(e) {
     }
     case "retry-job": {
       if (!activeMissionDetail?.mission || !confirm(uiLabel("请先确认原客户端已停止处理。仅重试此成员？"))) break;
-      var retry = await fetch("/api/missions/" + encodeURIComponent(activeMissionDetail.mission.mission_id) + "/retry", {
-        method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({job_id:val})
-      });
-      if (!retry.ok) toast((await retry.json()).error || uiLabel("重试失败"), true);
-      else toast(uiLabel("已重新派单"));
+      try {
+        await meshPost("/api/missions/" + encodeURIComponent(activeMissionDetail.mission.mission_id) + "/retry",
+                       {job_id:val,confirm_ambiguous:true});
+        toast(uiLabel("已重新派单"));
+      } catch(e) { toast(uiNotice(e.message)||uiLabel("重试失败"), true); }
       await refresh(true);
       break;
     }
@@ -2711,12 +2714,12 @@ document.addEventListener("click", async function(e) {
       const m=activeMissionDetail?.mission;
       const review=act==="trigger-review";
       if(!m || m.mission_id!==S.missionId || m.status!==(review?"proposals_ready":"draft"))break;
-      const pref=getMissionPref(m.mission_id);
-      if(review && pref.auto)break;
+      const pref=getEffectivePolicy(activeMissionDetail);
+      if(review && pref.auto_advance)break;
       btn.disabled=true;
       try {
         await meshPost("/api/missions/"+encodeURIComponent(m.mission_id)+(review?"/review":"/propose"),
-          {dispatch_mode:pref.dispatchMode||"interactive"});
+          {dispatch_mode:pref.dispatch_mode||"interactive"});
         toast(review?uiLabel("已启动交叉互评"):uiLabel("已发起方案征集"));
       } catch(e) {
         toast(uiLabel("请求未获确认，请核对当前进度。")+uiNotice(e.message),true);
@@ -2760,9 +2763,15 @@ document.addEventListener("click", async function(e) {
       try {
         const result=await meshPost("/api/missions/"+encodeURIComponent(mid3)+"/approve",
           {lead:d3.lead, members:mems, notes:d3.notes.trim()});
-        toast(result.charter_message?uiLabel("任务章程已正式签发并投递给主责"):uiLabel("章程未发生变化，已保留原派单"));
+        const isolated=result.mission?.charter?.isolation_mode==="git_worktree";
+        if (isolated) toast(uiLabel("请为可写成员创建工作树，再确认派发"));
+        else if(result.mission?.charter?.fallback_writer)toast(uiLabel("仅以下成员获写入授权") + " · " + result.mission.charter.fallback_writer);
+        else toast(result.charter_message?uiLabel("任务章程已正式签发并投递给主责"):uiLabel("章程未发生变化，已保留原派单"));
         delete S.charterDraftByMission[mid3];
-        if(S.missionId===mid3 && S.mode==="mission") S.missionTab="dialogue";
+        if(S.missionId===mid3 && S.mode==="mission") {
+          S.missionTab=isolated?"diff":"dialogue";
+          if(isolated) await fetchMissionWorktrees(mid3,true);
+        }
       } catch(e) {
         toast(uiLabel("签发未获确认，请先核对原派单。")+uiNotice(e.message),true);
       } finally {
@@ -2817,7 +2826,8 @@ document.addEventListener("click", async function(e) {
       break;
     case "toggle-nm-part": {
       var idx = S.newMission.parts.indexOf(val);
-      if (idx < 0) S.newMission.parts.push(val);
+      if(S.newMission.workflowMode==="single")S.newMission.parts=[val];
+      else if (idx < 0) S.newMission.parts.push(val);
       else if (S.newMission.parts.length > 1) S.newMission.parts.splice(idx, 1);
       if (S.newMission.parts.indexOf(S.newMission.lead) < 0) S.newMission.lead = S.newMission.parts[0];
       lastMainHash = "";
@@ -2858,8 +2868,8 @@ document.addEventListener("click", async function(e) {
         const chosenLead = nm.parts.includes(nm.lead)?nm.lead:nm.parts[0];
         const md=await meshPost("/api/missions",{
           title:nm.title.trim(),participants:nm.parts,files:filePayload("new"),
-          brief:{goal:nm.goal.trim(),scope:nm.scope.trim(),workdir:(nm.workdir||"").trim(),
-                 mounts:draftMounts(),acceptance:nm.accept.trim(),max_reply_chars:nm.limit?Number(nm.limit):null,
+          brief:{goal:nm.goal.trim(),scope:nm.scope.trim(),roles:suggestedRoles(nm),workdir:(nm.workdir||"").trim(),
+                 stage_advice:stageAdvice(nm),mounts:draftMounts(),acceptance:nm.accept.trim(),max_reply_chars:nm.limit?Number(nm.limit):null,
                  candidate_write_paths:nm.paths.trim()},
           policy:{workflow_mode:wfMode,preset:nm.preset||"",auto_advance:!nm.manual,
                   include_review:!!nm.includeReview,anonymous_review:!!nm.anonymousReview,
@@ -2921,6 +2931,21 @@ document.addEventListener("click", async function(e) {
       toast(uiLabel("节点 ") + agd.agent.display_name + uiLabel(" 已注册入网"));
       lastMainHash = "";
       await refresh(true);
+      break;
+    }
+    case "agy-catalog":
+    case "agy-follow": {
+      const cur=overviewData.agy_model;
+      try{
+        if(act==="agy-follow"){
+          if(!cur.cli_linked && !confirm(uiLabel("跟随反重力 CLI 的默认模型？之后在此选模型也会改写 CLI 的默认选择。桌面默认值保持不变。")))break;
+          await meshPost("/api/agy-model",{previous:cur.model,linked:!!cur.cli_linked,follow_cli:!cur.cli_linked,catalog_revision:cur.catalog_revision});
+        }else{
+          const result=await meshPost("/api/agy-catalog",{});
+          toast(result.catalog_status==="not_installed"?uiLabel("未找到独立的反重力 CLI"):result.catalog_status==="ok"?uiLabel("已刷新 CLI 目录"):uiLabel("CLI 目录不可用，请查看高级设置"));
+        }
+        await refresh(true);
+      }catch(e){toast(e.message,true);await refresh(true);}
       break;
     }
     case "agy-dispatch": {
@@ -3017,7 +3042,13 @@ document.addEventListener("click", async function(e) {
           body: JSON.stringify({ target: tgt, connect: conn })
         });
         var idata = await ir.json();
-        if (!ir.ok) toast(idata.error || uiLabel("环境挂载操作失败"), true);
+        const preserved = Object.entries(idata.result || {}).filter(([,v])=>v?.skill_warning)
+          .map(([id,v])=>id+" · "+uiNotice(v.skill_warning));
+        if (preserved.length) {
+          const summary = ir.ok ? idata.message : (idata.error || uiLabel("环境挂载操作失败"));
+          toast([uiNotice(summary), ...preserved].join(" · "), !ir.ok, 7500);
+        }
+        else if (!ir.ok) toast(idata.error || uiLabel("环境挂载操作失败"), true);
         else if (idata.message) toast(idata.message);
         else toast((tgt === "all" ? uiLabel("全部已探测智能体") : tgt) + (conn ? uiLabel(" 已成功一键挂载") : uiLabel(" 已安全解除挂载")));
       } catch (err) {
@@ -3085,11 +3116,12 @@ HTML_PAGE = HTML_PAGE.replace("__MESH_UI_STYLES__", UI_STYLES, 1).replace(
 )
 
 def agy_model_status():
-    return agy_model_status_v2(state_dir=STATE_DIR)
+    return agy_model_status_v2(state_dir=STATE_DIR, background=True)
 
 
 def diagnostic_snapshot(bus):
     """Export only fixed labels, numeric counts and runtime versions."""
+    from mesh_recovery import write_failure_summary
     import platform
     import sqlite3
     import sys
@@ -3112,6 +3144,7 @@ def diagnostic_snapshot(bus):
         "jobs": {k: counts.get(k, 0) for k in ("queued","running","awaiting_reply","completed","failed","retried")},
         "expired_claims": expired, "winerror5_jobs": denied, "winerror5_status_events": denied_events,
         "error_categories": error_categories,
+        "codex_write_failures": write_failure_summary(bus),
     }
 
 
@@ -3157,7 +3190,7 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             elif agent_id == "antigravity":
                 state = "on" if enabled else "off"
                 detail = "同步已绑定会话的回复"
-            elif agent_id == "claude-code" and agent.get("transport") == "cli_stream" and self.cli_worker:
+            elif agent_id in ("claude-code", "opencode") and agent.get("transport") == "cli_stream" and self.cli_worker:
                 enabled = enabled and self.cli_worker.enabled
                 state = "on" if enabled else "off"
                 detail = "通过 CLI 自动接单和回传（只读）"
@@ -3240,7 +3273,7 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
             raise ValueError("Expected application/json")
         length = int(self.headers.get("Content-Length", "0"))
-        upload = urlparse(self.path).path in ("/api/zip-preview", "/api/send", "/api/missions")
+        upload = urlparse(self.path).path in ("/api/zip-preview", "/api/text-preview", "/api/send", "/api/missions")
         if not 0 < length <= (18 * 1024**2 if upload else 1_048_576):
             raise ValueError("Invalid request size")
         payload = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -3259,9 +3292,25 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         direct_msgs = self.bus.fetch_inbox(ag, unread_only=True, mark_read=False, limit=25, direct_only=True) if enabled else []
         peer_sessions = {}
         for m in direct_msgs:
+            if m.get("allowed_write_paths") and ag == "dsh":
+                mission = self.bus.get_mission_by_thread(m["thread_id"])
+                if (mission or {}).get("charter", {}) and mission["charter"].get("isolation_mode") == "git_worktree":
+                    try:
+                        if self.headers.get("X-Mesh-Worktree") != "1":
+                            raise ValueError("请更新 DSH 工作树插件并重启宿主")
+                        m["worktree_assignment"] = resolve_worktree_assignment(self.bus, mission, ag, m)
+                    except ValueError as exc:
+                        # One stale checkout must not prevent unrelated threads
+                        # from reaching DSH, or fall back to its default folder.
+                        claim = self.bus.claim_delivery(ag, m["message_id"])
+                        if claim:
+                            self.bus.fail_delivery(ag, m["message_id"], claim, str(exc))
+                        m["_skip_delivery"] = True
+                        continue
             ps = self.bus.get_peer_session(m["thread_id"], ag)
             if ps:
                 peer_sessions[m["thread_id"]] = ps
+        direct_msgs = [m for m in direct_msgs if not m.get("_skip_delivery")]
         bindings = {}
         with self.bus._connect() as conn:
             for row in conn.execute("SELECT native_session_id, thread_id FROM peer_sessions WHERE harness = ?", (ag,)):
@@ -3309,6 +3358,18 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         if not isinstance(native_id, str) or not re.fullmatch(r"[\w-]{1,128}", native_id, re.ASCII):
             raise ValueError("Invalid native session ID")
         current = self.bus.get_peer_session(payload["thread_id"], agent_id)
+        if agent_id == "dsh" and msg.get("allowed_write_paths"):
+            mission = self.bus.get_mission_by_thread(payload["thread_id"])
+            assignment = resolve_worktree_assignment(self.bus, mission, agent_id, msg)
+            if assignment:
+                if (payload.get("worktree_id") != assignment["worktree_id"] or
+                        Path(payload.get("verified_cwd") or ".").resolve() != Path(assignment["cwd"])):
+                    raise ValueError("DSH 未确认隔离工作目录")
+                if current and current["native_session_id"] == native_id and current["workdir"] != assignment["cwd"]:
+                    raise ValueError("DSH 原会话仍绑定其他目录")
+                self.bus.set_peer_session(payload["thread_id"], agent_id, native_id, assignment["cwd"])
+                self._send_json({"ok": True})
+                return
         if current:
             if current["native_session_id"] != native_id:
                 raise ValueError("Existing native session binding cannot be replaced implicitly")
@@ -3384,10 +3445,11 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         )
         if in_reply_to:
             self.bus.finish_http_delivery(ag, in_reply_to)
-        if payload.get("actual_model"):
+        if in_reply_to and not payload.get("failed") and (payload.get("actual_model") or ag == "dsh"):
             self.bus.record_model_trace(
                 ag,
                 thread_id=tid,
+                message_id=in_reply_to, source="session_selection" if ag == "dsh" else "host_reply",
                 actual_model=str(payload.get("actual_model") or ""),
                 actual_effort=str(payload.get("actual_effort") or ""),
             )
@@ -3468,6 +3530,9 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     "discovered_agents": discovered,
                     "agy_model": agy_model_status(),
                     "model_hosts": mesh_native.live_hosts(),
+                    "image_adapters": list(mesh_inputs.IMAGE_ADAPTERS),
+                    "bot_chat": mesh_dsbot.view(),
+                    "bot_port": mesh_dsbot.endpoint_hint(cfg),
                     "plugin_checks": checks,
                     "readiness": readiness_map,
                     "agent_auto_sync": sync_states,
@@ -3605,7 +3670,8 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             qs = parse_qs(parsed.query)
             inc_diff = qs.get("diff", ["0"])[0] == "1"
             try:
-                self._send_json(list_mission_worktrees(self.bus, mid, include_diff=inc_diff))
+                self._send_json(list_mission_worktrees(self.bus, mid, include_diff=inc_diff,
+                                                       check_main=qs.get("check_main") == ["1"]))
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=404)
             return
@@ -3664,6 +3730,12 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if path == "/api/ds-bot/chat":
+                if not self.cli_worker or not self.cli_worker.enabled:
+                    if payload.get("action") == "connect":
+                        raise ValueError("请先启用本机自动监听")
+                self._send_json(mesh_dsbot.manage(self.bus,payload))
+                return
             if path == "/api/agents":
                 ag = self.bus.register_agent(
                     agent_id=payload.get("agent_id", ""),
@@ -3680,24 +3752,27 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
+            if path == "/api/reference/preview":
+                self._send_json(mesh_directives.reference_preview(self.bus, payload))
+                return
+            if path == "/api/text-preview":
+                self._send_json(mesh_inputs.preview_text(payload))
+                return
             if path == "/api/zip-preview":
                 self._send_json({"names": mesh_inputs.zip_index(mesh_inputs.decode(payload))})
                 return
             if path == "/api/codex/shared-sessions":
                 self._send_json(mesh_native.shared_codex())
                 return
+            if path == "/api/agy-catalog":
+                self._send_json(agy_model_status_v2(state_dir=STATE_DIR, force_catalog=True))
+                return
             if path == "/api/agy-model":
-                model = agy_model_id(payload.get("model"))
-                if payload.get("previous") != agy_model_status()["model"]:
-                    raise ValueError("派发模型已变化，请刷新")
-                save_overrides({"agy_dispatch_model":model})
-                self.bus.record_model_trace(
-                    "antigravity",
-                    requested_model=model,
-                    next_pending_model=model,
-                    verification="dispatch_only",
-                )
-                self._send_json(agy_model_status())
+                state = save_agy_selection(payload)
+                model = state["model"]
+                self.bus.record_model_trace("antigravity", requested_model=model,
+                                            next_pending_model=model, verification="dispatch_only")
+                self._send_json(state)
                 return
             if path == "/api/agy-dispatch":
                 if type(payload.get("enabled")) is not bool:
@@ -3711,7 +3786,20 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 agent = payload["agent"]
                 thread = payload.get("thread")
                 change = payload.get("change")
-                res = mesh_native.sync(self.bus, agent, thread, change)
+                if not isinstance(agent, str) or (thread is not None and not isinstance(thread, str)):
+                    raise ValueError("无效的客户端或会话")
+                if change is not None and (not isinstance(change, dict) or not change):
+                    raise ValueError("模型选择格式错误")
+                if not thread:
+                    remember_default(self.bus, agent, None)
+                try:
+                    res = mesh_native.sync(self.bus, agent, thread, change)
+                except mesh_native.ModelUnavailable as exc:
+                    if change is not None:
+                        raise
+                    self._send_json({"ok": True, "available": False, "reason": str(exc), "models": [],
+                                     "current": None, "last_turn": self.bus.latest_model_turn(agent, thread or "")})
+                    return
                 scope_tid = thread or ""
                 if change:
                     cur = res.get("current") or {}
@@ -3726,11 +3814,14 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     )
                 else:
                     stored_trace = self.bus.get_model_trace(agent, scope_tid)
-                self._send_json(
-                    enrich_native_model_result(
-                        agent, thread, res, written=bool(change), stored_trace=stored_trace
-                    )
+                view = enrich_native_model_result(
+                    agent, thread, res, written=bool(change), stored_trace=stored_trace
                 )
+                view["last_turn"] = self.bus.latest_model_turn(agent, scope_tid)
+                view["available"] = True
+                if not thread:
+                    remember_default(self.bus, agent, view)
+                self._send_json(view)
                 return
             if path.startswith("/api/missions/") and path.endswith("/verify-delivery"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/verify-delivery", 1)[0].strip("/")
@@ -3741,17 +3832,13 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 mounts = (m.get("brief") or {}).get("mounts") or []
                 if not mounts:
                     raise ValueError("任务未挂载目录，无法执行目录实写核验")
-                mount_paths = {str(Path(item["path"]).resolve()).lower(): str(Path(item["path"]).resolve()) for item in mounts if item.get("path")}
+                mount_paths = {str(Path(item["path"]).resolve()) for item in mounts
+                               if item.get("mode") == "RO" and item.get("path")}
                 req_ro = payload.get("ro_roots")
-                if req_ro is None:
-                    ro_roots = [str(Path(item["path"]).resolve()) for item in mounts if item.get("mode") == "RO"]
-                else:
-                    ro_roots = []
-                    for item in req_ro:
-                        norm = str(Path(item).resolve())
-                        if norm.lower() not in mount_paths:
-                            raise ValueError("只读核验目录必须属于本任务已挂载的目录范围")
-                        ro_roots.append(norm)
+                if req_ro is not None and (not isinstance(req_ro, list) or
+                        {str(Path(item).resolve()) for item in req_ro} != mount_paths):
+                    raise ValueError("实写核验必须覆盖本任务全部只读挂载目录")
+                ro_roots = sorted(mount_paths)
                 charter = m.get("charter") or {}
                 all_grants = []
                 for mem in charter.get("members") or []:
@@ -3765,9 +3852,6 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 if server_baseline:
                     effective_ro_snap = {k: {fk: tuple(fv) for fk, fv in v.items()} for k, v in server_baseline.items()}
                     baseline_source = "server_charter_snapshot"
-                elif payload.get("ro_snapshots"):
-                    effective_ro_snap = payload.get("ro_snapshots")
-                    baseline_source = "caller_supplied"
                 else:
                     effective_ro_snap = None
                     baseline_source = "none"
@@ -3780,6 +3864,16 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 )
                 result["ro_baseline_source"] = baseline_source
                 self._send_json(result)
+                return
+            if path == "/api/team/suggest":
+                cfg = get_config()
+                discovered = discover_all_agents(cfg)
+                ready = evaluate_all_readiness(self.bus,cfg=cfg,discovered=discovered,
+                    sync_states=self._agent_sync_states(discovered,cfg),
+                    dispatch_mode="headless" if payload.get("dispatch")=="headless" else "interactive")
+                if "antigravity" in (payload.get("participants") or []):
+                    remember_default(self.bus, "antigravity", agy_model_status())
+                self._send_json(suggest_team(payload,ready,defaults=recent_defaults(self.bus)))
                 return
             if path == "/api/workspace/validate":
                 self._send_json({"mounts": normalize_mounts(payload.get("mounts"))})
@@ -3807,17 +3901,17 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                         brief=brief,
                         participants=participants,
                     )
-                pol_in = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
-                pol = self.bus.save_mission_policy(
-                    m["mission_id"],
-                    workflow_mode=pol_in.get("workflow_mode"),
-                    preset=pol_in.get("preset"),
-                    auto_advance=pol_in.get("auto_advance") if "auto_advance" in pol_in else None,
-                    include_review=pol_in.get("include_review") if "include_review" in pol_in else None,
-                    anonymous_review=pol_in.get("anonymous_review") if "anonymous_review" in pol_in else None,
-                    preferred_lead=pol_in.get("preferred_lead"),
-                    dispatch_mode=pol_in.get("dispatch_mode"),
-                )
+                    pol_in = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
+                    pol = self.bus.save_mission_policy(
+                        m["mission_id"],
+                        workflow_mode=pol_in.get("workflow_mode"),
+                        preset=pol_in.get("preset"),
+                        auto_advance=pol_in.get("auto_advance") if "auto_advance" in pol_in else None,
+                        include_review=pol_in.get("include_review") if "include_review" in pol_in else None,
+                        anonymous_review=pol_in.get("anonymous_review") if "anonymous_review" in pol_in else None,
+                        preferred_lead=pol_in.get("preferred_lead"),
+                        dispatch_mode=pol_in.get("dispatch_mode"),
+                    )
                 self._send_json({"ok": True, "mission": m, "policy": pol})
                 return
 
@@ -3846,6 +3940,8 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     summary=str(payload.get("summary") or ""),
                     author="user",
                     source_message_id=payload.get("source_message_id") or None,
+                    claim_pair=payload.get("claim_pair"),
+                    verification_method=payload.get("verification_method",""),
                 )
                 self._send_json({"ok": True, "entry": entry})
                 return
@@ -3876,6 +3972,7 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     rationale=payload.get("rationale"),
                     verification_method=payload.get("verification_method"),
                     reviewed_by="user",
+                    expected_updated_at=payload.get("expected_updated_at"),
                 )
                 self._send_json({"ok": True, "claim": claim})
                 return
@@ -3899,11 +3996,16 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
-            if re.fullmatch(r"/api/missions/[^/]+/worktrees/[^/]+/(adopt|rollback|discard)", path):
+            if re.fullmatch(r"/api/missions/[^/]+/worktrees/[^/]+/(adopt|rollback|discard|dispatch)", path):
                 parts_p = path.strip("/").split("/")
                 mid, ag_id, wt_act = parts_p[2], parts_p[4], parts_p[5]
-                if wt_act == "adopt":
-                    self._send_json(adopt_worktree(self.bus, mid, ag_id, actor="user"))
+                if wt_act == "dispatch":
+                    self._send_json(dispatch_member_worktree(
+                        self.bus, mid, ag_id, actor="user", worktree_id=str(payload.get("worktree_id") or ""),
+                        previous_message_id=str(payload.get("previous_message_id") or "")))
+                elif wt_act == "adopt":
+                    self._send_json(adopt_worktree(self.bus, mid, ag_id, actor="user",
+                                                  preview_id=str(payload.get("preview_id") or "")))
                 elif wt_act == "rollback":
                     self._send_json(rollback_worktree(self.bus, mid, ag_id, actor="user"))
                 else:
@@ -3916,7 +4018,7 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/missions/") and path.endswith("/cleanup-attachments"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/cleanup-attachments", 1)[0].strip("/")
-                self._send_json(mesh_inputs.cleanup_mission_attachments(self.bus, mid))
+                self._send_json(mesh_inputs.cleanup_mission_attachments(self.bus, mid, payload.get("keep_days",0)))
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/request-acceptance"):
@@ -3940,10 +4042,17 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "acceptance_requested": True, "human_action_required": True, "message": msg})
                 return
 
+            if path.startswith("/api/missions/") and path.endswith("/member-dispatch"):
+                self._send_json(mesh_directives.member_dispatch(self.bus,path.split("/")[3],payload))
+                return
             if path.startswith("/api/missions/") and path.endswith("/control"):
                 mid = path.split("/api/missions/",1)[1].rsplit("/control",1)[0]
                 result = mission_control(self.bus,mid,payload.get("action"),payload.get("job_id"),
-                                         payload.get("replacement"),payload.get("receipt"))
+                                         payload.get("replacement"),payload.get("receipt"),
+                                         queue_if_sync_only=payload.get("queue_if_sync_only") is True)
+                if result.get("queue_confirmation"):
+                    self._send_json(result, status=409)
+                    return
                 if payload.get("action") == "resolve" and get_config()["codex_open_completed"]:
                     session = self.bus.get_peer_session(result["mission"]["thread_id"], "codex")
                     if session and "codex" in mesh_directives.recipients(result["mission"]):
@@ -3955,41 +4064,45 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/missions/") and path.endswith("/retry"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/retry", 1)[0]
-                self._send_json(
-                    retry_job(
-                        self.bus,
-                        mid,
-                        payload.get("job_id"),
-                        confirm_ambiguous=bool(payload.get("confirm_ambiguous", True)),
-                    )
-                )
+                result = retry_job(self.bus, mid, payload.get("job_id"),
+                                   confirm_ambiguous=payload.get("confirm_ambiguous") is True,
+                                   queue_if_sync_only=payload.get("queue_if_sync_only") is True)
+                self._send_json(result, status=409 if result.get("queue_confirmation") else 200)
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/propose"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/propose", 1)[0]
-                self._send_json(start_proposals(self.bus, mid, dispatch_mode=payload.get("dispatch_mode", "interactive")))
+                result = start_proposals(self.bus, mid, dispatch_mode=payload.get("dispatch_mode", "interactive"),
+                                        queue_if_sync_only=payload.get("queue_if_sync_only") is True)
+                self._send_json(result, status=409 if result.get("queue_confirmation") else 200)
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/review"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/review", 1)[0]
-                self._send_json(start_peer_reviews(self.bus, mid, dispatch_mode=payload.get("dispatch_mode", "interactive")))
+                result = start_peer_reviews(self.bus, mid, dispatch_mode=payload.get("dispatch_mode", "interactive"),
+                                        queue_if_sync_only=payload.get("queue_if_sync_only") is True)
+                self._send_json(result, status=409 if result.get("queue_confirmation") else 200)
                 return
 
             if path.startswith("/api/missions/") and path.endswith("/approve"):
                 mid = path.split("/api/missions/", 1)[1].rsplit("/approve", 1)[0]
-                self._send_json(
-                    approve_charter(
-                        self.bus, mid,
-                        lead=payload.get("lead", ""),
-                        members=payload.get("members") or [],
-                        notes=payload.get("notes", ""),
-                    )
+                result = approve_charter(
+                    self.bus, mid, lead=payload.get("lead", ""),
+                    members=payload.get("members") or [], notes=payload.get("notes", ""),
+                    queue_if_sync_only=payload.get("queue_if_sync_only") is True,
                 )
+                self._send_json(result, status=409 if result.get("queue_confirmation") else 200)
                 return
 
             if path == "/api/threads/archive-tests":
                 cnt = self.bus.archive_non_mission_threads()
                 self._send_json({"ok": True, "archived_count": cnt})
+                return
+
+            if path.startswith("/api/thread/") and path.endswith("/cancel-turn"):
+                tid = path.split("/api/thread/", 1)[1].rsplit("/cancel-turn", 1)[0].strip("/")
+                res, code = mesh_directives.cancel_active_turn(self.bus, tid, payload.get("agent_id"), self.codex_worker, self.cli_worker)
+                self._send_json(res, status=code)
                 return
 
             if path.startswith("/api/thread/") and path.endswith("/archive"):
@@ -3999,6 +4112,12 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/send":
+                tid = payload.get("thread_id")
+                if tid and self.bus.is_bot_chat(tid):
+                    if (mesh_dsbot.view() or {}).get("thread_id") != tid:
+                        raise ValueError("请重新连接原 DS Bot 对话")
+                    if payload.get("files"):
+                        raise ValueError("DS Bot 专用对话目前支持文字，请移除附件")
                 self._send_json(mesh_directives.send(self.bus, payload))
                 return
 
@@ -4035,7 +4154,7 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                         if blocks and all("disabled: true" in block for _, _, block, _ in blocks):
                             _set_cordis_plugin_enabled(agent_id, True, cfg)
                     save_agent_auto_sync(agent_id, enabled)
-                    if enabled and agent_id == "claude-code" and self.cli_worker and not self.cli_worker.enabled:
+                    if enabled and agent_id in ("claude-code", "opencode") and self.cli_worker and not self.cli_worker.enabled:
                         self.cli_worker.set_enabled(True)
                     if not enabled:
                         self.bus.touch_presence(agent_id, status="idle", note="auto-sync-paused")

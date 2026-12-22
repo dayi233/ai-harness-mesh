@@ -1,5 +1,6 @@
 """Exercise both archives using isolated homes and real subprocesses, without model calls."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +58,45 @@ def check_git_inventory(directory, files, scratch):
     print(f"PASS temporary Git index matches all {len(files)} source files",flush=True)
 
 
+def check_sidebar(launcher, directory, home, env):
+    """The same launcher the host uses must work without a usable HTTPS context."""
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, body, self.headers["x-antigravity-csrf-token"] == "fixture",
+                          self.headers["Connect-Protocol-Version"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"conversations":[]}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        isolated = dict(env, ANTIGRAVITY_CSRF_TOKEN="fixture", ANTIGRAVITY_SIDECAR_WEB_PORT="",
+                        HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="", SSL_CERT_FILE=str(home/"missing.pem"),
+                        ANTIGRAVITY_LS_ADDRESS=f"127.0.0.1:{server.server_port}")
+        try:
+            for expected in (0, 1):
+                if expected:
+                    isolated["ANTIGRAVITY_LS_ADDRESS"] = "example.invalid:443"
+                result = subprocess.run([*launcher, "--agy-sidebar", "--test-list"], cwd=directory,
+                                        env=isolated, timeout=45, capture_output=True, stdin=subprocess.DEVNULL,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if result.returncode != expected or Path(env["AI_BRIDGE_DB"]).exists():
+                    raise RuntimeError("Sidebar probe failed or modified the test bus")
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    if calls != [("/product.v1.ConversationService/ListConversations", {"pageSize": 3}, True, "1")]:
+        raise RuntimeError("Unexpected conversation service traffic")
+    print(f"PASS {directory.name}  Antigravity local HTTP and startup error handling", flush=True)
+
+
 def run_checks(directory, home, version, packaged):
     home.mkdir()
     state = home / "mesh-state"
@@ -73,6 +115,7 @@ def run_checks(directory, home, version, packaged):
                HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home/"local"),
                APPDATA=str(home/"roaming"), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
     launcher = [str(directory / EXE)] if packaged else [sys.executable, str(directory / "app_launcher.py")]
+    check_sidebar(launcher, directory, home, env)
 
     def invoke(*args):
         res = subprocess.run([*launcher, *args], cwd=directory, env=env, timeout=60,
@@ -89,6 +132,20 @@ def run_checks(directory, home, version, packaged):
                     detail = "no structured diagnostics"
             raise RuntimeError(f"{directory.name} {' '.join(args)} exited with {res.returncode}, {detail}")
 
+    if packaged:
+        from document_samples import sample_docx, sample_pdf
+        documents = [("docx", "1", sample_docx(), "UART-OK")]
+        if importlib.util.find_spec("pypdf"):
+            documents.append(("pdf", "2", sample_pdf(), "[p. 2]\nSecond sample"))
+        else:
+            print("SKIP generating sample PDF (install the documents extra)", flush=True)
+        for kind, pages, payload, expected in documents:
+            preview = subprocess.run([*launcher, "--document-preview", kind, pages],
+                                     input=payload, capture_output=True, cwd=directory, env=env,
+                                     timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if preview.returncode or preview.stdout.decode("utf-8").strip() != expected:
+                raise RuntimeError(f"Packaged {kind} preview failed (exit {preview.returncode})")
+            print(f"PASS packaged {kind} text selection", flush=True)
     invoke("--cli", "--db", str(db), "status")
     if not db.is_file():
         raise RuntimeError("CLI failed to create the isolated bus")

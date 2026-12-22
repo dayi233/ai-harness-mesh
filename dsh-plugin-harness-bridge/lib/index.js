@@ -80,7 +80,7 @@ export function apply(ctx, rawConfig = {}) {
   async function apiJson(endpoint, method = "GET", bodyObj = undefined) {
     const opts = {
       method,
-      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${agentToken}` },
+      headers: { "Content-Type": "application/json", "X-Mesh-Worktree": "1", "Authorization": `Bearer ${agentToken}` },
       signal: AbortSignal.timeout(10000),
     };
     if (bodyObj !== undefined) opts.body = JSON.stringify(bodyObj);
@@ -134,21 +134,57 @@ export function apply(ctx, rawConfig = {}) {
     return os.homedir();
   }
 
-  async function ensureLiveAgent(threadId, existingSessionId, workdir) {
+  function verifyIsolatedPolicy(session, assignment, applying) {
+    const sandbox = ctx.get("sandboxPolicy");
+    const perms = ctx.get("permissionPresets");
+    const preset = perms?.resolve?.("workspace-write");
+    if (preset?.sandbox !== "workspace-write" || preset.approval !== "ask" ||
+        typeof sandbox?.resolve !== "function" || typeof perms?.current !== "function") {
+      throw new Error("DSH 无法核对隔离写入权限，请升级宿主或改为只读");
+    }
+    const policy = sandbox.resolve(applying ? {session} : {session, mode: "workspace-write"});
+    const matches = p => typeof p === "string" && path.isAbsolute(p) &&
+      path.relative(path.resolve(assignment.cwd), path.resolve(p)) === "";
+    if (policy?.mode !== "workspace-write" || !matches(policy.workspaceRoot) ||
+        (policy.additionalWritableRoots || []).some(p => !matches(p)) ||
+        (applying && perms.current(session) !== "workspace-write")) {
+      throw new Error("DSH 未确认指定工作树目录与写入范围，派发已停止");
+    }
+    return policy.workspaceRoot;
+  }
+
+  function restoreReadOnly(state) {
+    if (!state?.writeSession) return;
+    const session = state.writeSession;
+    const perms = ctx.get("permissionPresets");
+    perms.set(session, defaultPermissionMode);
+    if (perms.resolve(perms.current(session))?.sandbox !== "read-only") {
+      throw new Error("DSH 未确认恢复只读，请检查该会话权限");
+    }
+    state.writeSession = null;
+  }
+
+  async function ensureLiveAgent(threadId, existingSessionId, workdir, isolated = false) {
     if (!isContextActive()) {
       throw new Error("DSH bridge plugin context is no longer active");
     }
-    const targetCwd = await resolveWritableCwd(workdir);
+    // No probing, implicit directory creation, or fallback to HOME for a signed worktree.
+    const targetCwd = isolated ? workdir : await resolveWritableCwd(workdir);
     if (!isContextActive()) {
       throw new Error("DSH bridge plugin context is no longer active");
     }
-    const sid = existingSessionId || threadToSession.get(threadId) || `session-${randomUUID()}`;
+    const sid = existingSessionId || (!isolated && threadToSession.get(threadId)) || `session-${randomUUID()}`;
 
     let agent = agents.get(sid);
     if (!agent) {
       const agentOptions = resolveAgentOptions();
       const optSpread = agentOptions ? { agentOptions } : {};
-      const setup = (agentCtx) => {
+      // Web 0.3 composes native tools per agent. Creating a session with only
+      // model selection leaves it with MCP tools but no filesystem tools.
+      const presets = ctx.get("agentPresets");
+      const presetId = typeof presets?.resolve === "function" && typeof presets?.mount === "function"
+        ? (await presets.resolve())?.id : undefined;
+      const setup = async (agentCtx) => {
         if (installModelSelectionFn) {
           if (installModelSelectionFn.length >= 2) {
             installModelSelectionFn(agentCtx, { current: agentOptions, assembled: undefined });
@@ -156,6 +192,7 @@ export function apply(ctx, rawConfig = {}) {
             installModelSelectionFn(agentCtx);
           }
         }
+        if (presetId) await presets.mount(agentCtx, presetId);
       };
       if (existingSessionId) {
         try {
@@ -167,7 +204,7 @@ export function apply(ctx, rawConfig = {}) {
       } else {
         const created = await agents.create({
           sessionId: sid,
-          meta: { cwd: targetCwd },
+          meta: { cwd: targetCwd, ...(presetId ? {agentPreset:presetId} : {}) },
           ...optSpread,
           setup,
         });
@@ -207,10 +244,13 @@ export function apply(ctx, rawConfig = {}) {
   async function dispatchIncomingMessage(msg, peerSession) {
     const currentId = threadToSession.get(msg.thread_id) || peerSession?.native_session_id;
     if (boundSessions.get(currentId)?.pendingMessageId) return;
+    const assignment = msg.worktree_assignment;
+    const reuse = !assignment || peerSession?.workdir === assignment.cwd;
     const bind = await ensureLiveAgent(
       msg.thread_id,
-      peerSession?.native_session_id || null,
-      peerSession?.workdir || null
+      reuse ? peerSession?.native_session_id || null : null,
+      assignment?.cwd || peerSession?.workdir || null,
+      Boolean(assignment)
     );
     if (!bind || !isContextActive()) return;
     const { agent, sessionId } = bind;
@@ -219,7 +259,11 @@ export function apply(ctx, rawConfig = {}) {
     if (!claimed.claim_id || !isContextActive()) return;
     claimPayload.claim_id = claimed.claim_id;
     try {
-      await apiJson(`${meshBase}/bind`, "POST", { ...claimPayload, native_session_id: sessionId });
+      const verified = assignment ? {
+        worktree_id: assignment.worktree_id,
+        verified_cwd: verifyIsolatedPolicy(agent.session, assignment, false),
+      } : {};
+      await apiJson(`${meshBase}/bind`, "POST", { ...claimPayload, native_session_id: sessionId, ...verified });
     } catch (error) {
       queueReport(`failure:${msg.message_id}`, "fail", { ...claimPayload, error: String(error) });
       return;
@@ -258,8 +302,14 @@ export function apply(ctx, rawConfig = {}) {
     const fullText = header + (msg.body || "");
 
     try {
+      if (assignment) {
+        state.writeSession = agent.session;
+        ctx.get("permissionPresets").set(agent.session, "workspace-write");
+        verifyIsolatedPolicy(agent.session, assignment, true);
+      }
       agent.followup(buildUserMessage(fullText));
     } catch (error) {
+      try { restoreReadOnly(state); } catch (restoreError) { error = restoreError; }
       state.pendingMessageId = null;
       state.bridgeInjectedCount = Math.max(0, state.bridgeInjectedCount - 1);
       pendingReports.delete(inflightKey);
@@ -338,7 +388,7 @@ export function apply(ctx, rawConfig = {}) {
     if (event.type === "turn/end") {
       const replyText = (state.lastAssistantText || "").trim();
       const reason = event.data?.reason;
-      const failure = reason?.kind === "error" ? reason.error?.message : null;
+      let failure = reason?.kind === "error" ? reason.error?.message : null;
       const inReplyTo = state.pendingMessageId;
       const wasGuidance = !inReplyTo && Boolean(state.pendingGuidanceText);
       state.pendingMessageId = null;
@@ -352,7 +402,11 @@ export function apply(ctx, rawConfig = {}) {
       try {
         actualSelection = project(agents.get(sid)?.model?.current());
       } catch {}
-      queueReport(key, "reply", {
+      // DSH forbids nested session appends during turn/end publication.
+      // Restore and verify read-only access before publishing completion.
+      const finish = () => {
+        try { restoreReadOnly(state); } catch (error) { failure = String(error); }
+        queueReport(key, "reply", {
         thread_id: state.threadId,
         in_reply_to: inReplyTo,
         body: failure || replyText || "DSH 轮次结束，但没有可回传的回复",
@@ -360,7 +414,10 @@ export function apply(ctx, rawConfig = {}) {
         is_guidance_reply: wasGuidance,
         failed: Boolean(failure) || !replyText,
         ...(actualSelection ? { actual_model: actualSelection.model, actual_effort: actualSelection.effort } : {}),
-      });
+        });
+      };
+      if (state.writeSession) queueMicrotask(finish);
+      else finish();
     }
   });
 
@@ -508,6 +565,9 @@ export function apply(ctx, rawConfig = {}) {
     return () => {
       disposed = true;
       clearInterval(timer);
+      for (const state of boundSessions.values()) {
+        try { restoreReadOnly(state); } catch (error) { console.warn(String(error)); }
+      }
       if (typeof stopAssistantStream === "function") stopAssistantStream();
       if (typeof stopSessionListener === "function") {
         stopSessionListener();

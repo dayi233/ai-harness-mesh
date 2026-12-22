@@ -20,7 +20,8 @@ sys.dont_write_bytecode = True
 from bridge_bus import BridgeBus, check_compliance_and_secrets
 from bridge_config import APP_VERSION, VALID_AGENTS, get_config
 from bridge_runners import delegate_headless_task
-from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status
+from mesh_evidence import require_mission_actor
+from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status, needs_queue_confirmation
 
 KNOWN_PROTOCOL_VERSIONS = {
     "2024-11-05",
@@ -40,6 +41,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
         readonly_names = {
             "bridge_status",
             "bridge_check_readiness",
+            "bridge_suggest_team",
             "bridge_query_status",
             "bridge_inbox",
             "bridge_wait_for_message",
@@ -158,6 +160,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                     "allowed_read_paths": {"type": "array", "items": {"type": "string"}},
                     "allowed_write_paths": {"type": "array", "items": {"type": "string"}},
                     "allow_duplicate": {"type": "boolean", "default": False},
+                    "queue_if_sync_only": {"type": "boolean", "default": False},
                 },
                 "required": ["recipient", "body"],
                 "additionalProperties": False,
@@ -173,6 +176,10 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "type": "object",
                 "properties": {
                     "in_reply_to": {"type": "string", "description": "The `message_id` you are answering."},
+                    "guidance_effect": {
+                        "type": "string", "enum": ["applied_current", "deferred", "not_applied"],
+                        "description": "Optional report only for a user console follow-up addressed to you. Specify whether you applied it this turn, deferred it to a later turn, or did not apply it. Receipt alone does not imply application."
+                    },
                     "body": {"type": "string", "description": "Your reply content."},
                     "subject": {"type": "string", "default": ""},
                     "evidence": {
@@ -243,6 +250,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                     "subject": {"type": "string", "default": ""},
                     "body": {"type": "string"},
                     "thread_id": {"type": "string"},
+                    "queue_if_sync_only": {"type": "boolean", "default": False},
                     "wait_seconds": {"type": "number", "default": 90, "minimum": 1, "maximum": 540},
                     "authorization_source": {
                         "type": "string",
@@ -370,7 +378,8 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
             "description": (
                 "Read a Mission's full brief, proposals, peer reviews, and user-approved Charter "
                 "(designated lead, member roles, and per-agent allowed_write_paths). "
-                "Pass `mission_id` or `thread_id`, or omit both to list recent missions."
+                "For isolated Git work, main paths are review scopes only. Wait for a separate worktree assignment. "
+                "Pass `mission_id` or `thread_id`, or omit both to list recent missions visible to this agent."
             ),
             "inputSchema": {
                 "type": "object",
@@ -421,6 +430,24 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
             },
         },
         {
+            "name": "bridge_suggest_team",
+            "description": "Preview an editable team, roles and request counts using current readiness. No dispatch or settings changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "participants":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":True},
+                    "description":{"type":"string"},
+                    "lead":{"type":"string"},
+                    "preset":{"type":"string","enum":["","quick_review","deep_review","cost_saving"]},
+                    "image":{"type":"boolean"},
+                    "write":{"type":"boolean","description":"Planning signal only. No permission is granted."},
+                    "dispatch":{"type":"string","enum":["interactive","headless"]}
+                },
+                "required":["participants"],
+                "additionalProperties":False
+            }
+        },
+        {
             "name": "bridge_create_mission",
             "description": (
                 "Create a read-only multi-agent Mission on the Mesh bus with collaboration depth "
@@ -432,6 +459,9 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "properties": {
                     "title": {"type": "string", "description": "Short mission title."},
                     "goal": {"type": "string", "description": "Concrete mission goal."},
+                    "lead":{"type":"string","description":"Preferred lead, one of the participants."},
+                    "roles":{"type":"object","additionalProperties":{"type":"string","maxLength":120}},
+                    "stage_advice":{"type":"object","description":"Optional per-participant proposal, review and handoff effort notes only."},
                     "participants": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -467,6 +497,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "type": "object",
                 "properties": {
                     "mission_id": {"type": "string"},
+                    "queue_if_sync_only": {"type":"boolean", "default":False, "description":"Only after explicit agreement to queue work for manual pickup."},
                     "phase": {"type": "string", "enum": ["proposal", "review"], "default": "proposal"},
                     "dispatch_mode": {"type": "string", "enum": ["interactive", "headless"], "default": "interactive"},
                     "timeout_sec": {"type": "integer", "default": 180, "minimum": 30, "maximum": 580},
@@ -547,11 +578,14 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                     },
                     "rationale": {"type": "string"},
                     "verification_method": {"type": "string"},
+                    "expected_updated_at": {"type": "number", "description": "Optional optimistic lock timestamp for action='update'."},
                     "category": {
                         "type": "string",
                         "enum": ["requirement_change", "decision", "disagreement", "assignment", "evidence", "next_step"],
                     },
                     "summary": {"type": "string"},
+                    "claim_pair": {"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,
+                                   "uniqueItems":True,"description":"Two distinct claims from this mission. For a disagreement, also supply verification_method."},
                 },
                 "required": ["mission_id", "action"],
                 "additionalProperties": False,
@@ -587,6 +621,32 @@ class BridgeMCPServer:
         self.tools = build_tools_schema(self.agent_id, self.bus.registered_agent_ids())
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        # A mission and its thread have the same audience. Standalone chats are unchanged.
+        thread_id = args.get("thread_id")
+        if name in ("bridge_reply", "bridge_mark_review"):
+            parent = self.bus.get_message(args.get("in_reply_to") or args.get("message_id"))
+            if parent:
+                thread_id = parent["thread_id"]
+        if thread_id:
+            mission = self.bus.get_mission_by_thread(thread_id)
+            if mission:
+                require_mission_actor(mission, self.agent_id, "read_mission")
+        if name in ("bridge_mission_progress", "bridge_manage_claims", "bridge_log_guidance") and args.get("mission_id"):
+            mission = self.bus.get_mission(str(args["mission_id"]).strip())
+            if not mission:
+                raise ValueError("Mission not found.")
+            require_mission_actor(mission, self.agent_id, "read_mission")
+        result = self._run_tool(name, args)
+        # Verification snapshots contain local filenames and digests. Only the
+        # console needs them, including when a tool returns an updated mission.
+        if isinstance(result, dict):
+            items = result.get("missions", []) if name == "bridge_get_mission" else []
+            for item in [result.get("mission"), *items]:
+                if isinstance(item, dict) and isinstance(item.get("charter"), dict):
+                    item["charter"].pop("ro_baseline", None)
+        return result
+
+    def _run_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         self.bus.touch_presence(
             self.agent_id,
             status="listening" if name == "bridge_wait_for_message" else "online",
@@ -609,6 +669,16 @@ class BridgeMCPServer:
                 },
             }
 
+        if name == "bridge_suggest_team":
+            from mesh_orchestrator import suggest_team
+            from mesh_advice import remember_default, recent_defaults
+            from mesh_models_v2 import agy_model_status_v2
+            ready = evaluate_all_readiness(self.bus, cfg=get_config(),
+                dispatch_mode="headless" if args.get("dispatch")=="headless" else "interactive")
+            if "antigravity" in (args.get("participants") or []):
+                remember_default(self.bus, "antigravity", agy_model_status_v2())
+            return suggest_team(args,ready,defaults=recent_defaults(self.bus))
+
         if name == "bridge_check_readiness":
             cfg = get_config()
             mode = str(args.get("dispatch_mode") or "interactive")
@@ -629,7 +699,7 @@ class BridgeMCPServer:
             }
 
         if name == "bridge_query_status":
-            return query_tracking_status(self.bus, str(args.get("id") or ""))
+            return query_tracking_status(self.bus, str(args.get("id") or ""), actor=self.agent_id)
 
         if name == "bridge_send_message":
             recipient = str(args["recipient"]).lower().strip()
@@ -640,6 +710,10 @@ class BridgeMCPServer:
                     recipient,
                     requires_write=bool(args.get("allowed_write_paths")),
                 )
+            if (args.get("kind") in ("task_request","handoff","review") and
+                    needs_queue_confirmation(rcpt_readiness) and args.get("queue_if_sync_only") is not True):
+                return {"ok":False, "status":"not_sent", "queue_confirmation":True,
+                        "recipient_readiness":rcpt_readiness, "error":rcpt_readiness["reason"]}
             msg = self.bus.send_message(
                 sender=self.agent_id,
                 recipient=args["recipient"],
@@ -660,6 +734,10 @@ class BridgeMCPServer:
             return out
 
         if name == "bridge_reply":
+            if "guidance_effect" in args:
+                from mesh_directives import report_effect
+                return {"ok": True, "reply": report_effect(self.bus, self.agent_id, args),
+                        "guidance_effect": args["guidance_effect"]}
             parent = self.bus.get_message(args["in_reply_to"])
             if not parent:
                 raise ValueError(f"Parent message '{args['in_reply_to']}' not found.")
@@ -708,6 +786,9 @@ class BridgeMCPServer:
         if name == "bridge_consult_peer":
             rcpt = str(args["recipient"]).lower().strip()
             rcpt_readiness = evaluate_agent_readiness(self.bus, rcpt) if rcpt not in ("user", "broadcast") else None
+            if needs_queue_confirmation(rcpt_readiness) and args.get("queue_if_sync_only") is not True:
+                return {"ok":False, "status":"not_sent", "queue_confirmation":True,
+                        "recipient_readiness":rcpt_readiness, "error":rcpt_readiness["reason"]}
             sent = self.bus.send_message(
                 sender=self.agent_id,
                 recipient=args["recipient"],
@@ -718,6 +799,9 @@ class BridgeMCPServer:
                 evidence=args.get("evidence"),
                 authorization_source=args.get("authorization_source", "User authorized live peer consultation"),
             )
+            if needs_queue_confirmation(rcpt_readiness):
+                return {"ok":True, "status":"queued", "thread_id":sent["thread_id"],
+                        "sent_message_id":sent["message_id"], "recipient_readiness":rcpt_readiness}
             wait_sec = float(args.get("wait_seconds", 90))
             reply = self.bus.wait_for_reply(sent["message_id"], timeout_sec=wait_sec)
             if reply:
@@ -751,7 +835,7 @@ class BridgeMCPServer:
         if name == "bridge_list_threads":
             threads = self.bus.list_threads(
                 status=args.get("status"),
-                limit=int(args.get("limit", 20)),
+                limit=int(args.get("limit", 20)), actor=self.agent_id,
             )
             return {"count": len(threads), "threads": threads}
 
@@ -800,10 +884,11 @@ class BridgeMCPServer:
             mid = args.get("mission_id")
             tid = args.get("thread_id")
             if not mid and not tid:
-                return {"missions": self.bus.list_missions(limit=20)}
+                return {"missions": self.bus.list_missions(limit=20, actor=self.agent_id)}
             m = self.bus.get_mission(mid) if mid else self.bus.get_mission_by_thread(tid)
             if not m:
                 raise ValueError(f"Mission not found (mission_id={mid}, thread_id={tid}).")
+            require_mission_actor(m, self.agent_id, "read_mission")
             return collect_phase_messages(self.bus, m)
 
         if name == "bridge_log_guidance":
@@ -890,6 +975,9 @@ class BridgeMCPServer:
                 max_chars = args["max_reply_chars"]
             if wf == "single" and len(parts) > 1:
                 raise ValueError("workflow_mode='single' accepts exactly 1 participant.")
+            lead = str(args.get("lead") or parts[0]).strip().lower()
+            if lead not in parts:
+                raise ValueError("Preferred lead must be a participant.")
 
             # MCP-created missions are strictly read-only; no write paths or RW mounts may be self-granted.
             brief: Dict[str, Any] = {
@@ -900,6 +988,8 @@ class BridgeMCPServer:
                 "candidate_write_paths": "",
                 "mounts": [],
                 "created_via_mcp_agent": self.agent_id,
+                "roles": args.get("roles",{}),
+                "stage_advice": args.get("stage_advice",{}),
             }
             if max_chars is not None:
                 if type(max_chars) is not int or not 1 <= max_chars <= 50000:
@@ -914,13 +1004,13 @@ class BridgeMCPServer:
                 auto_advance=False,
                 include_review=include_review,
                 anonymous_review=anon,
+                preferred_lead=lead,
                 dispatch_mode="interactive",
             )
             return {"ok": True, "mission": m, "policy": pol, "read_only_enforced": True}
 
         if name == "bridge_dispatch_mission":
             from bridge_missions import start_peer_reviews, start_proposals
-            from mesh_evidence import require_mission_actor
 
             mid = str(args.get("mission_id") or "").strip()
             m = self.bus.get_mission(mid)
@@ -931,9 +1021,11 @@ class BridgeMCPServer:
             dmode = str(args.get("dispatch_mode") or "interactive").strip().lower()
             timeout = int(args.get("timeout_sec", 180))
             if phase == "proposal":
-                return start_proposals(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode)
+                return start_proposals(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode,
+                                       queue_if_sync_only=args.get("queue_if_sync_only") is True)
             if phase == "review":
-                return start_peer_reviews(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode)
+                return start_peer_reviews(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode,
+                                       queue_if_sync_only=args.get("queue_if_sync_only") is True)
             raise ValueError("phase must be 'proposal' or 'review'")
 
         if name == "bridge_mission_progress":
@@ -943,7 +1035,6 @@ class BridgeMCPServer:
 
         if name == "bridge_cancel_mission":
             from bridge_missions import mission_control
-            from mesh_evidence import require_mission_actor
 
             mid = str(args.get("mission_id") or "").strip()
             m = self.bus.get_mission(mid)
@@ -968,7 +1059,7 @@ class BridgeMCPServer:
             return res
 
         if name == "bridge_request_acceptance":
-            from mesh_evidence import add_ledger_entry, build_disagreement_summary, require_mission_actor
+            from mesh_evidence import add_ledger_entry, build_disagreement_summary
 
             mid = str(args.get("mission_id") or "").strip()
             summary = str(args.get("summary") or "").strip()
@@ -1049,6 +1140,7 @@ class BridgeMCPServer:
                     rationale=args.get("rationale"),
                     verification_method=args.get("verification_method"),
                     reviewed_by=self.agent_id,
+                    expected_updated_at=args.get("expected_updated_at"),
                 )
                 return {"ok": True, "claim": c}
             if act == "add_ledger":
@@ -1059,6 +1151,8 @@ class BridgeMCPServer:
                     summary=str(args.get("summary") or ""),
                     author=self.agent_id,
                     source_message_id=args.get("source_message_id"),
+                    claim_pair=args.get("claim_pair"),
+                    verification_method=args.get("verification_method",""),
                 )
                 return {"ok": True, "entry": e}
             if act == "list_ledger":
@@ -1068,7 +1162,6 @@ class BridgeMCPServer:
             raise ValueError(f"Unsupported action: {act}")
 
         if name == "bridge_worktree_status":
-            from mesh_evidence import require_mission_actor
             from mesh_worktree import list_mission_worktrees
 
             mid = str(args.get("mission_id") or "").strip()
@@ -1076,7 +1169,8 @@ class BridgeMCPServer:
             if not m:
                 raise ValueError(f"Mission '{mid}' not found.")
             require_mission_actor(m, self.agent_id, "read_worktree")
-            return list_mission_worktrees(self.bus, mid, include_diff=False, for_mcp_agent=True)
+            return list_mission_worktrees(self.bus, mid, include_diff=False, for_mcp_agent=True,
+                                          requesting_agent=self.agent_id)
 
         raise ValueError(f"Unknown tool: {name}")
 
@@ -1088,6 +1182,9 @@ class BridgeMCPServer:
         # Notifications have no `id` and expect no response
         if req_id is None:
             return None
+
+        if method in ("initialize", "tools/list"):
+            self.bus.note_mcp_request(self.agent_id, method)
 
         if method == "initialize":
             requested_ver = str(params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION))

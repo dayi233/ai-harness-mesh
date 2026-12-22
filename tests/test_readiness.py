@@ -44,6 +44,48 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(after["state"], "ready")
                 self.assertTrue(after["can_auto_accept"])
 
+    def test_alive_sidecar_with_lost_host_requires_confirmation(self):
+        self.bus.touch_presence("antigravity", status="offline", note="agy-host-unavailable")
+        state = readiness.evaluate_agent_readiness(
+            self.bus, "antigravity", cfg={"overrides": {"auto_sync_antigravity": True}},
+            plugin_checks={"antigravity": {"status": "ok"}})
+        self.assertEqual(state["state"], "needs_attention")
+        self.assertFalse(state["can_auto_accept"])
+        self.assertTrue(readiness.needs_queue_confirmation(state))
+        self.assertIn("本机服务", state["reason"])
+
+    def test_linked_cli_failure_cannot_be_reported_as_ready(self):
+        self.bus.touch_presence("antigravity", status="listening")
+        cfg = {"overrides":{"agy_follow_cli":True}}
+        with patch.object(readiness, "agy_link_blocked", return_value=True), \
+             patch.object(readiness, "agy_dispatch_enabled", return_value=True), \
+             patch.object(readiness, "agent_auto_sync_enabled", return_value=True):
+            for count in (0,1):
+                row = readiness.evaluate_agent_readiness(self.bus,"antigravity",cfg=cfg,
+                    plugin_checks={"antigravity":{"status":"ok"}}, claims_map={"antigravity":count})
+                self.assertFalse(row["can_auto_accept"])
+                self.assertTrue(readiness.needs_queue_confirmation(row))
+                self.assertIn("CLI",row["reason"])
+
+    def test_sync_only_dispatch_requires_opt_in_before_creating_any_jobs(self):
+        self.bus.touch_presence("antigravity", status="listening", note="agy-sidecar-streaming")
+        m = self.bus.create_mission(title="Manual pickup", brief={"goal":"Review"},
+                                    participants=["codex","antigravity"])
+        mid = m["mission_id"]
+        api = BridgeMCPServer(agent_id="codex", db_path=str(self.bus.db_path))
+        args = {"mission_id":mid, "phase":"proposal"}
+        with patch.object(readiness, "plugin_preflight", return_value={"antigravity":{"status":"ok"}}), \
+             patch.object(readiness, "agy_dispatch_enabled", return_value=False), \
+             patch.object(readiness, "agent_auto_sync_enabled", return_value=True):
+            refusal = api._dispatch_tool("bridge_dispatch_mission", args)
+            self.assertTrue(refusal["queue_confirmation"])
+            self.assertEqual(self.bus.get_mission(mid)["status"], "draft")
+            self.assertEqual(self.bus.list_jobs(mid), [])
+            outcome = api._dispatch_tool("bridge_dispatch_mission", dict(args, queue_if_sync_only=True))
+            self.assertTrue(outcome["ok"])
+            self.assertEqual(len(self.bus.list_jobs(mid)), 2)
+            self.assertEqual(len(self.bus.fetch_inbox("antigravity", thread_id=m["thread_id"], direct_only=True)), 1)
+
     def test_busy_starting_needs_attention_and_manual_mcp_unknown(self):
         self.bus.register_agent(agent_id="cursor", display_name="Cursor", transport="mcp_stdio")
         ok_checks = {"dsh": {"status": "ok", "detail": "ok"}, "codex": {"status": "warning", "detail": "MCP 启动程序缺失"}}

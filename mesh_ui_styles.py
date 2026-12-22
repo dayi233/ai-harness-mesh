@@ -927,6 +927,17 @@ UI_STYLES = r"""<style>
   .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 10px; margin-top: 10px; }
   .metric-tile { background: var(--surface-sunken); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 10px 12px; }
   .metric-lbl { font-size: 11px; color: var(--text-3); }
+  .comparison-pickers { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px; }
+  .comparison-pickers label { display:grid;gap:6px;min-width:0;font-size:12px;color:var(--text-2); }
+  .comparison-pickers select { width:100%;min-width:0; }
+  .comparison-table { width:100%;border-collapse:separate;border-spacing:0;font-size:12px;line-height:1.4; }
+  .comparison-table th, .comparison-table td { padding:8px 10px;border-bottom:1px solid var(--border-subtle);text-align:left; }
+  .comparison-table th { font-weight:550;overflow-wrap:anywhere; }
+  .comparison-table th:first-child { position:sticky;left:0;background:var(--surface-sunken);min-width:8em;max-width:15em;color:var(--text-2); }
+  .comparison-table th[scope="col"] { min-width:9em;max-width:14em;vertical-align:bottom; }
+  .comparison-table td { font-variant-numeric:tabular-nums; }
+  .comparison-table tr > :nth-child(2) { background:var(--accent-soft); }
+  .comparison-table small { display:block;color:var(--text-3);font-size:11px;font-weight:400; }
   .metric-val { font-size: 16px; font-weight: 650; color: var(--text-1); margin-top: 3px; font-family: var(--font-mono); }
   .claim-item, .ledger-item { padding: 11px 13px; border-radius: 10px; background: var(--surface-sunken); border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 6px; }
   .claim-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }

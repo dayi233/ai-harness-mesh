@@ -29,6 +29,7 @@ const LEDGER_CAT_DEFS = [
 ];
 
 const collabCache = {
+  drafts: new Map(),
   claimsByMission: {},
   ledgerByMission: {},
   metricsByMission: {},
@@ -68,16 +69,153 @@ function getEffectivePolicy(detail) {
 function formatDirectiveStage(m) {
   const map = {
     queued: uiLabel("已排队"),
-    next_turn: uiLabel("下一轮生效"),
+    held: uiLabel("暂停中 · 可撤回"),
+    next_turn: uiLabel("等待后续轮次"),
     claimed: uiLabel("已接收"),
     read_in_progress: uiLabel("已读处理中"),
     replied: uiLabel("已回复"),
     failed: uiLabel("执行失败"),
     withdrawn: uiLabel("已撤回")
   };
-  return map[m.directive_stage] || uiLabel("状态未知");
+  const reports={
+    applied_current:uiLabel("成员回报 · 本轮已采用"),
+    deferred:uiLabel("成员回报 · 留待后续轮次"),
+    not_applied:uiLabel("成员回报 · 未采用")
+  };
+  return reports[m.directive_effect] || (m.directive_stage==="replied"?
+    uiLabel("已回复 · 是否采用未确认"):map[m.directive_stage] || uiLabel("状态未知"));
 }
 
+function chooseGuidanceRecipients(team,held,key) {
+  return new Promise(resolve=>{
+    const dlg=meshDialog(uiLabel("选择接收成员"),
+      team.map(id=>'<label class="setting-row"><input type="checkbox" data-select-peer value="'+esc(id)+'">'+
+        '<strong>'+esc(actorOf(id).name)+'</strong><small>'+esc(held.includes(id)?uiLabel("已暂停接单"):
+        uiLabel(overviewData.readiness?.[id]?.label||"状态未知"))+'</small></label>').join("")+
+      '<div data-peer-files></div><p>'+uiLabel("只投递给勾选成员，每个客户端都可能产生费用。")+'</p>'+
+      '<div><button class="mini-pill" data-peer-cancel>'+uiLabel("取消")+'</button> '+
+      '<button class="mini-pill" data-peer-send disabled>'+uiLabel("确认发送")+'</button></div>');
+    const selected=()=>Array.from(dlg.querySelectorAll("[data-select-peer]:checked"),el=>el.value);
+    const send=dlg.querySelector("[data-peer-send]");
+    dlg.onchange=()=>{
+      const peers=selected();
+      send.disabled=!peers.length;
+      dlg.querySelector("[data-peer-files]").innerHTML=peers.length?fileDeliveryNote(key,filePayload(key),peers):"";
+    };
+    dlg.querySelector("[data-peer-cancel]").onclick=()=>dlg.close();
+    send.onclick=()=>dlg.close("send");
+    dlg.addEventListener("close",()=>resolve(dlg.returnValue==="send"?selected():null),{once:true});
+  });
+}
+
+function memberDispatchDialog(detail) {
+  if(!detail?.mission)return;
+  const m=detail.mission, team=selectedTeam(m), previous=detail.held_members||[];
+  const button=(id,paused)=>'<button class="mini-pill" data-hold-member="'+esc(id)+'" data-paused="'+String(paused)+'">'+
+    (paused?uiLabel("暂停接单"):uiLabel("恢复接单"))+'</button>';
+  const dlg=meshDialog(uiLabel("接单管理"),
+    '<p>'+uiLabel("仅暂停本任务的后续接单。已开始的推理继续运行，排队的补充指令可撤回。")+'</p>'+
+    '<div class="setting-row"><strong>'+uiLabel("本次编队")+'</strong>'+
+    (previous.length<team.length?button("*",true):"")+(previous.length?button("*",false):"")+'</div>'+
+    team.map(id=>'<div class="setting-row"><label><input type="checkbox" data-hold-pick value="'+esc(id)+'"> '+esc(actorOf(id).name)+'</label>'+
+      (previous.includes(id)?'<span class="pill-badge warn">'+uiLabel("已暂停接单")+'</span>':"")+
+      button(id,!previous.includes(id))+'</div>').join("")+
+    '<div><button class="mini-pill" data-hold-member="selected" data-paused="true" disabled>'+uiLabel("暂停勾选成员")+'</button> '+
+    '<button class="mini-pill" data-hold-member="selected" data-paused="false" disabled>'+uiLabel("恢复勾选成员")+'</button></div>'+
+    '<button class="mini-pill" data-dispatch-close>'+uiLabel("关闭")+'</button>');
+  const picked=()=>Array.from(dlg.querySelectorAll("[data-hold-pick]:checked"),el=>el.value);
+  dlg.onchange=()=>dlg.querySelectorAll('[data-hold-member="selected"]').forEach(b=>b.disabled=!picked().length);
+  dlg.querySelector("[data-dispatch-close]").onclick=()=>dlg.close();
+  for(const b of dlg.querySelectorAll("[data-hold-member]"))b.onclick=async()=>{
+    for(const t of dlg.querySelectorAll("button"))t.disabled=true;
+    try{
+      const res=await meshPost("/api/missions/"+encodeURIComponent(m.mission_id)+"/member-dispatch",
+        {team,previous,member:b.dataset.holdMember==="selected"?picked():b.dataset.holdMember,paused:b.dataset.paused==="true"});
+      if(activeMissionDetail?.mission?.mission_id===m.mission_id)activeMissionDetail.held_members=res.held_members;
+      toast((b.dataset.paused==="true"?uiLabel("已暂停接单"):uiLabel("已恢复接单"))+" · "+res.changed.length);
+    }catch(err){toast(uiNotice(err.message),true);}
+    finally{lastMainHash="";await refresh(true);dlg.close();}
+  };
+}
+
+function suggestedRoles(nm){
+  return Object.fromEntries(nm.parts.filter(a=>typeof nm.roles?.[a]==="string"&&nm.roles[a].trim()).map(a=>[a,nm.roles[a].trim()]));
+}
+function effortPhase(key) {
+  return ({proposal:uiLabel("提案"),review:uiLabel("互评"),handoff:uiLabel("主责汇总")})[key]||"";
+}
+function stageAdvice(nm) {
+  const rows=[];
+  for (const a of nm.parts) {
+    const plan=nm.effortAdvice?.[a];
+    if(!plan) continue;
+    const valid=Object.entries(plan.stages).filter(([key,value])=>plan.options.includes(value) &&
+      (key!=="review" || (nm.includeReview && nm.workflowMode==="full_team")) &&
+      (key!=="handoff" || a===(nm.parts.includes(nm.lead)?nm.lead:nm.parts[0])));
+    if(valid.length) rows.push([a,Object.fromEntries(valid)]);
+  }
+  return Object.fromEntries(rows);
+}
+function stageChoices(nm,a){
+  const p=nm.effortAdvice?.[a];
+  if(!p?.options.length)return "";
+  const fields=Object.entries(p.stages).filter(([k])=>
+      (k!=="review" || (nm.includeReview && nm.workflowMode==="full_team")) &&
+      (k!=="handoff" || a===(nm.parts.includes(nm.lead)?nm.lead:nm.parts[0]))).map(([k,current])=>
+    '<label class="field-lbl">'+effortPhase(k)+'<select class="modern-input" data-bind="nm-effort" data-member="'+esc(a)+
+    '" data-phase="'+esc(k)+'"><option value="">'+uiLabel("沿用当前设置")+'</option>'+
+    p.options.map(v=>'<option value="'+esc(v)+'" '+(v===current?'selected':'')+'>'+esc(v)+'</option>').join("")+
+    '</select></label>').join("");
+  return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0 12px"><small>'+
+    uiLabel("强度建议")+'</small>'+fields+'</div>';
+}
+function renderRoleDraft(nm){
+  if(!nm.roles)return "";
+  return '<div class="field-box full"><span class="field-lbl">'+uiLabel("建议分工，可编辑。文件权限需另行签发。")+'</span>'+
+    nm.parts.map(a=>'<label style="display:flex;gap:8px;align-items:center;margin-top:6px"><span style="min-width:88px">'+
+    esc(actorOf(a).name)+'</span><input class="modern-input" maxlength="120" data-bind="nm-role" data-member="'+esc(a)+
+    '" value="'+esc(Object.hasOwn(nm.roles,a)?nm.roles[a]:"")+'"></label>'+stageChoices(nm,a)).join("")+
+    (nm.parts.some(a=>nm.effortAdvice?.[a]?.options?.length)?'<small>'+uiLabel("只记录在任务书中，实际强度须在客户端确认。")+'</small>':"")+'</div>';
+}
+async function previewTeam(){
+  const nm=S.newMission;
+  const draft=()=>JSON.stringify({participants:nm.parts,lead:nm.lead,dispatch:nm.dispatch,preset:nm.preset,
+    description:[nm.title,nm.goal,nm.scope,nm.accept].join("\n"),
+    write:!!nm.paths?.trim()||draftMounts().some(m=>m.mode==="RW"),
+    image:(draftFiles.get("new")||[]).some(f=>!f.pathOnly&&/\.(png|jpe?g|webp)$/i.test(f.name))});
+  const signature=draft();
+  try{
+    const plan=await meshPost("/api/team/suggest",JSON.parse(signature));
+    if(nm!==S.newMission||S.mode!=="new_mission"||S.submitting)return;
+    const mode=({single:uiLabel("单智能体"),quick_review:uiLabel("快速复核"),full_team:uiLabel("完整编队")})[plan.workflow_mode];
+    const d=meshDialog(uiLabel("分工建议"),
+      (plan.participants.length?'<strong>'+mode+' · '+uiLabel("提案与互评请求数")+' '+plan.phase_requests+' · '+uiLabel("主责交接")+' '+plan.handoffs+'</strong>':
+        '<strong>'+uiLabel("暂无可自动接单的成员，可保留原选择并安排人工接单。")+'</strong>')+
+      plan.participants.map(a=>{
+        const p=plan.effort_advice?.[a];
+        const advice=Object.entries(p?.stages||{}).filter(([,v])=>v).map(([k,v])=>effortPhase(k)+" "+esc(v)).join(" · ");
+        return '<div><b>'+esc(actorOf(a).name)+'</b> · '+esc(uiLabel(plan.roles[a]))+
+          (p?'<br><small>'+(advice?advice+' · ':"")+esc(uiLabel(p.reason))+'</small>':"")+'</div>';
+      }).join("")+
+      (plan.excluded.length?'<small>'+uiLabel("需手动确认接单")+' · '+esc(plan.excluded.map(a=>actorOf(a).name).join(", "))+'</small>':"")+
+      plan.warnings.map(w=>'<small style="color:var(--warn)">'+esc(uiLabel(w))+'</small>').join("")+
+      '<small>'+uiLabel("按已选成员的接单状态和任务需求估算，不含重试、工具调用和执行阶段。用量及费用未知。")+'</small>'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">'+(plan.participants.length?
+      '<button class="btn primary" data-apply-team>'+uiLabel("应用到草稿")+'</button>':"")+
+      '<button class="btn" data-close-team>'+uiLabel("保留原选择")+'</button></div>');
+    d.querySelector("[data-close-team]").onclick=()=>d.close();
+    const button=d.querySelector("[data-apply-team]");
+    if(button)button.onclick=()=>{
+      d.close();
+      if(nm!==S.newMission||S.mode!=="new_mission"||signature!==draft()||S.submitting)
+        return toast(uiLabel("草稿已变化，请重新查看建议"),true);
+      Object.assign(nm,{parts:plan.participants,lead:plan.lead,workflowMode:plan.workflow_mode,
+        includeReview:plan.workflow_mode==="full_team",anonymousReview:!!nm.anonymousReview&&plan.workflow_mode==="full_team",
+        effortAdvice:plan.effort_advice,roles:Object.fromEntries(plan.participants.map(a=>[a,uiLabel(plan.roles[a])]))});
+      lastMainHash="";renderUI(true);
+    };
+  }catch(err){toast(uiNotice(err.message),true);}
+}
 function renderWorkflowAndPresets(nm) {
   const wf = nm.workflowMode || (nm.includeReview ? "full_team" : "quick_review");
   const wfBtns = [
@@ -107,7 +245,7 @@ function renderWorkflowAndPresets(nm) {
       '<span class="field-lbl">' + uiLabel("协作深度与快捷预设") + '</span>' +
       '<div class="seg-ctrl">' + wfBtns + '</div>' +
     '</div>' +
-    '<div class="preset-row">' + presetBtns + '</div>' +
+    '<div class="preset-row">' + presetBtns + '<button type="button" class="mini-pill" data-act="suggest-team">'+uiLabel("分工建议")+'</button></div>' +
     anonToggle +
   '</div>';
 }
@@ -140,15 +278,164 @@ async function fetchMissionEvidenceData(mid) {
   } catch (_) {}
 }
 
+function formatUsage(metrics) {
+  const u = metrics?.usage;
+  if (!u?.requests || !(u.token_reports || u.cost_reports || u.last_request_reports))
+    return uiLabel("未知（宿主未上报）");
+  const field = (value, count) => !count ? uiLabel("未知") :
+    count === u.requests ? value : value + " (" + count + "/" + u.requests + " " + uiLabel("请求已上报") + ")";
+  const parts = [field(u.tokens_reported, u.token_reports), field("USD "+u.usd_reported, u.cost_reports)];
+  let text = parts.join(" / ");
+  if (u.last_request_reports) text += " · " + uiLabel("仅末次调用，未计入总量") +
+    " " + u.last_request_tokens + " Token (" + u.last_request_reports + "/" + u.requests + ")";
+  return text;
+}
+
+// Comparison is read-only. Fetch the selected missions' metrics only, never their
+// messages, claims or ledger. Discard all selections when the dialog closes.
+function comparisonTable(runs) {
+  const modes = {single:uiLabel("单智能体"), quick_review:uiLabel("快速复核"), full_team:uiLabel("完整编队")};
+  const number = (value, unit="") => Number.isFinite(value) ? value+unit : "—";
+  const seconds = v => number(v, "s");
+  const rows = [
+    [uiLabel("协作模式"), m => modes[m.workflow_mode] || "—"],
+    [uiLabel("任务状态"), m => uiLabel(MISSION_STATUS_MAP[m.status]?.[0] || "状态未知")],
+    [uiLabel("任务历时（含等待）"), m => seconds(m.elapsed_seconds)],
+    [uiLabel("各作业累计排队 / 执行"), m => seconds(m.queue_seconds_total)+" / "+seconds(m.execution_seconds_total)],
+    [uiLabel("提案与互评请求数")+" / "+uiLabel("主责交接"), m => number(m.phase_requests)+" / "+number(m.handoffs)],
+    [uiLabel("重试次数"), m => number(m.retry_count)],
+    [uiLabel("人工补充次数 / 消息数"), m => number(m.human_followup_batches)+" / "+number(m.human_followup_count)],
+    [uiLabel("已证实/采纳"), m => number(m.verified_findings_count)],
+    [uiLabel("人工核验通过"), m => number(m.human_verified_findings_count)],
+    [uiLabel("待核验 / 已驳回 / 暂不可复现"), m => ["pending","rejected","unreproducible"]
+        .map(s=>number(m.claims_by_status?.[s])).join(" / ")],
+    [uiLabel("Token / 费用"), formatUsage]
+  ];
+  return '<table class="comparison-table" aria-label="'+esc(uiLabel("对比任务"))+'"><thead><tr><td></td>'+
+    runs.map(({mission,metrics},i)=>'<th scope="col">'+(i===0?'<small>'+uiLabel("当前任务")+'</small>':"")+
+      esc(mission.title)+'<small>'+esc(mission.mission_id)+'</small>'+
+      (metrics?"":'<small role="alert">'+uiLabel("指标暂不可用")+'</small>')+'</th>').join("")+
+    '</tr></thead><tbody>'+rows.map(([label,read])=>'<tr><th scope="row">'+esc(label)+'</th>'+
+      runs.map(({metrics})=>'<td>'+(metrics?esc(read(metrics)):"—")+'</td>').join("")+'</tr>').join("")+
+    '</tbody></table>';
+}
+
+function compareMissions(current) {
+  if (!current) return;
+  const others = (overviewData.missions || []).filter(m=>m.mission_id!==current.mission_id);
+  const options = '<option value="">'+uiLabel("未选择")+'</option>'+others.map(m=>
+    '<option value="'+esc(m.mission_id)+'">'+esc(m.title)+' · '+esc(m.mission_id)+'</option>').join("");
+  const dialog = meshDialog(uiLabel("对比任务"),
+    '<small>'+uiLabel("选择同题任务，最多再选两项。这里只读取指标，不会把其他任务的答案发给成员。")+'</small>'+
+    '<div class="comparison-pickers">'+[1,2].map(n=>'<label>'+uiLabel("对照任务")+' '+n+
+      '<select class="modern-input" data-compare="'+n+'">'+options+'</select></label>').join("")+'</div>'+
+    '<div data-comparison aria-live="polite" style="min-width:0;overflow:auto"></div>'+
+    '<small>'+uiLabel("运行中任务显示截至读取时的历时。并行作业的累计用时可能超过任务历时。")+'</small>'+
+    '<div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn sm" data-refresh-comparison>'+
+      uiLabel("刷新指标")+'</button><button class="btn sm" data-close-comparison>'+uiLabel("关闭")+'</button></div>');
+  dialog.style.width = "min(850px,94vw)";
+  dialog.setAttribute("aria-label",uiLabel("对比任务"));
+  const picks = Array.from(dialog.querySelectorAll("[data-compare]"));
+  const result = dialog.querySelector("[data-comparison]");
+  let pending;
+  async function load() {
+    const selected = new Set(picks.map(s=>s.value).filter(Boolean));
+    for (const s of picks) {
+      for (const o of s.options) o.disabled = !o.selected && selected.has(o.value);
+    }
+    const list = [current, ...Array.from(selected,id=>others.find(m=>m.mission_id===id)).filter(Boolean)];
+    pending?.abort();
+    const controller = pending = new AbortController();
+    result.textContent = uiLabel("正在读取指标…");
+    const timer = setTimeout(()=>controller.abort(),15000);
+    const runs = await Promise.all(list.map(async mission=>{
+      try {
+        const r = await fetch("/api/missions/"+encodeURIComponent(mission.mission_id)+"/metrics",
+                              {signal:controller.signal,cache:"no-store"});
+        if (r.ok) {
+          const metrics = await r.json();
+          if (metrics.mission_id === mission.mission_id) return {mission,metrics};
+        }
+      } catch (_) {}
+      return {mission,metrics:null};
+    }));
+    clearTimeout(timer);
+    if (dialog.open && controller===pending) result.innerHTML = comparisonTable(runs);
+  }
+  dialog.addEventListener("close",()=>pending?.abort(),{once:true});
+  dialog.querySelector("[data-close-comparison]").onclick = ()=>dialog.close();
+  dialog.querySelector("[data-refresh-comparison]").onclick = load;
+  dialog.onchange = load;
+  load();
+}
+
+function selectEvidenceDraft(mid) {
+  if(!collabCache.drafts.has(mid))collabCache.drafts.set(mid,{
+    draftClaim:{source_message_id:"",claim_text:"",verification_method:""},
+    draftLedger:{category:"decision",summary:"",source_message_id:""}
+  });
+  Object.assign(collabCache,collabCache.drafts.get(mid));
+}
+
+function editEvidence(mid, claimId) {
+  const claims=collabCache.claimsByMission[mid]?.claims||[];
+  const c=claims.find(r=>r.claim_id===claimId);
+  if(claimId&&!c || !claimId&&claims.length<2) return;
+  const item=(idx)=>'<label class="field-lbl">'+uiLabel("结论")+' '+(idx+1)+
+    '<select data-pair class="modern-input">'+claims.map((row,i)=>
+      '<option value="'+esc(row.claim_id)+'" '+(i===idx?'selected':'')+'>'+esc(actorOf(row.author_agent).name)+
+      ' · '+esc(row.claim_text.slice(0,180))+'</option>').join("")+'</select></label>';
+  const dlg=meshDialog(uiLabel(c?"补充核验依据":"关联争议双方"),
+    (c?'<strong>'+esc(c.claim_text)+'</strong>':item(0)+item(1))+
+    '<label class="field-lbl">'+(c?uiLabel("核验理由"):uiLabel("分歧点"))+
+    '<textarea data-rationale class="modern-input" maxlength="2000">'+esc(c?.rationale||"")+'</textarea></label>'+
+    '<label class="field-lbl">'+uiLabel("最小验证步骤")+
+    '<textarea data-method class="modern-input" maxlength="2000">'+esc(c?.verification_method||"")+'</textarea></label>'+
+    '<div><button class="btn primary" data-save-evidence>'+uiLabel("保存依据")+'</button> '+
+    '<button class="btn" data-cancel-evidence>'+uiLabel("取消")+'</button></div>');
+  dlg.querySelector("[data-cancel-evidence]").onclick=()=>dlg.close();
+  const save=dlg.querySelector("[data-save-evidence]");
+  save.onclick=async()=>{
+    if(activeMissionDetail?.mission?.mission_id!==mid){dlg.close();return;}
+    const verification_method=dlg.querySelector("[data-method]").value.trim();
+    const rationale=dlg.querySelector("[data-rationale]").value.trim();
+    const claim_pair=Array.from(dlg.querySelectorAll("[data-pair]"),el=>el.value);
+    if(!c&&(!verification_method||!rationale||new Set(claim_pair).size!==2))
+      return toast(uiLabel("请选择两条不同结论，填写分歧点和最小验证步骤"),true);
+    save.disabled=true;
+    try{
+      await meshPost("/api/missions/"+encodeURIComponent(mid)+(c?"/claims/"+encodeURIComponent(c.claim_id):"/ledger"),
+        c?{rationale,verification_method,expected_updated_at:c.updated_at}:
+        {category:"disagreement",claim_pair,summary:rationale,verification_method});
+      dlg.close();
+      await fetchMissionEvidenceData(mid);
+      lastMainHash="";await refresh(true);
+    }catch(e){toast(uiNotice(e.message),true);save.disabled=false;}
+  };
+}
+
 function renderEvidenceView(detail) {
   const m = detail.mission;
   const mid = m.mission_id;
+  selectEvidenceDraft(mid);
   const claimsPack = collabCache.claimsByMission[mid] || { claims: [], summary: detail.claims_summary || { counts: {}, needs_verification: [] } };
   const claims = claimsPack.claims || [];
   const summary = claimsPack.summary || detail.claims_summary || { counts: {}, needs_verification: [] };
   const ledger = collabCache.ledgerByMission[mid] || [];
   const metrics = collabCache.metricsByMission[mid];
   const messages = detail.messages || [];
+  const original=(c)=>{
+    const msg=messages.find(x=>x.message_id===c.source_message_id);
+    return msg?'<details><summary>'+uiLabel("查看原文")+' · '+esc(c.source_message_id)+'</summary>'+
+      '<div style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow:auto">'+esc(msg.body)+'</div></details>':"";
+  };
+  const disputes=(summary.disagreements||[]).filter(e=>e.positions?.length===2).map(e=>
+    '<section class="disclosure-box" data-dispute><strong>'+esc(e.summary)+'</strong>'+
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:12px;margin:8px 0">'+
+    e.positions.map(p=>'<div style="min-width:0;overflow-wrap:anywhere"><b>'+esc(actorOf(p.author_agent).name)+'</b> · '+
+      esc(uiLabel(p.status_label))+'<div>'+esc(p.claim_text)+'</div>'+
+      (p.rationale?'<small>'+esc(p.rationale)+'</small>':"")+original(p)+'</div>').join("")+
+    '</div><b>'+uiLabel("最小验证步骤")+'</b> · '+esc(e.verification_method)+'</section>').join("");
 
   const msgOptions = '<option value="">—</option>' + messages.map(function(msg) {
     const preview = String(msg.subject || msg.body || "").replace(/\s+/g, " ").slice(0, 42);
@@ -167,17 +454,24 @@ function renderEvidenceView(detail) {
   }).join("");
 
   const metricsCard = '<div class="surface-card">' +
+    (Object.keys(m.brief?.stage_advice||{}).length?'<details><summary>'+uiLabel("强度建议")+'</summary><small>'+
+      uiLabel("只记录在任务书中，实际强度须在客户端确认。")+'</small>'+
+      Object.entries(m.brief.stage_advice).map(([a,phases])=>'<div>'+esc(actorOf(a).name)+" · "+
+        Object.entries(phases).map(([k,v])=>effortPhase(k)+" "+esc(v)).join(" · ")+'</div>').join("")+'</details>':"")+
     '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">' +
       '<strong>' + uiLabel("任务观测指标（只统计本机可观测事实）") + '</strong>' +
+      '<button type="button" class="btn sm" data-act="compare-missions">' + uiLabel("对比任务") + '</button>' +
       '<button type="button" class="btn sm" data-act="cleanup-mission-attachments">' + IC.clean + '<span>' + uiLabel("清理本任务本地暂存附件") + '</span></button>' +
     '</div>' +
     '<div class="metrics-grid">' +
+      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("提案与互评请求数") + ' / '+uiLabel("主责交接")+'</div><div class="metric-val">' + esc(metrics ? metrics.phase_requests+" / "+metrics.handoffs : "—") + '</div></div>' +
       '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("总作业数") + '</div><div class="metric-val">' + esc(metrics ? metrics.total_jobs : (detail.jobs || []).length) + '</div></div>' +
       '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("重试次数") + '</div><div class="metric-val">' + esc(metrics ? metrics.retry_count : 0) + '</div></div>' +
-      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("人工补充") + '</div><div class="metric-val">' + esc(metrics ? metrics.human_followup_count : 0) + '</div></div>' +
+      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("人工补充次数 / 消息数") + '</div><div class="metric-val">' + esc(metrics ? (metrics.human_followup_batches ?? "—") + " / " + metrics.human_followup_count : "—") + '</div></div>' +
       '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("已证实/采纳") + '</div><div class="metric-val">' + esc(metrics ? metrics.verified_findings_count : ((summary.counts?.verified || 0) + (summary.counts?.adopted || 0))) + '</div></div>' +
-      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("排队/执行耗时") + '</div><div class="metric-val">' + esc(metrics ? (metrics.queue_seconds_total + "s / " + metrics.execution_seconds_total + "s") : "—") + '</div></div>' +
-      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("Token / 费用") + '</div><div class="metric-val" style="font-size:12px;color:var(--text-3)">' + uiLabel("未知（宿主未上报）") + '</div></div>' +
+      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("任务历时（含等待）") + '</div><div class="metric-val">' + esc(metrics?.elapsed_seconds != null ? metrics.elapsed_seconds + "s" : "—") + '</div></div>' +
+      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("各作业累计排队 / 执行") + '</div><div class="metric-val">' + esc(metrics ? (metrics.queue_seconds_total + "s / " + metrics.execution_seconds_total + "s") : "—") + '</div></div>' +
+      '<div class="metric-tile"><div class="metric-lbl">' + uiLabel("Token / 费用") + '</div><div class="metric-val" style="font-size:12px;color:var(--text-3)">' + esc(formatUsage(metrics)) + '</div></div>' +
     '</div>' +
   '</div>';
 
@@ -204,13 +498,16 @@ function renderEvidenceView(detail) {
       '</div>' +
       '<div style="font-size:13px;color:var(--text-1)">' + esc(c.claim_text) + '</div>' +
       '<div style="font-size:11.5px;color:var(--text-3)">' + uiLabel("验证方法：") + esc(c.verification_method || uiLabel("（待补充最小验证步骤）")) + '</div>' +
-      '<div class="claim-actions">' + btns + '</div>' +
+      (c.rationale?'<div>'+uiLabel("核验理由")+' · '+esc(c.rationale)+'</div>':"")+original(c)+
+      '<div class="claim-actions">' + btns + '<button class="mini-pill" data-act="edit-evidence" data-val="'+esc(c.claim_id)+'">'+uiLabel("补充核验依据")+'</button></div>' +
     '</div>';
   }).join("") : '<div class="empty-box">' + uiLabel("暂无分结论记录，可从上方选择任意回复消息拆分单条结论独立核查") + '</div>';
 
   const claimsCard = '<div class="surface-card" style="display:flex;flex-direction:column;gap:12px">' +
     '<strong>' + uiLabel("按分结论拆解与审核（多数票不等于已证实）") + '</strong>' +
     unverifiedBanner +
+    (claims.length>1?'<button class="btn sm" data-act="link-claims">'+uiLabel("关联争议双方")+'</button>':"")+
+    disputes +
     '<div class="form-grid">' +
       '<label class="field-box"><span class="field-lbl">' + uiLabel("关联消息") + '</span>' +
         '<select class="modern-input" data-bind="claim-src">' + msgOptions + '</select>' +
@@ -268,6 +565,22 @@ function renderEvidenceView(detail) {
 }
 
 async function handleCollabAction(act, btn, val) {
+  if(act==="link-claims"||act==="edit-evidence"){
+    const mid=activeMissionDetail?.mission?.mission_id;
+    if(mid)editEvidence(mid,act==="edit-evidence"?val:"");
+    return true;
+  }
+  if (act === "compare-missions") {
+    compareMissions(activeMissionDetail?.mission);
+    return true;
+  }
+  if (act === "suggest-team") {
+    if(!S.submitting&&!btn.disabled){
+      btn.disabled=true;
+      try{await previewTeam();}finally{btn.disabled=false;}
+    }
+    return true;
+  }
   if (act === "set-nm-workflow") {
     const nm = S.newMission;
     nm.workflowMode = val;
@@ -314,7 +627,8 @@ async function handleCollabAction(act, btn, val) {
   if (act === "add-claim") {
     const mid = activeMissionDetail?.mission?.mission_id;
     if (!mid) return true;
-    const src = collabCache.draftClaim.source_message_id;
+    const draft=collabCache.draftClaim;
+    const src = draft.source_message_id;
     const txt = (collabCache.draftClaim.claim_text || "").trim();
     if (!src || !txt) { toast(uiLabel("请先选择关联消息并填写结论正文"), true); return true; }
     try {
@@ -323,8 +637,8 @@ async function handleCollabAction(act, btn, val) {
         claim_text: txt,
         verification_method: (collabCache.draftClaim.verification_method || "").trim()
       });
-      collabCache.draftClaim.claim_text = "";
-      collabCache.draftClaim.verification_method = "";
+      draft.claim_text = "";
+      draft.verification_method = "";
       toast(uiLabel("分结论已创建"));
       await fetchMissionEvidenceData(mid);
       lastMainHash = "";
@@ -348,7 +662,8 @@ async function handleCollabAction(act, btn, val) {
   if (act === "add-ledger") {
     const mid = activeMissionDetail?.mission?.mission_id;
     if (!mid) return true;
-    const sum = (collabCache.draftLedger.summary || "").trim();
+    const draft=collabCache.draftLedger;
+    const sum = (draft.summary || "").trim();
     if (!sum) { toast(uiLabel("请先填写记录摘要"), true); return true; }
     try {
       await meshPost("/api/missions/" + encodeURIComponent(mid) + "/ledger", {
@@ -356,7 +671,7 @@ async function handleCollabAction(act, btn, val) {
         summary: sum,
         source_message_id: collabCache.draftLedger.source_message_id || null
       });
-      collabCache.draftLedger.summary = "";
+      draft.summary = "";
       toast(uiLabel("共享任务记录已保存"));
       await fetchMissionEvidenceData(mid);
       lastMainHash = "";
@@ -367,13 +682,19 @@ async function handleCollabAction(act, btn, val) {
   if (act === "cleanup-mission-attachments") {
     const mid = activeMissionDetail?.mission?.mission_id;
     if (!mid) return true;
-    if (!confirm(uiLabel("确认清理本任务的本地暂存附件目录？仅删除本任务独享的附件副本，不会影响对话记录或原目录文件。"))) return true;
-    try {
-      const res = await meshPost("/api/missions/" + encodeURIComponent(mid) + "/cleanup-attachments", {});
-      toast(uiLabel("已清理附件（移除 ") + (res.removed_bundles || 0) + uiLabel(" 组）"));
-      lastMainHash = "";
-      await refresh(true);
-    } catch (err) { toast(err.message || uiLabel("清理附件失败"), true); }
+    const d=meshDialog(uiLabel("清理本任务本地暂存附件"),'<p>'+uiLabel("保留待处理、共享及所选时段内的附件。清理只影响本机暂存副本，正文与原始文件保留。")+'</p>'+
+      '<select id="retainFiles" class="modern-input">'+[[7,uiLabel("保留最近 7 天")],[30,uiLabel("保留最近 30 天")],[1,uiLabel("保留最近 24 小时")],[0,uiLabel("清理所有可移除的副本")]].map(([days,text])=>'<option value="'+days+'">'+text+'</option>').join("")+'</select>'+
+      '<div><button type="button" class="btn" data-back>'+uiLabel("取消")+'</button> <button type="button" class="btn primary" data-clean>'+uiLabel("确认清理")+'</button></div>');
+    d.querySelector("[data-back]").onclick=()=>d.close();
+    d.querySelector("[data-clean]").onclick=async()=>{
+      const days=Number(d.querySelector("#retainFiles").value);
+      d.close();
+      try {
+        const res=await meshPost("/api/missions/"+encodeURIComponent(mid)+"/cleanup-attachments",{keep_days:days});
+        toast(uiLabel("已移除 / 保留 / 清理失败（组）")+" "+[res.removed_bundles,res.retained+res.skipped_shared,res.failed].join(" / "),!!res.failed);
+        lastMainHash="";await refresh(true);
+      } catch(err) {toast(uiNotice(err.message)||uiLabel("清理附件失败"),true);}
+    };
     return true;
   }
   return false;

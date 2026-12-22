@@ -11,6 +11,7 @@ The source and Windows archives carry the following notices for the packaged run
 | Component | Role | Included notice |
 |---|---|---|
 | CPython | Interpreter and standard library | [Python](licenses/Python.txt) |
+| pypdf 6.21.4 | Optional PDF text preview in a separate process | [pypdf](licenses/pypdf.txt) |
 | PyInstaller | Executable bootloader and distribution exception | [PyInstaller](licenses/PyInstaller.txt) |
 | Tcl and Tk | Native folder chooser | [Tcl/Tk](licenses/Tcl-Tk.txt) |
 | websocket-client 1.8.0 | Optional Codex shared-session transport, Apache-2.0 | [websocket-client](licenses/websocket-client.txt) |

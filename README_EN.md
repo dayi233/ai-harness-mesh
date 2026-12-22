@@ -1,14 +1,19 @@
 # AI Harness Mesh
 
-**v1.8.0 · Windows x64 public beta**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.8.0.md) · [Test record](TEST-REPORT-1.8.0.md)
+**v1.8.3 · Windows x64 Release**　[中文](README.md) · [MIT](LICENSE) · [Release notes](RELEASE-1.8.3.md) · [Test record](TEST-REPORT-1.8.3.md)
 
 Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
+
+**Validation scope.** This release passed both live real-client checks and isolated multi-environment suites: live **Codex** completed read-only replies, native mid-turn cancellation (`turn/interrupt`, zero forged replies), same-session continuation, and multi-round live **Antigravity ↔ Codex** Mesh consultation; **DSH Web** wrote, adopted and rolled back a file, while **DSH headless** passed 3-turn isolated resume with model/effort switching; **Cursor** passed live GUI MCP (23 tools) and a 2-turn `bridge_status`/`bridge_inbox` chat, and **VS Code** passed native `MCP: List Servers` startup (`Running`, 23 tools) alongside existing MCP servers; **WSL 2 Ubuntu 22.04** validated real Linux Codex + DSH Web across all three parallel-write scenarios (independent files, conflict block, and mid-turn exit blocking partial adoption). Windows Codex native writes and Antigravity global desktop default write-back remain host-bounded. See the [client matrix](CLIENT-MATRIX.md) and [test record](TEST-REPORT-1.8.3.md).
+
+**Connection checks.** Start DSH Web or Desktop once to initialize a profile. Mesh can then detect the saved configuration while the client is closed. Automatic pickup requires a running client. If it is already open, compare the home directory, profile, console address and heartbeat in Settings. Antigravity checks the local service separately from MCP and pauses pickup on disconnection.
 
 ## Try it
 
 **Switch languages.** The console opens in Simplified Chinese the first time. Select **EN** in the top bar for English or **中文** to switch back. The same control appears in **Settings → Connections → Language**. The browser remembers your preference at the same console address. Changing languages keeps drafts and attachments intact. Task content, responses, model IDs and some host diagnostics stay in their original language.
 
 1. Extract the entire Windows package to a stable directory. Keep the plugin folder beside `AI-Harness-Mesh.exe` and double-click the executable. The binary is unsigned. Verify its SHA-256 before running it. For the source distribution, use Python 3.10+ and run `python app_launcher.py` from the project root. Add `--browser` for browser mode. The default URL is `http://127.0.0.1:8765`.
+   For PDF previews and shared Codex sessions in the source build, run `python -m pip install pypdf==6.21.4 websocket-client==1.8.0` in the same Python environment. DOCX previews use the standard library.
 2. Install and sign into the clients you want to use. Connect only those clients in the agent hub. Registration changes host configuration. Restart the relevant clients and check the registration, heartbeat and model catalog in Settings.
 3. Choose manual progression and a disposable project. Ask two clients to verify a stock count starting at 32, adding 15 and removing 9, with a reverse calculation and a way to prevent double counting. Specify read-only work with no tools. Review both proposals, start peer review, choose a lead, leave write grants empty and approve.
 4. Expect 47 then 38, a check back to 32 and a concrete rule such as unique transaction IDs. A reply can describe a failure. Verify the outcome before clicking acceptance.
@@ -19,58 +24,57 @@ Native conversation support means actual proposals and follow-up reviews were re
 
 | Client | Conversation support | Model and effort controls |
 |---|---|---|
-| OpenAI Codex | Native app-server sessions, streaming and image input. The console retains the mission session through acceptance | Client defaults, loaded bound sessions and explicitly selected shared sessions. Independent unsent desktop choices remain outside this scope |
-| Google Antigravity | Native sidecar. A Claude model completed a real three-client mission | Explicit dispatch model ID with actual model readback. No complete catalog, independent effort selector or desktop-default writeback |
-| DeepSeek Harness | Native Web Cordis integration. Desktop and headless require separate checks | Host-reported defaults and session settings. Installed and development Web clients switched models against a local test provider. A separate live task used a real provider |
-| Claude Code | Partial read-only CLI integration, awaiting live multi-turn validation | CLI catalog and user settings, subject to environment overrides |
-| OpenCode | Partial integration, awaiting native chat validation | Explicit provider models in user JSON and the global default. No JSONC, session or effort control |
-| DS Bot | Requires a compatible Cordis host. Live acceptance pending | Depends on host reports and acknowledgements |
-| Cursor, VS Code, CodeBuddy, CodeBuddy Pro, Gemini CLI, Windsurf, Cline, Roo Code, Trae, Zed, Kimi Code, Qwen Code | Discovery and simulated protocol tests. MCP-only clients require in-client handling | Real-time controls require host adapters and per-client validation |
+| OpenAI Codex | Native app-server sessions, streaming, native mid-turn cancellation (`turn/interrupt`) with same-session continuation, and image input. The console retains the mission session through acceptance | Client defaults, loaded bound sessions and explicitly selected shared sessions. Independent unsent desktop choices remain outside this scope |
+| Google Antigravity | Sidecar with live Antigravity ↔ Codex Mesh consultation and in-window guidance sync. The CLI directory and local history are separate | Dispatch an ID or opt in to CLI default synchronization. Effort requires matching model variants. Global desktop default write-back remains host-bounded |
+| DeepSeek Harness | Native Web Cordis integration plus isolated 3-turn `headless` resume with model/effort switching. Desktop requires separate checks | Host-reported defaults and session settings. Installed and development Web clients switched models against a local test provider |
+| Claude Code | Read-only CLI, two-turn sessions, streaming, native mid-turn cancellation (subprocess termination + resume), HTTP 400 recovery, and image delivery tested on two versions with a local provider | User defaults and version-specific per-model effort. Environment overrides block edits. Active desktop selections stay separate |
+| OpenCode | Read-only CLI. Automatic pickup is off by default. Two versions resumed a conversation, passed native mid-turn cancellation, HTTP 400 recovery, and sent native images | Explicit, enabled models in user JSON or JSONC. Mesh saves a variant per model for its own requests. Client defaults only store the model |
+| DS Bot | Explicit text chat with a chosen Bot on the local API. Reconnect and HTTP 400 recovery tested on 0.4.13. Check existing host tool grants first | Does not modify model or effort. Cordis registration and dedicated chat are independent |
+| Cursor and VS Code | Live GUI MCP verified: Cursor loaded 23 tools green and completed a 2-turn `bridge_status`/`bridge_inbox` chat; VS Code started `harness_bridge` natively (`Running`, 23 tools) alongside existing MCP servers | Manual MCP pickup; model selection remains managed by each IDE |
+| Kimi Code and Qwen Code | Native CLI sessions retained context across two local model turns. Both requested MCP initialization and tools/list | Manual pickup in Mesh. Automatic delivery and live model settings remain unverified |
+| Gemini CLI | Listed the registration but disabled the server in an untrusted folder | No model call |
+| WorkBuddy, WorkBuddy AI, Windsurf, Cline, Roo Code, Trae and Zed | Tested profile edits, generated server commands and removal with temporary profiles | Host sessions remain unverified |
 
-Select a client under Settings to see the scope below its controls. Set up Codex shared sessions on the same running service and the same loaded thread. Install `websocket-client==1.8.0` for this optional source feature. For DSH, refresh older plugins and restart the host. For Antigravity enable both sync and dispatch, then select a previously observed ID or enter one your account supports. The live test used `claude-opus-5-5-medium`. The host determines availability. See [adapter notes](ADAPTERS.md).
+## Model settings
 
-**Known Windows limitation** — Codex acknowledged the approved directory and workspace write mode in the live check, but the host denied file creation. Start with a read-only mission. Directory writes remain experimental. Check the actual files before accepting a result or retrying a failed handoff.
+- The scope below the model and effort controls identifies which setting you are editing. A session acknowledgement, a selected option and an execution report carry different information. Missing values remain unconfirmed.
+- Open the Codex advanced settings to choose an explicitly loaded session on the same service. Reloading the same tab rechecks that ID. If it is no longer available, choose another session or explicitly return to defaults. The optional source integration uses `websocket-client==1.8.0`.
+- Check the DSH plugin in advanced settings and restart the Web host after updating. The normal card offers an update when the plugin check reports a problem.
+- Antigravity has separate switches for reply sync and active dispatch. You can specify a model ID or link the standalone CLI preference. Mesh refreshes the catalog before writing the default and verifies the saved value. Refresh after account or configuration changes. When dispatch is unavailable, confirm whether to queue a request. Verify the independent desktop selection in the host. See [adapter notes](ADAPTERS.md).
 
-## Available in 1.8.0
+## Review code changes
 
-- **Controlled parallel development via isolated Git worktrees (`mesh_worktree.py` & `mesh_worktree_ui.py`):** Provisions per-member Git worktrees strictly from the intersection of user-approved charter write grants, RW mounts, and the mission's Git repository while keeping the user's original uncommitted edits untouched. Automatically falls back to `single_writer_fallback` when a directory is not a Git repository or has no initial commit.
-- **Real Git conflict matrix, selective adoption, safe rollback & unified testing:** Detects file-level and line-level merge conflicts with zero disk mutation (`git apply --check`), blocks out-of-scope edits, credential files, and overlaps with dirty main-repo files, supports selective adopt / reject / abandon / reversible rollback, and runs human-triggered bounded tests (`shell=False`) inside member worktrees or the merged main repository.
-- **22 MCP tools & Codex execution trace:** Added read-only `bridge_worktree_status` (keeping all worktree mutations strictly human-only in the Console UI) and wired host-reported `actual_model` / `actual_effort` recording in `codex_appserver_bridge.py`.
+1. Use a trusted Git repository with an initial commit. Mount it as a write candidate and add a separate read-only reference directory. Keep an unrelated uncommitted file to check preservation.
+2. Approve an existing directory for each writer in the charter. Open the changes tab and create a worktree for each member. Confirm the exact directory and dispatch separately. Creating a worktree does not invoke a model. Each DSH session supports one approved directory. Other hosts without controlled dispatch require manual edits in the worktree.
+3. Review file lists, conflicts and diffs before applying a change. A change since preview requires a fresh review. Test results are linked to the reviewed content. Tests run project code locally. Run only trusted commands and projects.
+4. Apply one member’s changes at a time and test the main checkout. File verification checks for a nonempty file and compares read-only folder snapshots. Review contents yourself. Finish pending work and decide how to handle outstanding changes before accepting the mission. Rollback checks that the reverse patch can be applied. Discard removes the member checkout and temporary branch.
+   Standard `unittest` and `pytest` runs must show a real pass. Help, collection only, zero tests, a fully skipped run or a missing summary cannot satisfy this check. Inspect the host report when a sandbox fails or a writing turn produces no reviewable change.
+5. Without Git or an initial commit, only one member keeps a write grant, with preference for the lead. Windows Codex writes remain experimental. Start with read-only tasks and verify the actual files before any retry.
 
-## Previously in 1.7.0
+## Collaboration features
 
-- **Backend mission orchestrator & workflow depth (1.6.x):** Mission policies (`single`, `quick_review`, `full_team`), presets (`quick_review`, `deep_review`, `cost_saving`), and a background `MissionOrchestratorWorker` advance authorized read-only phases even when no console tab is open, while pausing on write candidates/RW mounts or reply-length overflow and never auto-resolving missions.
-- **Evidence-first collaboration & per-claim review (1.7.x):** Optional anonymous peer review (`方案 A/B/C` in prompts while preserving real authors on the bus), per-claim review board (`pending`, `verified`, `adopted`, `rejected`, `unreproducible`; majority vote never counts as verification), mission-scoped shared ledger automatically injected into replacement handoffs with zero cross-mission leakage, follow-up directive stage indicators (`queued` vs `next_turn`), honest local metrics (`token_usage="unknown"` when unreported), pre-send recipient/data-scope disclosure, and per-mission local attachment cleanup.
-- **Expanded MCP mission tools (21 total):** Added `bridge_create_mission`, `bridge_dispatch_mission`, `bridge_mission_progress`, `bridge_cancel_mission`, `bridge_request_acceptance`, and `bridge_manage_claims` with strict read-only creation and human-only final acceptance invariants.
-- **Modularized console frontend:** Extracted `mesh_ui_styles.py` and `mesh_collab_ui.py` from `bridge_gui.py`.
-
-## Previously in 1.6.0
-
-- **Unified readiness & three-layer tracking (1.5.1):** The console UI and MCP server share one 6-state readiness evaluator (Ready / Busy / Sync only / Starting / Needs attention / Unconfirmed) and surface pre-dispatch reasons (such as Antigravity sync-only mode). Query separated Message, Job, and Artifact layers by `job_id` or `message_id` via `/api/track` or `bridge_query_status`.
-- **Error taxonomy, timing breakdown & safe recovery (1.5.2):** Categorizes quota exhaustion, rate limits, busy sessions, host write denials, network interruptions, cold starts, and stalls; separates queue, first-response, stall, and total duration; blocks duplicate dispatch while claims or streams are active; distinguishes stopped dispatch from host stop confirmation; adds isolated RO/RW disk delivery verification with redacted evidence export.
-- **Simplified settings cards & 4-layer model verification (1.6.0):** Daily cards focus on connection, readiness, model/effort, and auto-sync while folding paths, heartbeats, and raw IDs into an expandable Advanced section. Hides the DSH plugin update button when healthy. Adds optional `agy models` discovery, lossless effort handling, scope/readback labels, and mismatch notices.
-- **DSH 0.3+ Cordis compatibility:** Populates `id` on user messages and adapts to `installModelSelectionFn` arity.
-
-- Switch between English and Simplified Chinese in the agent hub, mission editor, chat, charter, settings and audit views. The translations ship with the application. Switching languages makes no calls to a model or translation service.
-- Parallel proposals, optional reviews, per-member roles and grants, human acceptance, replacement, retry, cancellation and local diagnostics. Automatic progression needs an open console page.
-- Send follow-ups to one member or the confirmed team. Withdraw an unclaimed directive. Work already running in a client may continue after cancellation.
-- Add existing directories as RO references or RW candidates. RW requires manual authorization for each member. Mounting shares local paths. Effective permissions depend on the host and its runtime policy.
-- Paste or drop up to six files totaling 12 MiB. Compatible Codex models receive image input. Other attachments use local paths. Preview ZIP archives and select entries, up to 500 entries and 48 MiB expanded. Leaving the selection empty sends the archive path.
+- Choose a single member, quick review or full team. Server-side progression continues while the local service runs, even if you close the browser tab. Write grants and final acceptance require a person. Review can pause for long replies or unavailable participants.
+- Compare independent proposals and optional anonymous reviews. Track evidence, separate findings and decisions, link two opposing claims with expandable source text and verification steps, isolate unsent drafts per mission, and guard concurrent claim updates with `expected_updated_at`. Failed or interrupted worktree dispatches cannot be adopted directly. A replacement receives the current mission’s handoff. Retries check for active work and late replies.
+- The 23 MCP tools include read-only team/effort suggestions and worktree status. The console handles creation, write dispatch, applying changes, rollback and tests.
+- Pause future pickups for one, several or all mission members, or natively cancel an in-flight turn from the live stream card (`POST /api/thread/<tid>/cancel-turn`: Codex `turn/interrupt`, Claude Code / OpenCode subprocess stop, zero forged replies, same-session continuation; upstream charges remain governed by providers). You can quote a message or brief, preview the excerpt, send to selected members and withdraw an unclaimed follow-up. Acknowledgment, a reply and explicit reports of application are separate events. Members can report application now, deferral or non-application.
+- Open **Evidence & claims → Compare missions** and choose up to two other runs of the same task. The table reads their metrics without sending answers to participants. Refresh active runs manually. Closing the dialog clears your selections.
+- Elapsed time includes waiting. Per-job durations are cumulative. A group follow-up counts as one submission and several messages. A dash indicates missing grouping information in an old record. Reported turn tokens/costs from Claude Code and OpenCode are aggregated transparently (marking partial coverage when some requests lack reports), Codex last-request tokens are listed separately, and missing telemetry stays unknown. Check for duplicate claims before interpreting counts of verified or adopted findings.
+- Up to six nonempty files may total 12 MiB. Compatible Codex, Claude Code and OpenCode models can receive images. Preview UTF-8 text, code or logs up to 32 KiB in total. Select up to 12 PDF pages or extract visible DOCX body text. When sending the confirmed text excerpt, the original document stays local. Image-only PDFs need manual transcription. Encrypted files and unsupported structures are rejected for extraction. DS Bot chat accepts text only. ZIP selection supports 500 entries and 48 MiB expanded. Pending and shared files survive cleanup. Conversation text remains in history.
+- Preview a team suggestion based on selected members, readiness and task needs. Apply it to an editable draft. Request counts cover proposals, peer review and lead handoff. Token usage and cost remain unknown without host reports.
 
 ## Upgrades and feedback
 
 Close older instances and back up host settings and `~/.ai-harness-bridge`. Update registrations after moving files. Keep local databases, original logs, private screenshots, host backups and attachments out of issues and commits.
 
+Use `db-info` for a read-only check, `db-backup` to save committed data including WAL and `db-restore` to verify a snapshot into a new inactive file. Keep attachments, worktrees, native sessions and client settings separately. See the [recovery guide](RECOVERY.md).
+
 Help test DSH Desktop, other Antigravity models, Codex shared sessions and clients awaiting native validation. File a compatibility report or bug in GitHub Issues with versions, steps, expected and observed results, and reproducibility. Share only reviewed and redacted diagnostics. [Test guide](TESTING.md) · [Privacy](SECURITY.md)
 
 ## Roadmap
 
-- **1.5.x** — Compatibility fixes, recovery after restarts and interrupted model responses.
-- **1.6.x** — Live validation of Claude Code, OpenCode and DS Bot, including model readback and session continuity.
-- **1.7.x** — Additional host adapters, ACP, multimodal input and workspace permissions.
-- **2.0** — Stability review covering longer runs, upgrades and additional operating systems.
-
-These are plans. The client table above describes the current release.
+- **1.8.x** — Verify Windows Codex writes and limits. Check DSH Desktop and Antigravity catalog accuracy across profiles.
+- **1.9.x** — Collect longer runs, upgrade and rollback evidence, and more native client results.
+- **2.0** — Evaluate stability, migrations and support on other platforms.
 
 ## Acknowledgements
 

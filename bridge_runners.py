@@ -231,6 +231,8 @@ def delegate_headless_task(
                 f"Members: {sorted(members)}."
             )
         charter_role = members[target_harness]
+        if permission_mode == "workspace-write" and charter.get("isolation_mode") == "git_worktree":
+            raise ValueError("隔离写入须由操作者从代码变更审阅页派发，不可直接写入主目录")
         if mounts and permission_mode == "workspace-write":
             write_paths = validate_write_paths(
                 mounts, write_paths, grants=charter_role.get("allowed_write_paths") or []

@@ -13,16 +13,20 @@ Works out-of-the-box across Antigravity 2.0 App, Antigravity IDE, and manual dae
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from mesh_models_v2 import agy_link_blocked, agy_next_model
+from mesh_agy_turns import native_input, mirror_native, report_turn
 from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -35,6 +39,15 @@ from bridge_config import agy_dispatch_enabled, agy_model_id, load_overrides, ST
 from bridge_missions import collect_phase_messages
 
 BRIDGE_PROMPT_PREFIX = "[来自全网状总控制台 /"
+
+
+def _dispatch_failure_message(error: Exception) -> str:
+    # TimeoutExpired includes the complete command line, including the prompt.
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return "侧边栏投递等待超时，执行状态待核实。请先查看原会话，确认未执行后再手动重试。"
+    if isinstance(error, (ConnectionError, http.client.HTTPException)):
+        return "侧边栏连接中断，执行状态待核实。请先查看原会话，确认未执行后再手动重试。"
+    return "侧边栏会话投递失败。请检查反重力连接和原会话状态，未自动改用其他会话。"
 
 
 def _start_sidecar_health_server_if_needed() -> Optional[ThreadingHTTPServer]:
@@ -69,19 +82,28 @@ def _call_conversation_service(method: str, payload: Dict[str, Any]) -> Dict[str
             "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not present in process environment. "
             "Restart Antigravity so the plugin sidecar starts automatically, or launch from an Antigravity session."
         )
-    url = f"http://{ls_addr}/product.v1.ConversationService/{method}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    # This is a local HTTP RPC. urllib's default opener also instantiates an
+    # HTTPS handler, which can fail in packaged hosts with a missing CA file.
+    # Keep the host's credential on loopback, with no proxies or redirects.
+    address = re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})", ls_addr, re.I)
+    if not address or not 1 <= int(address[2]) <= 65535:
+        raise ValueError("Expected a loopback Antigravity listener with a port.")
+    host = "::1" if address[1] == "[::1]" else "127.0.0.1"
+    conn = http.client.HTTPConnection(host, int(address[2]), timeout=15)
+    try:
+        conn.request("POST", f"/product.v1.ConversationService/{method}",
+                     body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                     headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                              "x-antigravity-csrf-token": csrf, "Connection": "close"})
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Antigravity local RPC returned HTTP {resp.status}")
+            result = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(result, dict):
+                raise ValueError("Invalid Antigravity RPC response")
+            return result
+    finally:
+        conn.close()
 
 
 def _resolve_agentapi_invocation() -> Optional[List[str]]:
@@ -294,6 +316,9 @@ def _dispatch_to_sidebar(
                     {"thread_id": tid, "synced_user_steps": [], "synced_reply_steps": []},
                 )
                 entry["thread_id"] = tid
+                if entry.get("last_model") and "last_reported_at" not in entry:
+                    entry["last_requested_model"] = entry.get("requested_model") or ""
+                    entry["last_reported_at"] = entry.get("dispatched_at") or 0
                 entry["requested_model"] = model
                 entry["pending_msg_id"] = msg["message_id"]
                 entry.pop("idle_since", None)
@@ -463,39 +488,35 @@ def _sync_conversations_once(bus: BridgeBus, store: AgyTurnStateStore, *, pendin
         synced_replies: List[int] = entry.setdefault("synced_reply_steps", [])
 
         # 1. Sync manual in-window user guidance typed directly inside Antigravity UI
-        pending_guidance = False
-        last_user_guidance_step = -1
+        native_user = None
+        native_pairs = {}
         for st in () if pending_only else steps:
             sidx = int(st.get("step_index") or 0)
             src = str(st.get("source") or "")
             stype = str(st.get("type") or "")
-            if stype == "USER_INPUT" and "USER" in src:
-                txt = str(st.get("content") or "").strip()
+            if stype == "USER_INPUT":
+                native_user = None
+                if "USER" not in src:
+                    continue
+                txt, selection = native_input(st.get("content"))
                 if not txt:
                     continue
-                if txt.removeprefix("<USER_REQUEST>").lstrip().startswith(BRIDGE_PROMPT_PREFIX):
+                if txt.startswith(BRIDGE_PROMPT_PREFIX):
                     if sidx not in synced_users:
                         synced_users.append(sidx)
                         dirty = True
                     continue
+                native_user = (sidx, selection)
                 if sidx not in synced_users:
+                    mirror_native(bus, conv_id, entry, st, text=txt)
                     synced_users.append(sidx)
                     dirty = True
-                    g_msg = bus.send_message(
-                        sender="user",
-                        recipient="antigravity",
-                        kind="guidance",
-                        subject="[antigravity 端内人工指导]",
-                        body=txt,
-                        thread_id=tid,
-                        authorization_source="In-window user guidance inside Antigravity",
-                        allow_duplicate=True,
-                    )
-                    bus.ack_messages("antigravity", [g_msg["message_id"]])
-                    pending_guidance = True
-                    last_user_guidance_step = sidx
-                else:
-                    last_user_guidance_step = max(last_user_guidance_step, sidx)
+            elif native_user and _final_response(st) and sidx > native_user[0]:
+                # Multiple turns may land between two polls. Preserve the final
+                # reply of each, bounded by its own native user input.
+                native_pairs[native_user[0]] = (native_user[1], st)
+            elif native_user and _host_error(st):
+                native_pairs.pop(native_user[0], None)
 
         # 2. While conversation is actively running, mirror live streaming preview to Command Center
         if run_state != "RUN_STATE_IDLE":
@@ -547,21 +568,9 @@ def _sync_conversations_once(bus: BridgeBus, store: AgyTurnStateStore, *, pendin
                     reply_body = str(chosen.get("content") or "").strip()
                     if reply_body:
                         parent = bus.get_message(pending_msg_id)
-                        actual = chosen.get("model")
-                        try:
-                            actual = agy_model_id(actual)
-                        except ValueError:
-                            actual = ""
-                        entry["last_model"] = actual
                         requested = entry.get("requested_model") or ""
-                        bus.record_model_trace(
-                            "antigravity",
-                            thread_id=tid,
-                            requested_model=requested,
-                            actual_model=actual,
-                            next_pending_model=load_overrides().get("agy_dispatch_model") or "",
-                            verification="dispatch_only",
-                        )
+                        actual = report_turn(bus, entry, chosen, requested=requested,
+                                             message_id=pending_msg_id, next_model=agy_next_model())
                         label = actual or "宿主未报告模型"
                         if requested and actual and actual != requested:
                             label += f" · 与请求 {requested} 不同"
@@ -584,29 +593,20 @@ def _sync_conversations_once(bus: BridgeBus, store: AgyTurnStateStore, *, pendin
                         entry["pending_msg_id"] = None
                         entry["baseline_step"] = max(int(s.get("step_index") or 0) for s in steps)
                         dirty = True
-        elif pending_guidance or last_user_guidance_step >= 0:
-            # Mirror Antigravity's adjusted answer after human in-window guidance
-            after_g = [
-                st
-                for st in steps
-                if int(st.get("step_index") or 0) > last_user_guidance_step
-                and _final_response(st)
-                and int(st.get("step_index") or 0) not in synced_replies
-            ]
-            if after_g:
-                chosen_g = after_g[-1]
+        else:
+            for selection, chosen_g in native_pairs.values():
                 g_step = int(chosen_g.get("step_index") or 0)
+                if g_step in synced_replies or g_step <= baseline:
+                    continue
+                with bus.transaction():
+                    msg_id, created = mirror_native(
+                        bus, conv_id, entry, chosen_g,
+                        text=str(chosen_g["content"]).strip(), response=True,
+                    )
+                    if created or g_step > entry.get("last_model_step", -1):
+                        report_turn(bus, entry, chosen_g, message_id=msg_id, native=True,
+                                    requested=selection, next_model=agy_next_model())
                 synced_replies.append(g_step)
-                bus.send_message(
-                    sender="antigravity",
-                    recipient="user",
-                    kind="status",
-                    subject="[antigravity 已采纳端内指导]",
-                    body=str(chosen_g.get("content") or "").strip(),
-                    thread_id=tid,
-                    authorization_source="Antigravity in-window guidance response sync",
-                    allow_duplicate=True,
-                )
                 dirty = True
 
         if stamp and not pending_msg_id and run_state == "RUN_STATE_IDLE":
@@ -623,29 +623,66 @@ def main() -> int:
     parser.add_argument("--test-list", action="store_true", help="Verify ConversationService connectivity and exit.")
     args = parser.parse_args()
 
-    _start_sidecar_health_server_if_needed()
-
-    if args.test_list:
-        res = _call_conversation_service("ListConversations", {"pageSize": 3})
-        print(json.dumps({"ok": True, "count": len(res.get("conversations") or [])}, ensure_ascii=False))
-        return 0
-
-    _call_conversation_service("ListConversations", {"pageSize": 1})
-
-    bus = BridgeBus(db_path=args.db)
-    with local_process_lock(STATE_DIR / "agy-listener.lock") as owns_listener:
-        if not owns_listener:
-            print("An Antigravity sidecar already owns this Mesh installation.", flush=True)
+    server = None
+    try:
+        if not args.test_list:
+            server = _start_sidecar_health_server_if_needed()
+        if args.test_list:
+            res = _call_conversation_service("ListConversations", {"pageSize": 3})
+            print(json.dumps({"ok": True, "count": len(res.get("conversations") or [])}, ensure_ascii=False))
             return 0
-        return _poll_sidecar(bus, args)
+        bus = BridgeBus(db_path=args.db)
+        with local_process_lock(STATE_DIR / "agy-listener.lock") as owns_listener:
+            if not owns_listener:
+                print("An Antigravity sidecar already owns this Mesh installation.", flush=True)
+                return 0
+            return _poll_sidecar(bus, args)
+    except Exception as exc:
+        # Packaged --noconsole children otherwise show a modal error on every
+        # supervisor restart. Do not copy credentials or RPC payloads to logs.
+        print(f"Antigravity listener failed ({type(exc).__name__}). Check the host plugin and local service.",
+              file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
 
 
 def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
     store = AgyTurnStateStore(STATE_DIR / "agy-turn-state.json")
-    print("Antigravity Universal Sidecar & Sidebar Streaming Bridge listening...", flush=True)
+    # A surviving child process is not evidence that its host is still running.
+    # Check before advertising readiness, periodically while idle, and ahead of
+    # queued work. Never retry a write RPC to establish connectivity.
+    last_probe = None
+    failures = 0
+
+    def host_ready(max_age: float) -> bool:
+        nonlocal last_probe, failures
+        if last_probe is not None and time.monotonic() - last_probe < max_age:
+            return True
+        try:
+            _call_conversation_service("ListConversations", {"pageSize": 1})
+        except (http.client.HTTPException, OSError, ValueError, RuntimeError) as exc:
+            last_probe = None
+            failures += 1
+            bus.touch_presence("antigravity", status="offline", note="agy-host-unavailable")
+            print(f"Antigravity local service unavailable ({type(exc).__name__}, {failures}/3).",
+                  file=sys.stderr, flush=True)
+            return False
+        if last_probe is None:
+            print("Antigravity local service connected.", flush=True)
+        failures = 0
+        last_probe = time.monotonic()
+        return True
 
     while True:
         try:
+            if not host_ready(20):
+                if failures >= 3:
+                    return 1  # Have the plugin supervisor supply a fresh host environment.
+                time.sleep(max(2, args.poll_interval))
+                continue
             enabled = agent_auto_sync_enabled("antigravity")
             bus.touch_presence(
                 "antigravity", status="listening" if enabled else "idle",
@@ -658,7 +695,12 @@ def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
             if enabled and agy_dispatch_enabled():
                 direct = bus.fetch_inbox("antigravity", unread_only=True, mark_read=False, limit=10, direct_only=True)
             for msg in direct:
-                if not agent_auto_sync_enabled("antigravity"):
+                if not agent_auto_sync_enabled("antigravity") or not agy_dispatch_enabled():
+                    break
+                if not host_ready(3):
+                    break
+                if not args.model and agy_link_blocked(load_overrides()):
+                    bus.touch_presence("antigravity", status="listening", note="agy-model-blocked")
                     break
                 # If this thread's conversation is currently mid-turn, wait until it reaches IDLE before injecting next round
                 ps = bus.get_peer_session(msg["thread_id"], "antigravity")
@@ -670,6 +712,14 @@ def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
                         continue
 
                 mid = msg["message_id"]
+                # A failed profile refresh must leave queued work unread and withdrawable.
+                try:
+                    target = agy_model_id(args.model) if args.model else agy_next_model(strict=True)
+                except ValueError:
+                    bus.touch_presence("antigravity", status="listening", note="agy-model-blocked")
+                    break
+                if not agent_auto_sync_enabled("antigravity") or not agy_dispatch_enabled():
+                    break
                 claim_id = bus.claim_delivery("antigravity", mid)
                 if not claim_id:
                     continue
@@ -689,10 +739,9 @@ def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
                         status_note="Antigravity 已接单，正在唤醒侧边栏会话…",
                         in_reply_to=msg["message_id"],
                     )
-                    target = agy_model_id(args.model or load_overrides().get("agy_dispatch_model"))
-                    conv_id = _dispatch_to_sidebar(bus, store, msg, model=target or None)
+                    _dispatch_to_sidebar(bus, store, msg, model=target or None)
                     bus.confirm_delivery("antigravity", mid, claim_id)
-                    print(f"[dispatched] {msg['message_id']} -> conversation {conv_id}", flush=True)
+                    print("Antigravity dispatch accepted.", flush=True)
                 except Exception as exc:
                     bus.clear_live_stream(msg["thread_id"], "antigravity")
                     bus.send_message(
@@ -701,7 +750,7 @@ def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
                         kind="status",
                         in_reply_to=msg["message_id"],
                         subject="[antigravity 侧边栏派发异常]",
-                        body=f"侧边栏会话投递失败：{exc}",
+                        body=_dispatch_failure_message(exc),
                         thread_id=msg["thread_id"],
                         authorization_source="Antigravity sidebar bridge error handler",
                         allow_duplicate=True,

@@ -46,7 +46,7 @@ def _resolve_state_dir(app_root: Path) -> Path:
 
 ROOT = _resolve_app_root()
 STATE_DIR = _resolve_state_dir(ROOT)
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.3"
 CODEX_MCP_NAME = "harness_bridge_v1"
 CONFIG_FILE = STATE_DIR / "config.json"
 DEFAULT_DB_PATH = STATE_DIR / "bridge.db"
@@ -446,6 +446,8 @@ def load_overrides() -> Dict[str, Any]:
 
 def agent_auto_sync_enabled(agent_id: str, overrides: Optional[Dict[str, Any]] = None) -> bool:
     configured = load_overrides() if overrides is None else overrides
+    if agent_id == "opencode":
+        return configured.get("auto_sync_opencode") is True
     return configured.get(f"auto_sync_{agent_id}") is not False
 
 
@@ -480,7 +482,10 @@ def save_overrides(data: Dict[str, Any]) -> Dict[str, Any]:
         tmp = CONFIG_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, CONFIG_FILE)
-    clear_discovery_cache()
+    # Listener and desktop toggles cannot change executable locations.
+    # Re-scanning WindowsApps on every such click can stall the HTTP response.
+    if any(k != "codex_open_completed" and not k.startswith("auto_sync_") for k in data):
+        clear_discovery_cache()
     return current
 
 

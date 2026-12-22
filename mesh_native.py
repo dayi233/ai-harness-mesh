@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import re
 import threading
 import time
 import uuid
@@ -17,6 +18,10 @@ _pending = {}
 _gate = threading.Lock()
 
 
+class ModelUnavailable(ValueError):
+    """A normal read-side waiting state. Setting changes must still fail."""
+
+
 def _catalog(agent, fetch):
     stamp, models = _cache.get(agent, (0, []))
     if not models or time.monotonic()-stamp > 60:
@@ -30,6 +35,10 @@ def _claude_models():
     exe = find_agent_cli("claude-code")
     if not exe or not str(exe).lower().endswith(".exe") and os.name == "nt":
         raise ValueError("未找到可直接调用的 Claude Code CLI")
+    info = subprocess.run([str(exe),"--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=6, cwd=str(Path.home()), creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    match = re.search(rb"(\d+)\.(\d+)\.(\d+)", info.stdout)
+    per_model = bool(match and tuple(map(int,match.groups())) >= (2,1,251))
     request = {"type":"control_request","request_id":"mesh-init","request":{"subtype":"initialize"}}
     result = subprocess.run([str(exe),"-p","--input-format","stream-json","--output-format","stream-json",
         "--verbose","--strict-mcp-config","--tools","","--no-session-persistence"],
@@ -43,7 +52,8 @@ def _claude_models():
         if response.get("request_id") != "mesh-init":
             continue
         return [{"model":m["value"],"resolved":m.get("resolvedModel"),"name":m.get("displayName") or m["value"],
-                 "levels":m.get("supportedEffortLevels") or [],"default":m["value"]=="default"}
+                 "levels":[level for level in (m.get("supportedEffortLevels") or []) if level in ("low","medium","high","xhigh")],
+                 "perModel":per_model,"default":m["value"]=="default"}
                 for m in response["response"]["models"]]
     raise ValueError("Claude Code 未返回模型目录")
 
@@ -66,12 +76,19 @@ def _selection(models, current, change):
     return target
 
 
-def _codex(client, sid, change):
+def _codex(client, sid, change, *, still_bound=None):
+    from codex_appserver_bridge import AppServerConnectionError, CodexThreadUnavailable
     models = _catalog("codex-shared" if getattr(client,"shared_transport",False) else "codex",lambda:codex_models(client))
     default = next((m["model"] for m in models if m.get("default")), "")
     def read():
         if sid:
-            thread = client.rpc("thread/read",{"threadId":sid,"includeTurns":False})["thread"]
+            try:
+                response = client.rpc("thread/read", {"threadId":sid,"includeTurns":False})
+            except (CodexThreadUnavailable, AppServerConnectionError, ValueError, OSError):
+                raise ModelUnavailable("Codex 未能读取原会话，请核对绑定或重新打开该会话") from None
+            thread = response.get("thread") if isinstance(response, dict) else None
+            if not isinstance(thread, dict) or thread.get("id") != sid:
+                raise ModelUnavailable("Codex 返回的会话与绑定不一致，已保留原绑定")
             return {"model":thread.get("model") or "", "effort":thread.get("reasoningEffort") or ""}, {}
         response = client.rpc("config/read",{"includeLayers":True})
         config = response["config"]
@@ -80,6 +97,8 @@ def _codex(client, sid, change):
     if change:
         target = _selection(models,current,change)
         if sid:
+            if still_bound is not None and not still_bound():
+                raise ModelUnavailable("原生会话绑定已改变，请刷新后重新选择")
             client.rpc("thread/settings/update", {"threadId":sid,**target,"effort":target["effort"] or None})
         else:
             layer = next((x for x in response.get("layers") or [] if x["name"]["type"]=="user"),{})
@@ -96,60 +115,71 @@ def _codex(client, sid, change):
                      if target[f]!=current[f]]
             if edits:
                 client.rpc("config/batchWrite",{"edits":edits,"expectedVersion":layer["version"]})
-        current,_ = read()
+        try:
+            current,_ = read()
+        except (ModelUnavailable, CodexThreadUnavailable, AppServerConnectionError, OSError):
+            raise ValueError("Codex 设置已提交，回读未确认。请先在客户端核对，未自动重试") from None
         if current != target:
             raise ValueError("Codex 回读与选择不一致，请核对配置层或当前会话")
     return {"models":models,"current":current,"scope":"session" if sid else "default"}
 
 
 def _claude(change):
-    models = _catalog("claude-code",_claude_models)
+    import mesh_jsonc
     path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()/".claude")/"settings.json"
-    def effort_row(data, model):
-        resolved=next((m.get("resolved") for m in models if m["model"]==model),None)
-        rows=data.get("modelSettings",{})
-        return rows.get(resolved) or rows.get(model) or {}
-    def read():
-        data=json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-        model=os.environ.get("ANTHROPIC_MODEL") or data.get("model") or "default"
-        effort=(os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or effort_row(data,model).get("effortLevel")
-                or data.get("effortLevel") or "")
-        return {"model":model,"effort":effort}
-    current = read()
+    models = _catalog(("claude-code",str(path)), _claude_models)
+
+    def fields(data, model):
+        selected = next((m for m in models if m["model"] == model), {})
+        key = (selected.get("resolved") or model).removesuffix("[1m]")
+        rows = data.get("modelSettings", {})
+        if not isinstance(rows, dict):
+            raise ValueError("Claude 模型配置格式无效")
+        if key not in rows and model in rows:
+            key = model
+        row = rows.get(key, {})
+        if not isinstance(row, dict):
+            raise ValueError("Claude 模型配置格式无效")
+        # Current Claude versions ignore user-level effortLevel for these families.
+        match = re.search(r"claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})\b)?", key)
+        per_model = selected.get("perModel", False)
+        ignores_global = bool(per_model and match and (int(match[2]), int(match[3] or 0)) >=
+                              ((5, 2) if match[1] == "fable" else (5, 5)))
+        inherited = "" if ignores_global else data.get("effortLevel") or ""
+        if inherited not in selected.get("levels", []):
+            inherited = ""
+        if per_model or (key in rows and "perModel" not in selected):
+            return ["modelSettings",key,"effortLevel"], row.get("effortLevel") or inherited
+        return ["effortLevel"], inherited
+
+    def read(data):
+        model = os.environ.get("ANTHROPIC_MODEL") or data.get("model") or "default"
+        if not isinstance(model, str):
+            raise ValueError("Claude 模型配置格式无效")
+        effort = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or fields(data,model)[1]
+        return {"model":model, "effort":effort}
+
+    current = read(mesh_jsonc.parse(mesh_jsonc.read_bytes(path)))
     if change:
         if os.environ.get("ANTHROPIC_MODEL") or os.environ.get("CLAUDE_CODE_EFFORT_LEVEL"):
             raise ValueError("Claude 环境变量优先，未改写用户配置")
-        path.parent.mkdir(parents=True,exist_ok=True)
         with local_process_lock(path.with_name(".mesh-model.lock")) as locked:
-            if not locked or path.is_symlink():
+            if not locked:
                 raise ValueError("Claude 配置暂不可写")
-            before = path.read_bytes() if path.exists() else b""
-            data = json.loads(before.decode("utf-8-sig")) if before else {}
-            target = _selection(models,read(),change)
-            row=effort_row(data,target["model"])
-            if change["field"]=="model" and row.get("effortLevel"):
-                target["effort"]=row["effortLevel"]
-            elif change["field"]=="effort" and "effortLevel" in row:
-                row["effortLevel"]=target["effort"]
-            for key,value in (("model",target["model"]),("effortLevel",target["effort"])):
-                if key=="effortLevel" and "effortLevel" in row:
-                    continue
-                if not value or (key=="model" and value=="default"):
-                    data.pop(key,None)
-                else:
-                    data[key]=value
-            tmp=path.with_name(".mesh-"+uuid.uuid4().hex+".tmp")
-            try:
-                with tmp.open("x",encoding="utf8") as fp:
-                    os.chmod(tmp,0o600)
-                    json.dump(data,fp,ensure_ascii=False,indent=2)
-                if (path.read_bytes() if path.exists() else b"")!=before:
-                    raise ValueError("Claude 配置已变更，请重新选择")
-                tmp.replace(path)
-            finally:
-                tmp.unlink(missing_ok=True)
-            current=read()
-            if current!=target:
+            before = mesh_jsonc.read_bytes(path)
+            data = mesh_jsonc.parse(before)
+            target = _selection(models, read(data), change)
+            if change["field"] == "model":
+                keys = ["model"]
+                value = target["model"] if target["model"] != "default" else mesh_jsonc.DELETE
+            else:
+                keys, _ = fields(data, target["model"])
+                value = target["effort"] or mesh_jsonc.DELETE
+            updated = mesh_jsonc.edit(before, keys, value)
+            expected = read(mesh_jsonc.parse(updated))
+            mesh_jsonc.replace(path, before, updated)
+            current = read(mesh_jsonc.parse(mesh_jsonc.read_bytes(path)))
+            if current != expected:
                 raise ValueError("Claude 回读不一致，请核对用户设置")
     return {"models":models,"current":current,"scope":"default"}
 
@@ -197,10 +227,10 @@ def _cordis(agent,sid,change):
     def read():
         stamp,data=_hosts.get(agent,(0,{}))
         if time.monotonic()-stamp>25 or not data.get("models"):
-            raise ValueError("等待宿主上报模型目录，请确认插件已升级并重启客户端")
+            raise ModelUnavailable("等待宿主上报模型目录，请确认插件已升级并重启客户端")
         current=data.get("sessions",{}).get(sid) if sid else data.get("current")
         if not current:
-            raise ValueError("请先在客户端打开绑定会话")
+            raise ModelUnavailable("请先在客户端打开绑定会话")
         return {"models":data["models"],"current":current,"dynamic":data.get("dynamic") is True,"scope":"session" if sid else "default"}
     result=read()
     if change:
@@ -266,7 +296,7 @@ def sync(bus, agent, thread, change=None):
     binding=bus.get_peer_session(thread,agent) if thread and (host or agent!="claude-code") else None
     sid=binding["native_session_id"] if binding else None
     if thread and (host or agent!="claude-code") and not sid:
-        raise ValueError("尚未绑定原生会话，请在设置页选择默认值")
+        raise ModelUnavailable("尚未绑定原生会话，请在设置页选择默认值")
     with lock:
         if host:
             return {**_cordis(agent,sid,change),"host":True}
@@ -274,9 +304,11 @@ def sync(bus, agent, thread, change=None):
             from codex_appserver_bridge import get_shared_codex_runtime
             client,_=get_shared_codex_runtime()
             if not client._lock.acquire(blocking=False):
-                raise ValueError("Codex 正忙，空闲后自动刷新")
+                raise ModelUnavailable("Codex 正忙，空闲后自动刷新")
             try:
-                return _codex(client,sid,change)
+                def still_bound():
+                    return (bus.get_peer_session(thread, agent) or {}).get("native_session_id") == sid
+                return _codex(client,sid,change,still_bound=still_bound)
             finally:
                 client._lock.release()
         if agent=="claude-code":

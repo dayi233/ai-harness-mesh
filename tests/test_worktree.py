@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,8 @@ import bridge_gui
 import mesh_worktree
 from bridge_bus import BridgeBus
 from bridge_mcp import BridgeMCPServer
-from bridge_missions import approve_charter
+from bridge_missions import approve_charter, collect_phase_messages, mission_control
+from codex_appserver_bridge import CodexAppServerBridge
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -33,7 +35,7 @@ class _DummyWorker:
 
 class WorktreeParallelDevTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(dir=getattr(self, "project_parent", None))
         self.tmp_path = Path(self._tmp.name)
         self.wt_root = self.tmp_path / "worktrees"
         self.wt_root.mkdir()
@@ -288,15 +290,326 @@ class WorktreeParallelDevTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mesh_worktree.provision_member_worktree(self.bus, m["mission_id"], "codex", actor="user")
 
-        # MCP exposes read-only `bridge_worktree_status` (22 tools total)
+        # MCP exposes read-only `bridge_worktree_status`.
         srv = BridgeMCPServer(agent_id="codex", db_path=str(self.bus.db_path))
         listed = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = listed["result"]["tools"]
-        self.assertEqual(len(tools), 22)
+        self.assertEqual(len(tools), 23)
         by_name = {t["name"]: t for t in tools}
         self.assertTrue(by_name["bridge_worktree_status"]["annotations"]["readOnlyHint"])
         st_res = srv._dispatch_tool("bridge_worktree_status", {"mission_id": m["mission_id"]})
         self.assertEqual(st_res["isolation"]["isolation_mode"], "single_writer_fallback")
+
+    def test_isolated_dispatch_requires_human_and_protects_pending_work(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        mission = self.bus.get_mission(mid)
+        tid = mission["thread_id"]
+        def inbox(agent):
+            return self.bus.fetch_inbox(agent, thread_id=tid, direct_only=True, available_only=True)
+        def reply(agent):
+            key = keys[agent]
+            claim = self.bus.claim_delivery(agent, key)
+            self.assertTrue(self.bus.confirm_delivery(agent, key, claim))
+            try:
+                return self.bus.send_message(sender=agent, recipient="user", kind="reply", thread_id=tid,
+                                             in_reply_to=key, body=f"{agent} complete")["message_id"]
+            finally:
+                self.bus.release_delivery(key, claim)
+
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            keys = {}
+            for agent, directory in (("codex","mod_a"), ("dsh","mod_b")):
+                self.assertEqual(inbox(agent), [])
+                tree = mesh_worktree.provision_member_worktree(self.bus, mid, agent)
+                self.assertEqual(inbox(agent), [])
+                workdir = Path(tree["worktree_path"]) / directory
+                opts = dict(worktree_id=tree["worktree_id"])
+                msg = mesh_worktree.dispatch_member_worktree(self.bus, mid, agent, **opts)
+                keys[agent] = msg["message_id"]
+                with self.assertRaises(ValueError):
+                    mesh_worktree.dispatch_member_worktree(self.bus, mid, agent, **opts)
+                self.assertEqual(len(inbox(agent)), 1)
+                request = inbox(agent)[0]
+                assignment = mesh_worktree.resolve_worktree_assignment(self.bus, mission, agent, request)
+                self.assertEqual(assignment["roots"], [str(workdir)])
+                with self.assertRaises(ValueError):
+                    mesh_worktree.resolve_worktree_assignment(self.bus, mission, agent,
+                                                              dict(request, message_id="outdated"))
+                if agent == "codex":
+                    self.assertEqual(CodexAppServerBridge._resolve_thread_permissions(None, self.bus, tid, request),
+                                     ("workspace-write", [str(workdir)], workdir))
+            api = BridgeMCPServer(agent_id="codex", db_path=str(self.bus.db_path))
+            view = api._dispatch_tool("bridge_worktree_status", {"mission_id":mid})
+            peers = {row["agent_id"]:row for row in view["worktrees"]}
+            self.assertIn("worktree_path", peers["codex"])
+            self.assertNotIn("worktree_path", peers["dsh"])
+            for field in ("test_summary", "applied_patch_path", "can_adopt", "preview_id"):
+                self.assertNotIn(field, peers["codex"])
+            self.assertFalse(view["isolation"]["repo_root"])
+            receipt = reply("codex")
+            with self.assertRaisesRegex(ValueError, "等待接单"):
+                mission_control(self.bus, mid, "resolve", receipt=receipt)
+            self.assertEqual(len(inbox("dsh")), 1)
+            (self.wt_root / mid / "dsh/mod_b/result.txt").write_text("done", encoding="utf-8")
+            reply("dsh")
+            with self.assertRaisesRegex(ValueError, "未核对"):
+                mission_control(self.bus, mid, "resolve", receipt=receipt)
+            self.assertTrue(mesh_worktree.adopt_worktree(self.bus, mid, "dsh")["ok"])
+            mission_control(self.bus, mid, "resolve", receipt=receipt)
+            self.assertEqual(self.bus.get_mission(mid)["status"], "resolved")
+
+    def test_failed_codex_write_reports_only_fixed_diagnostic_categories(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            wt = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            previous = ""
+            for error, label in (("未确认章程中的可写工作目录","scope_unconfirmed"),
+                                 ("宿主拒绝了工具访问","tool_denied"),("主责报告写入未完成","reported_incomplete")):
+                msg = mesh_worktree.dispatch_member_worktree(self.bus,mid,"codex",
+                    worktree_id=wt["worktree_id"],previous_message_id=previous)
+                previous = msg["message_id"]
+                claim = self.bus.claim_delivery("codex",previous)
+                self.assertTrue(self.bus.fail_delivery("codex",previous,claim,error+" private-example.txt"))
+                row = mesh_worktree.list_mission_worktrees(self.bus,mid)["worktrees"][0]
+                self.assertEqual(row["write_failure_kind"],label)
+                self.assertTrue(row["can_dispatch"])
+                self.assertFalse(self.bus.find_reply(previous))
+            summary = bridge_gui.diagnostic_snapshot(self.bus)["codex_write_failures"]
+            self.assertEqual(summary, {"scope_unconfirmed":1,"tool_denied":1,"reported_incomplete":1,
+                                       "sandbox_unavailable":0,"tool_cwd_mismatch":0,"write_unverified":0,"other":0})
+
+    def test_codex_isolated_write_requires_new_reviewable_content(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        client = mock.Mock()
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root), \
+                mock.patch.object(CodexAppServerBridge, "_load_enabled_default", return_value=False), \
+                mock.patch("codex_appserver_bridge.get_shared_codex_runtime", return_value=(client, mock.Mock())):
+            wt = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            member = Path(wt["worktree_path"]) / "mod_a"
+            (member / "old.txt").write_text("previous attempt")
+            worker = CodexAppServerBridge(str(self.bus.db_path))
+            worker._enabled = True
+            worker._sync_human_guidance_once = mock.Mock()
+            previous = ""
+            for kind in ("sandbox_unavailable", "tool_cwd_mismatch", "write_unverified", "success"):
+                msg = mesh_worktree.dispatch_member_worktree(self.bus, mid, "codex",
+                    worktree_id=wt["worktree_id"], previous_message_id=previous)
+                previous = msg["message_id"]
+                def execute(**kw):
+                    kw["on_turn_started"]("thread", "turn")
+                    if kind == "success":
+                        (member / "new.txt").write_text("verified")
+                    return dict(status="completed", answer_text="done",
+                                wrong_tool_cwd=kind == "tool_cwd_mismatch",
+                                sandbox_failure="MXC 0x800706D9" if kind == "sandbox_unavailable" else "")
+                client.execute_turn.side_effect = execute
+                with mock.patch("codex_appserver_bridge.LOGGER.exception"):
+                    worker.poll_once(self.bus)
+                self.assertEqual(bool(self.bus.find_reply(previous)), kind == "success")
+                if kind != "success":
+                    row = mesh_worktree.list_mission_worktrees(self.bus, mid)["worktrees"][0]
+                    self.assertEqual(row["write_failure_kind"], kind)
+                self.assertFalse((self.repo / "mod_a/new.txt").exists())
+
+    def test_old_or_stale_dsh_delivery_does_not_block_another_thread(self):
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root), \
+             mock.patch.object(bridge_gui, "agent_auto_sync_enabled", return_value=True):
+            mid = self._create_chartered_mission([], [str(self.repo / "mod_b")])
+            tree = mesh_worktree.provision_member_worktree(self.bus, mid, "dsh")
+            first = mesh_worktree.dispatch_member_worktree(self.bus, mid, "dsh", worktree_id=tree["worktree_id"])
+            second = self.bus.send_message(sender="user", recipient="dsh", body="separate question")
+            handler = mock.Mock(bus=self.bus, headers={"X-Mesh-Models":"separate"})
+            bridge_gui.BridgeGUIHandler._handle_mesh_poll(handler, "dsh")
+            delivered = handler._send_json.call_args.args[0]["messages"]
+            self.assertEqual([m["message_id"] for m in delivered], [second["message_id"]])
+            self.assertIn("更新 DSH", self.bus.find_delivery_failure(first["message_id"], "dsh")["body"])
+            retry = mesh_worktree.dispatch_member_worktree(self.bus, mid, "dsh", worktree_id=tree["worktree_id"],
+                                                          previous_message_id=first["message_id"])
+            (Path(tree["worktree_path"]) / "mod_b").rename(Path(tree["worktree_path"]) / "renamed")
+            handler.headers["X-Mesh-Worktree"] = "1"
+            bridge_gui.BridgeGUIHandler._handle_mesh_poll(handler, "dsh")
+            delivered = handler._send_json.call_args.args[0]["messages"]
+            self.assertEqual([m["message_id"] for m in delivered], [second["message_id"]])
+            self.assertTrue(self.bus.find_delivery_failure(retry["message_id"], "dsh"))
+
+    def test_commit_staging_unicode_and_reviewed_preview(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            tree = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            checkout = Path(tree["worktree_path"])
+            def preview():
+                return mesh_worktree.list_mission_worktrees(self.bus, mid, include_diff=True)["worktrees"][0]
+            (checkout / "mod_a/a.py").write_text("VAL_A = 22\n", encoding="utf-8")
+            _git(checkout, "commit", "-am", "member work")
+            self.assertTrue(preview()["can_adopt"])
+            (checkout / "mod_a/.gitignore").write_text("*.log\n", encoding="utf-8")
+            staged = checkout / "mod_a/kept.log"
+            staged.write_text("staged\n", encoding="utf-8")
+            _git(checkout, "add", "-f", "mod_a/kept.log")
+            original_index = subprocess.check_output(["git","-C",str(checkout),"ls-files","-s","-z"])
+            new_name = "mod_a/新 文件.txt"
+            (checkout / new_name).write_text("初稿\n", encoding="utf-8")
+            before = preview()
+            self.assertIn(new_name, [x["file"] for x in before["changed_files"]])
+            self.assertIn("mod_a/kept.log", [x["file"] for x in before["changed_files"]])
+            command = f'"{sys.executable}" -m unittest test_sample'
+            run = mesh_worktree.run_worktree_tests(self.bus, mid, command=command, target="codex")
+            self.assertTrue(run["passed"])
+            (checkout / new_name).write_text("终稿\n", encoding="utf-8")
+            after = preview()
+            self.assertEqual(after["test_status"], "stale")
+            self.assertNotEqual(before["preview_id"], after["preview_id"])
+            with self.assertRaisesRegex(ValueError, "变化"):
+                mesh_worktree.adopt_worktree(self.bus, mid, "codex", preview_id=before["preview_id"])
+            self.assertFalse((self.repo / new_name).exists())
+            self.assertEqual(original_index, subprocess.check_output(["git","-C",str(checkout),"ls-files","-s","-z"]))
+            adopted = mesh_worktree.adopt_worktree(self.bus, mid, "codex", preview_id=after["preview_id"])
+            self.assertTrue(adopted["ok"])
+            self.assertEqual((self.repo / new_name).read_text(encoding="utf-8"), "终稿\n")
+            self.assertIn("22", (self.repo / "mod_a/a.py").read_text())
+            with self.assertRaises(ValueError):
+                mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            self.assertTrue(mesh_worktree.rollback_worktree(self.bus, mid, "codex")["ok"])
+            self.assertFalse((self.repo / new_name).exists())
+            self.assertFalse((self.repo / "mod_a/kept.log").exists())
+
+    def test_manual_lead_retry_stays_read_only_and_hides_verification_snapshot(self):
+        ro = self.tmp_path / "ref"
+        ro.mkdir()
+        (ro / "local-reference.txt").write_text("sample")
+        mission = self.bus.create_mission(title="Manual reviewer", participants=["antigravity", "dsh"],
+            brief={"goal": "Review", "workdir": str(self.repo),
+                   "mounts": [{"path": str(self.repo), "mode": "RW"}, {"path": str(ro), "mode": "RO"}]})
+        mid = mission["mission_id"]
+        grant = str(self.repo / "mod_a")
+        approved = approve_charter(self.bus, mid, lead="antigravity", queue_if_sync_only=True, members=[
+            {"agent": "antigravity", "role": "Reviewer", "allowed_write_paths": [grant]},
+            {"agent": "dsh", "role": "Dev", "allowed_write_paths": [str(self.repo / "mod_b")]}])
+        first = approved["charter_message"]
+        self.assertIn("本指令只读", approved["kickoff_prompt"])
+        self.assertIn("主项目禁止写入", first["body"])
+        self.assertNotIn("写入权限: " + grant, first["body"])
+        self.assertFalse(first["allowed_write_paths"])
+        peer = BridgeMCPServer(agent_id="dsh", db_path=str(self.bus.db_path))
+        for query in ({"mission_id": mid}, {}):
+            result = peer._dispatch_tool("bridge_get_mission", query)
+            self.assertNotIn("ro_baseline", json.dumps(result))
+            self.assertNotIn("local-reference.txt", json.dumps(result))
+        self.assertTrue(self.bus.get_mission(mid)["charter"]["ro_baseline"])
+        key = first["message_id"]
+        cid = self.bus.claim_delivery("antigravity", key)
+        self.assertTrue(self.bus.fail_delivery("antigravity", key, cid, "Temporary failure"))
+        mission_control(self.bus, mid, "retry-handoff", job_id=key, queue_if_sync_only=True)
+        new = self.bus.fetch_inbox("antigravity", thread_id=mission["thread_id"], direct_only=True)
+        self.assertEqual(len(new), 1)
+        self.assertNotEqual(new[0]["message_id"], key)
+        self.assertFalse(new[0]["allowed_write_paths"])
+
+    def test_resign_revokes_old_grant_and_receipt(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            tree = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            task = mesh_worktree.dispatch_member_worktree(self.bus, mid, "codex", worktree_id=tree["worktree_id"])
+            m = self.bus.get_mission(mid)
+            self.bus.send_message(sender="codex", recipient="user", kind="reply", thread_id=m["thread_id"],
+                                  in_reply_to=task["message_id"], body="first attempt")
+            self.assertTrue(collect_phase_messages(self.bus, m)["receipt_id"])
+            (Path(tree["worktree_path"]) / "mod_a/wip").write_text("private draft")
+            approve_charter(self.bus, mid, lead="codex", members=m["charter"]["members"], notes="new terms")
+            self.assertIsNone(collect_phase_messages(self.bus, self.bus.get_mission(mid))["receipt_id"])
+            approve_charter(self.bus, mid, lead="codex", members=[
+                dict(agent="codex", role="reviewer", allowed_write_paths=[]),
+                dict(agent="dsh", role="dev", allowed_write_paths=[str(self.repo / "mod_b")])])
+            with self.assertRaises(ValueError):
+                mesh_worktree.adopt_worktree(self.bus, mid, "codex")
+            self.assertFalse((self.repo / "mod_a/wip").exists())
+
+    def test_cleanup_preserves_a_locked_checkout_and_unrelated_branch(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            tree = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            folder = Path(tree["worktree_path"])
+            marker = folder / "mod_a/wip"
+            marker.write_text("keep")
+            _git(self.repo, "worktree", "lock", str(folder))
+            with self.assertRaises(ValueError):
+                mesh_worktree.discard_worktree(self.bus, mid, "codex")
+            self.assertEqual(marker.read_text(), "keep")
+            _git(self.repo, "worktree", "unlock", str(folder))
+            _git(folder, "checkout", "-b", "other")
+            with self.assertRaisesRegex(ValueError, "分支"):
+                mesh_worktree.discard_worktree(self.bus, mid, "codex")
+            self.assertEqual(marker.read_text(), "keep")
+
+    def test_unittest_evidence(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            wt = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            fixture = Path(wt["worktree_path"]) / "mod_a" / "test_result.py"
+            fixture.write_text(
+                "import unittest\n"
+                "class Cases(unittest.TestCase):\n"
+                "    @unittest.skip('unavailable')\n"
+                "    def test_skip(self): pass\n"
+                "    def test_run(self): print('Ran 0 tests in 0.000s')\n",
+                encoding="utf-8",
+            )
+            for args, expected in [
+                ("--help", False),
+                ("discover -s mod_a -p missing*.py", False),
+                ("mod_a.test_result.Cases.test_skip", False),
+                ("-q mod_a.test_result", True),
+            ]:
+                with self.subTest(args=args):
+                    result = mesh_worktree.run_worktree_tests(
+                        self.bus, mid, target="codex", command=f'"{sys.executable}" -m unittest {args}'
+                    )
+                    self.assertEqual(result["passed"], expected, result["output"][:180])
+                    saved = mesh_worktree._get_worktree_row(self.bus, mid, "codex")
+                    self.assertEqual(saved["test_status"], "passed" if expected else "failed")
+                    if not expected:
+                        self.assertIn("未通过", saved["test_summary"])
+
+    def test_pytest_evidence_requires_real_passes(self):
+        check = mesh_worktree._pytest_issue
+        passed = "=== \x1b[32m1 passed\x1b[0m, 2 skipped, 3 warnings in 0.81s ===\n"
+        self.assertEqual(check(["-q"], passed), "")
+        self.assertEqual(check([], "9 passed in 3640.00s (1:00:40)"), "")
+        for flag in ("--co","--collect-only","--fixtures","--setup-only","--help","--version"):
+            self.assertTrue(check([flag], passed))
+        for output in ("2 skipped in 0.06s", "1 xpassed in 0.12s", "", passed+"no tests ran in 0.0s"):
+            self.assertTrue(check([], output))
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "Install pytest to exercise the real test runner")
+    def test_pytest_real_discovery_skip_and_success(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        (self.repo/"test_result.py").write_text(
+            "import pytest\n@pytest.mark.skip(reason='no hardware')\ndef test_skip(): pass\n"
+            "def test_real(): assert 2+2 == 4\n", encoding="utf8")
+        with mock.patch.dict("os.environ", {"PYTEST_DISABLE_PLUGIN_AUTOLOAD":"1","PYTEST_ADDOPTS":""}):
+            for flags, expected in [("--co test_result.py",False),("--help",False),
+                                    ("test_result.py::test_skip",False),("test_result.py",True)]:
+                with self.subTest(flags=flags):
+                    result = mesh_worktree.run_worktree_tests(self.bus,mid,
+                        command=f'"{sys.executable}" -m pytest -q -p no:cacheprovider {flags}')
+                    self.assertEqual(result["passed"],expected,result["output"][-200:])
+                    self.assertEqual(result["test_status"],"passed" if expected else "failed")
+
+    def test_main_result_expires_and_mixed_baselines_are_not_provisioned(self):
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [str(self.repo / "mod_b")])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            file = self.repo / "mod_b/b.py"
+            file.write_text("VAL_B = 22\n")
+            command = f'"{sys.executable}" -m unittest test_sample'
+            test = mesh_worktree.run_worktree_tests(self.bus, mid, command=command)
+            self.assertTrue(test["passed"] and test["preview_id"])
+            file.write_text("VAL_B = 23\n")
+            state = mesh_worktree.list_mission_worktrees(self.bus, mid, check_main=True)
+            self.assertNotEqual(test["preview_id"], state["main_preview_id"])
+            _git(self.repo, "commit", "-am", "new base")
+            with self.assertRaisesRegex(ValueError, "基线"):
+                mesh_worktree.provision_member_worktree(self.bus, mid, "dsh")
 
     def test_http_worktree_routes_end_to_end(self) -> None:
         mid = self._create_chartered_mission([str(self.repo / "mod_a")], [])
@@ -332,7 +645,8 @@ class WorktreeParallelDevTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertTrue(lst["worktrees"][0]["can_adopt"])
 
-                st, ad = req("POST", f"/api/missions/{mid}/worktrees/codex/adopt", {})
+                st, ad = req("POST", f"/api/missions/{mid}/worktrees/codex/adopt",
+                             {"preview_id": lst["worktrees"][0]["preview_id"]})
                 self.assertEqual(st, 200)
                 self.assertTrue(ad["ok"])
 
@@ -345,6 +659,34 @@ class WorktreeParallelDevTests(unittest.TestCase):
             bridge_gui.BridgeGUIHandler.bus = old_bus
             bridge_gui.BridgeGUIHandler.codex_worker = old_codex
             bridge_gui.BridgeGUIHandler.cli_worker = old_cli
+
+    def test_failed_dispatch_partial_changes_cannot_be_adopted(self) -> None:
+        mid = self._create_chartered_mission([str(self.repo / "mod_a")], [])
+        with mock.patch.object(mesh_worktree, "WORKTREE_ROOT", self.wt_root):
+            wt = mesh_worktree.provision_member_worktree(self.bus, mid, "codex")
+            sent = mesh_worktree.dispatch_member_worktree(self.bus, mid, "codex", worktree_id=wt["worktree_id"])
+            # Simulate partial file written before the client exited/failed
+            (Path(wt["worktree_path"]) / "mod_a" / "partial.py").write_text("HALF = 1\n", encoding="utf-8")
+            self.bus.send_message(
+                sender="codex",
+                recipient="user",
+                kind="status",
+                subject="[codex 执行失败]",
+                body="Simulated interrupted turn",
+                thread_id=self.bus.get_mission(mid)["thread_id"],
+                in_reply_to=sent["message_id"],
+                authorization_source="test failure",
+            )
+            listed = mesh_worktree.list_mission_worktrees(self.bus, mid, include_diff=True)
+            row = listed["worktrees"][0]
+            self.assertEqual(row["dispatch_state"], "failed")
+            self.assertTrue(row["has_changes"])
+            self.assertFalse(row["can_adopt"])
+            with self.assertRaisesRegex(ValueError, "半成品"):
+                mesh_worktree.adopt_worktree(self.bus, mid, "codex", preview_id=row["preview_id"])
+            self.assertFalse((self.repo / "mod_a" / "partial.py").exists())
+            mesh_worktree.discard_worktree(self.bus, mid, "codex", final_status="abandoned")
+            self.assertFalse(Path(wt["worktree_path"]).exists())
 
 
 if __name__ == "__main__":

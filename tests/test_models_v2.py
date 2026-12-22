@@ -2,15 +2,121 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import mesh_models_v2 as mv2
+from bridge_bus import BridgeBus
 
 
 class ModelV2Tests(unittest.TestCase):
+    def test_cli_preserves_aligned_labels_and_never_invents_a_variant(self):
+        rows = mv2.parse_agy_models_output(
+            "gemini-4-neon-medium   Gemini 4 Neon (Medium)\n"
+            "gemini-4-neon-xhigh    Gemini 4 Neon (XHigh)\n"
+            "gemini-pro-orchestrator   Orchestrator (Carbon)\n"
+            "retired-4-model  unavailable\n"
+            "https://not-a-model.invalid/1  Warning\n")
+        self.assertEqual([r["name"] for r in rows], ["Gemini 4 Neon (Medium)", "Gemini 4 Neon (XHigh)",
+                                                    "Orchestrator (Carbon)"])
+        mv2._bind_agy_variants(rows)
+        self.assertEqual([r["effort"] for r in rows[0]["effort_variants"]], ["medium", "xhigh"])
+        self.assertNotIn("effort_variants", rows[2])
+        self.assertFalse(mv2.parse_agy_models_output('{"broken":\nmodel-4   false\n'))
+        signed_out = mv2.discover_agy_cli_models(runner=lambda _: (0, "Please sign in.\nmodel-4  Old"))
+        self.assertEqual(signed_out["status"], "sign_in")
+        self.assertFalse(signed_out["models"])
+
+    def test_linked_write_rejects_a_changed_catalog_or_account(self):
+        import mesh_agy_preferences as prefs
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "settings.json"
+            initial = b'{"model":"Demo (Low)"}'
+            path.write_bytes(initial)
+            ov = {"agy_follow_cli": True}
+            rows = mv2.parse_agy_models_output("demo-4-low\tDemo (Low)\ndemo-4-high\tDemo (High)")
+            with patch.object(mv2, "_AGY_CLI_CACHE", {}), \
+                 patch.object(mv2, "load_overrides", return_value=ov), \
+                 patch.object(mv2, "_trusted_agy_cli_path", return_value="unit-test.exe"), \
+                 patch.object(mv2, "_agy_identity", side_effect=["profile-A","profile-B","profile-B"]), \
+                 patch.object(mv2, "_query_agy_catalog", side_effect=[(rows, "ok"),(rows, "ok"),(rows[:1], "ok")]), \
+                 patch.object(prefs, "settings_path", return_value=path):
+                state = mv2.agy_model_status_v2(state_dir=folder)
+                for attempt in range(2):
+                    with self.assertRaisesRegex(ValueError, "目录已变化"):
+                        mv2.save_agy_selection(dict(previous="demo-4-low", linked=True, model="demo-4-high",
+                                                    catalog_revision=state["catalog_revision"]))
+                    state = mv2.agy_model_status_v2(state_dir=folder)
+                    self.assertNotIn("profile-", json.dumps(state))
+                    self.assertEqual(path.read_bytes(), initial)
+                self.assertEqual(len(state["catalog"]), 1)
+
+    def test_offline_cache_is_read_only_and_profile_scoped(self):
+        rows = mv2.parse_agy_models_output("demo-4-low\tDemo Low")
+        ov = {"agy_follow_cli":True}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mv2, "_AGY_CLI_CACHE", {}), \
+             patch.object(mv2, "_trusted_agy_cli_path", return_value="unit-test.exe"), \
+             patch.object(mv2, "_agy_identity", side_effect=["A","A","B","B"]), \
+             patch.object(mv2, "_query_agy_catalog", side_effect=[(rows,"ok"),([], "timeout"),
+                                                                  ([], "timeout"),([], "sign_in")]):
+            def load():
+                return mv2.agy_model_status_v2(state_dir=Path(tmp), overrides=ov, force_catalog=True)
+            first, offline = load(), load()
+            self.assertTrue(offline["dispatch_blocked"])
+            self.assertTrue(offline["catalog_stale"])
+            self.assertEqual(offline["catalog_source"], "cached_offline")
+            self.assertEqual(offline["catalog"][0]["source"], "agy_cli_cached")
+            self.assertEqual(first["catalog_fetched_at"], offline["catalog_fetched_at"])
+            self.assertTrue(mv2.agy_link_blocked(ov))
+            self.assertFalse(load()["catalog"])
+            self.assertFalse(load()["catalog"])
+
+    def test_profile_changed_during_catalog_fetch_discards_results(self):
+        rows = mv2.parse_agy_models_output("example-4   Example 4")
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"AGY_CONFIG_DIR":folder}), \
+             patch.object(mv2, "_AGY_CLI_CACHE", {}), \
+             patch.object(mv2, "_trusted_agy_cli_path", return_value="unit-test.exe"):
+            def update(*args):
+                (Path(folder)/"config.json").write_text("{}",encoding="utf8")
+                return rows, "ok"
+            with patch.object(mv2, "_query_agy_catalog", side_effect=update):
+                info = mv2.discover_agy_cli_models(force=True)
+            self.assertEqual(info["status"], "profile_changed")
+            self.assertFalse(info["models"])
+
+    def test_effort_mismatch_is_distinct_from_next_turn_drift(self):
+        mismatch = mv2.build_model_trace(requested="m", actual="m", next_pending="m",
+                                         requested_effort="high", actual_effort="low", next_effort="high")
+        self.assertTrue(mismatch["execution_mismatch"])
+        self.assertTrue(mismatch["effort_mismatch"])
+        self.assertFalse(mismatch["host_drift"])
+        drift = mv2.build_model_trace(requested="m", actual="", next_pending="m",
+                                      requested_effort="low", next_effort="high")
+        self.assertFalse(drift["execution_mismatch"])
+        self.assertTrue(drift["host_drift"])
+
+    def test_late_model_report_preserves_updated_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bus = BridgeBus(db_path=str(Path(folder) / "trace.db"))
+            msg = bus.send_message(sender="user", recipient="codex", body="hello")
+            key, tid = msg["message_id"], msg["thread_id"]
+            bus.record_model_trace("codex", thread_id=tid, requested_model="first", requested_effort="high")
+            claim = bus.claim_delivery("codex", key)
+            self.assertTrue(claim)
+            bus.record_model_trace("codex", thread_id=tid, requested_model="next", requested_effort="low")
+            bus.record_model_trace("codex", thread_id=tid, actual_model="first", actual_effort="medium",
+                                   message_id=key, source="session_ack")
+            current = bus.get_model_trace("codex", tid)
+            last = bus.latest_model_turn("codex", tid)
+            self.assertEqual((current["requested_model"], current["actual_model"]), ("next",""))
+            self.assertEqual((last["requested_model"], last["requested_effort"]), ("first","high"))
+            self.assertEqual((last["actual_effort"], last["source"]), ("medium","session_ack"))
+            self.assertIsNone(bus.latest_model_turn("codex", "different"))
+
     def test_layer1_agy_cli_parsing_and_graceful_fallback(self):
         json_out = json.dumps({
             "models": [
@@ -28,11 +134,121 @@ class ModelV2Tests(unittest.TestCase):
         parsed_plain = mv2.parse_agy_models_output(plain)
         self.assertEqual([m["raw_id"] for m in parsed_plain], ["gemini-3-flash", "claude-sonnet-4-5-high"])
 
+        aliases = mv2.parse_agy_models_output("model-id\tName\nread-only\tMode\nlocal-model\tDemo model")
+        self.assertEqual([m["raw_id"] for m in aliases],["local-model"])
+
         # Untrusted/missing `agy` binary must gracefully return empty without calling PATH
         with patch.object(mv2, "_trusted_agy_cli_path", return_value=None):
             res = mv2.discover_agy_cli_models(force=True)
             self.assertFalse(res["available"])
             self.assertEqual(res["models"], [])
+
+    def test_agy_previous_report_and_pending_selection_are_not_compared(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "agy-turn-state.json").write_text(json.dumps({"conversation":{
+                "pending_msg_id":"new", "requested_model":"new-model", "dispatched_at":104,
+                "last_requested_model":"previous", "last_model":"previous", "last_reported_at":100
+            }}), encoding="utf-8")
+            state = mv2.agy_model_status_v2(state_dir=root, overrides={"agy_dispatch_model":"new-model"},
+                                            cli_models=[])
+            self.assertFalse(state["trace"]["mismatch"])
+            self.assertEqual(state["last_reported_at"], 100)
+            self.assertIsNone(state["catalog_fetched_at"])
+            self.assertEqual([r["source"] for r in state["catalog"]], ["history_readback","user_override"])
+            self.assertEqual(state["trace"]["next_pending"], "new-model")
+
+    def test_agy_cli_cache_keeps_fetch_time_and_tracks_changed_source(self):
+        from types import SimpleNamespace
+        with patch.object(mv2, "_AGY_CLI_CACHE", {"stamp":0}), \
+             patch.object(mv2, "_trusted_agy_cli_path", side_effect=["one","one","two"]), \
+             patch.object(mv2.subprocess, "run", side_effect=[
+                 SimpleNamespace(returncode=0, stdout='["first-model"]'),
+                 SimpleNamespace(returncode=0, stdout='["second-model"]')]) as run:
+            initial = mv2.discover_agy_cli_models()
+            cached = mv2.discover_agy_cli_models()
+            self.assertEqual(cached["fetched_at"], initial["fetched_at"])
+            self.assertEqual(cached["models"][0]["raw_id"], "first-model")
+            self.assertEqual(mv2.discover_agy_cli_models()["models"][0]["raw_id"], "second-model")
+            self.assertEqual(run.call_count, 2)
+
+    def test_agy_real_command_shape_catalog_guard_and_variants(self):
+        calls = []
+        def runner(cmd):
+            calls.append(cmd)
+            return 0, "\x1b[32m• gemini-4-low\tGemini Low\x1b[0m\n| gemini-4-high | Gemini High |\nother-5-low"
+        result = mv2.discover_agy_cli_models(runner=runner)
+        self.assertEqual(calls, [["agy", "models"]])
+        self.assertEqual(result["status"], "ok")
+        rows = result["models"]
+        self.assertEqual(rows[0]["name"], "Gemini Low")
+        mv2._bind_agy_variants(rows)
+        self.assertEqual([v["raw_id"] for v in rows[0]["effort_variants"]], ["gemini-4-low", "gemini-4-high"])
+        self.assertNotIn("effort_variants", rows[-1])
+        signed_out = mv2.discover_agy_cli_models(runner=lambda _: (1, "Error: Please sign in to view available models."))
+        self.assertEqual(signed_out["status"], "sign_in")
+        self.assertFalse(signed_out["available"])
+        self.assertEqual(mv2.discover_agy_cli_models(runner=lambda _: (0, "x"*262145))["status"], "too_large")
+        if mv2.os.name == "nt":
+            with tempfile.TemporaryDirectory() as folder:
+                binary = Path(folder)/"agy/bin/agy.exe"
+                binary.parent.mkdir(parents=True)
+                binary.touch()
+                with patch.dict(mv2.os.environ, {"LOCALAPPDATA":folder, "ANTIGRAVITY_CLI_EXE":""}):
+                    self.assertEqual(Path(mv2._trusted_agy_cli_path({})), binary)
+
+    def test_agy_cli_opt_in_link_roundtrip_conflicts_and_unlink(self):
+        import mesh_agy_preferences as pref
+        with tempfile.TemporaryDirectory() as folder:
+            profile = Path(folder) / "settings.json"
+            initial = b'{"other":{"model":"untouched"},"model": "First", "opt":true}\n'
+            profile.write_bytes(initial)
+            rows = [mv2.normalize_catalog_entry(dict(model=m,name=n),source="agy_cli")
+                    for m,n in (("codex-1-low","First"), ("codex-1-high","Second"))]
+            response = dict(available=True, status="ok", models=rows)
+            ov = {"agy_dispatch_model":"earlier"}
+            with patch.object(mv2,"load_overrides",side_effect=lambda:dict(ov)), \
+                 patch.object(mv2,"save_overrides",side_effect=ov.update), \
+                 patch.object(mv2,"discover_agy_cli_models",return_value=response), \
+                 patch.object(pref,"settings_path",return_value=profile), patch.object(pref,"STATE_DIR", Path(folder)):
+                linked = mv2.save_agy_selection({"follow_cli": True, "previous":"earlier"})
+                self.assertEqual(linked["model"],"codex-1-low")
+                self.assertFalse(linked["desktop_default_sync"])
+                self.assertEqual(profile.read_bytes(), initial)
+                mv2.save_agy_selection({"previous":"codex-1-low","linked":True,"model":"codex-1-high"})
+                self.assertEqual(profile.read_bytes(), initial.replace(b"First",b"Second"))
+                self.assertEqual(mv2.agy_next_model(strict=True),"codex-1-high")
+                profile.write_bytes(initial)
+                self.assertEqual(mv2.agy_next_model(strict=True),"codex-1-low")
+                with self.assertRaises(ValueError):
+                    mv2.save_agy_selection({"previous":"codex-1-high","linked":True,"model":"codex-1-low"})
+                response["models"] = [*rows,dict(rows[1],name="First")]
+                self.assertTrue(mv2.agy_model_status_v2()["dispatch_blocked"])
+                with self.assertRaises(ValueError):
+                    mv2.agy_next_model(strict=True)
+                response.update(models=[],status="sign_in")
+                with self.assertRaises(ValueError):
+                    mv2.agy_next_model(strict=True)
+                unlinked = mv2.save_agy_selection({"follow_cli":False, "previous":"", "linked":True})
+                self.assertEqual(unlinked["model"],"earlier")
+                self.assertEqual(profile.read_bytes(), initial)
+
+    def test_agy_settings_preserve_unknown_fields_and_refuse_duplicates(self):
+        import mesh_agy_preferences as pref
+        rows = [dict(name="Model 1",raw_id="mod-1")]
+        with tempfile.TemporaryDirectory() as folder, patch.object(pref,"STATE_DIR", Path(folder)):
+            path = Path(folder)/"settings.json"
+            for data in [None, b'{}', b'{"permissions":{"foo":"ask"}}',b'\xef\xbb\xbf{ "schema": "intact" }\n']:
+                path.unlink(missing_ok=True)
+                if data is not None:
+                    path.write_bytes(data)
+                pref.update_selection(rows,"","mod-1",path)
+                self.assertEqual(json.loads(path.read_bytes()), {**json.loads(data or b'{}'),"model":"Model 1"})
+            for invalid in (b'{"model":"","model":""}',b'[]',b'{',b'{"model":true}'):
+                path.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    pref.update_selection(rows,"","mod-1",path)
+                self.assertEqual(path.read_bytes(),invalid)
 
     def test_layer2_and_layer4_agy_status_trace_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:

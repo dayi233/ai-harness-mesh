@@ -1,12 +1,118 @@
 """Offline Antigravity provider status and idle-grace checks."""
+import io
+import json
+import os
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import agy_sidebar_bridge as agy
+from mesh_agy_turns import native_input, model_effort
+from mesh_models_v2 import agy_model_status_v2
 from bridge_bus import BridgeBus
 from bridge_missions import start_proposals
+
+
+class SidebarConnectivity(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.calls = []
+        calls = self.calls
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                calls.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                              self.headers["x-antigravity-csrf-token"], self.headers["Connect-Protocol-Version"]))
+                self.send_response(self.server.code)
+                if self.server.code == 307:
+                    self.send_header("Location", "/should-never-follow")
+                self.end_headers()
+                self.wfile.write(self.server.body)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.srv.code = 200
+        self.srv.body = b'{"conversations":[{}]}'
+        self.addCleanup(self.srv.server_close)
+        threading.Thread(target=self.srv.serve_forever, args=(0.025,), daemon=True).start()
+        self.addCleanup(self.srv.shutdown)
+        env = patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS=f"127.0.0.1:{self.srv.server_port}",
+                         ANTIGRAVITY_CSRF_TOKEN="test-local-only", ANTIGRAVITY_SIDECAR_WEB_PORT="",
+                         HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="", SSL_CERT_FILE=str(self.home/"absent.pem"))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_http_does_not_load_certificates_or_use_system_proxy(self):
+        with patch("ssl.create_default_context", side_effect=FileNotFoundError) as tls, \
+                patch.object(agy.sys, "argv", ["mesh", "--test-list"]), \
+                patch.object(agy.sys, "stdout", new_callable=io.StringIO) as output, \
+                patch.object(agy, "BridgeBus") as bus:
+            self.assertEqual(agy.main(), 0)
+            self.assertEqual(json.loads(output.getvalue()), {"ok": True, "count": 1})
+            tls.assert_not_called()
+            bus.assert_not_called()
+        self.assertEqual(self.calls, [("/product.v1.ConversationService/ListConversations",
+                                      {"pageSize": 3}, "test-local-only", "1")])
+
+    def test_prompt_is_not_included_in_failure_receipts(self):
+        for exc in (agy.subprocess.TimeoutExpired(["agentapi", "private prompt"], 1),
+                    ConnectionError("private endpoint"), RuntimeError("private response")):
+            note = agy._dispatch_failure_message(exc)
+            self.assertIn("原会话", note)
+            self.assertNotIn("private", note)
+
+    def test_host_address_must_be_local(self):
+        for value in ("example.invalid:80", "127.0.0.1:0", "localhost:65536", "user@localhost:1",
+                      "localhost:123/extra", "127.0.0.1:81?y"):
+            with self.subTest(value=value), patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS=value), \
+                    patch.object(agy.http.client, "HTTPConnection") as conn:
+                with self.assertRaises(ValueError):
+                    agy._call_conversation_service("ListConversations", {})
+                conn.assert_not_called()
+
+    def test_no_redirects_or_unhandled_host_errors(self):
+        for code, body in ((307, b"secret body"), (503, b"secret body"), (200, b"[]"), (200, b"invalid")):
+            self.srv.code, self.srv.body = code, body
+            with self.subTest(code=code), patch.object(agy.sys, "argv", ["mesh", "--test-list"]), \
+                    patch.object(agy.sys, "stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(agy.main(), 1)
+                self.assertIn("listener failed", err.getvalue())
+                self.assertNotIn("secret body", err.getvalue())
+                self.assertNotIn("test-local-only", err.getvalue())
+        self.assertEqual(len(self.calls), 4)
+
+    def test_host_disappears_without_claiming_work(self):
+        self.srv.code = 503
+        bus = MagicMock()
+        with patch.object(agy, "STATE_DIR", self.home), patch.object(agy.time, "sleep"), \
+                patch.object(agy.sys, "stderr", new_callable=io.StringIO):
+            self.assertEqual(agy._poll_sidecar(bus, SimpleNamespace(poll_interval=1)), 1)
+        bus.fetch_inbox.assert_not_called()
+        bus.claim_delivery.assert_not_called()
+        self.assertEqual(len(self.calls), 3)
+        bus.touch_presence.assert_called_with("antigravity", status="offline", note="agy-host-unavailable")
+
+    def test_disconnection_then_recovery_only_fetches_when_healthy(self):
+        bus = MagicMock()
+        rpc_events = [ConnectionError(), {}, ConnectionError(), ConnectionError(), ConnectionError()]
+        with patch.object(agy, "STATE_DIR", self.home), \
+                patch.object(agy, "time", SimpleNamespace(sleep=lambda _: None, monotonic=iter((10, 31)).__next__)), \
+                patch.object(agy, "agent_auto_sync_enabled", return_value=True), \
+                patch.object(agy, "agy_dispatch_enabled", return_value=True), \
+                patch.object(agy, "_sync_conversations_once"), \
+                patch.object(agy, "_call_conversation_service", side_effect=rpc_events), \
+                patch.object(agy.sys, "stderr", new_callable=io.StringIO):
+            self.assertEqual(agy._poll_sidecar(bus, SimpleNamespace(poll_interval=1)), 1)
+        bus.fetch_inbox.assert_called_once()
+        self.assertEqual([c.kwargs["status"] for c in bus.touch_presence.call_args_list],
+                         ["offline", "listening", "offline", "offline", "offline"])
 
 
 class SidebarErrors(unittest.TestCase):
@@ -29,6 +135,72 @@ class SidebarErrors(unittest.TestCase):
         with patch.object(agy, "_get_conversation_run_state", return_value=state), \
                 patch.object(agy, "_read_transcript_steps", return_value=steps):
             agy._sync_conversations_once(self.bus, self.store)
+
+    def test_native_envelope_no_context_and_no_inferred_alias(self):
+        self.assertEqual(native_input("plain"), ("plain", ""))
+        self.assertEqual(native_input("<USER_REQUEST>unfinished"), ("", ""))
+        self.assertEqual(native_input("<ADDITIONAL_METADATA>private"), ("", ""))
+        self.assertEqual(native_input("<USER_REQUEST>a</USER_REQUEST>b</USER_REQUEST>"), ("a</USER_REQUEST>b", ""))
+        self.assertEqual(model_effort("gemini-4-hydrogen-tiered-high"), "")
+        self.assertEqual(model_effort("claude-sonnet-5-5-xhigh"), "")
+        self.assertEqual(model_effort("gemini-helium-xhigh"), "xhigh")
+
+    @staticmethod
+    def native_pair(index, label, model, reply):
+        return [
+            {"step_index":index, "source":"USER_EXPLICIT", "type":"USER_INPUT", "content":
+              f"<USER_REQUEST>\nquestion {index}\n</USER_REQUEST>\n"
+              "<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>\n"
+              "<USER_SETTINGS_CHANGE>\nThe user changed setting \x60Model Selection\x60 "
+              f"from None to {label}. Private note.\n</USER_SETTINGS_CHANGE>"},
+            {"step_index":index+1,"type":"PLANNER_RESPONSE","status":"DONE","model":model,"content":reply},
+        ]
+
+    def test_desktop_switch_catchup_and_lost_sidecar_save(self):
+        self.entry["pending_msg_id"] = None
+        first = self.native_pair(2,"Claude Sonnet 5.5 (Low)","claude-sonnet-5-5-low","156")
+        second = self.native_pair(4,"Gemini Neon (High)","gemini-4-neon-high","374")
+        for _ in range(2):
+            self.store.data["test"] = dict(thread_id=self.tid,pending_msg_id=None,baseline_step=1)
+            self.sync(first + second)
+        rows = self.bus.get_thread(self.tid)["messages"]
+        self.assertEqual([m["body"] for m in rows if m["kind"]=="guidance"], ["question 2","question 4"])
+        self.assertEqual([m["body"] for m in rows if m["kind"]=="status"], ["156","374"])
+        self.assertFalse(self.bus.fetch_inbox("antigravity",direct_only=True))
+        t = self.bus.latest_model_turn("antigravity", self.tid)
+        self.assertEqual((t["actual_model"], t["actual_effort"], t["source"]),
+                         ("gemini-4-neon-high","high","native_guidance"))
+        with self.bus._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM model_turns WHERE source='native_guidance'").fetchone()[0],2)
+        path = self.store.path.with_name("agy-turn-state.json")
+        path.write_bytes(self.store.path.read_bytes())
+        result = agy_model_status_v2(state_dir=path.parent,overrides={},cli_models=[{"id":"gemini-4-neon-high"}])
+        self.assertEqual(result["last_origin"],"desktop")
+        self.assertEqual(result["last_execution"],"matched")
+        self.assertEqual([r["in_cli"] for r in result["desktop_observations"]],[True,False])
+        self.assertEqual(result["model"],"")
+        self.assertFalse(result["desktop_default_sync"])
+
+    def test_native_turn_not_compared_with_next_mesh_default(self):
+        self.entry["pending_msg_id"] = None
+        self.bus.record_model_trace("antigravity",requested_model="unrelated")
+        first = self.native_pair(2,"Unknown (Low)","opaque-id","reply one")
+        self.sync(first[:1], "RUN_STATE_RUNNING")
+        self.assertIsNone(self.bus.latest_model_turn("antigravity",self.tid))
+        self.sync(first)
+        trace=self.bus.get_model_trace("antigravity",self.tid)
+        self.assertEqual((trace["requested_model"],trace["actual_effort"]),("",""))
+        self.assertEqual(trace["actual_model"], "opaque-id")
+        second=self.native_pair(4,"Gemini Neon (High)","gemini-4-neon-medium","reply two")
+        self.sync(first+second)
+        trace=self.bus.get_model_trace("antigravity",self.tid)
+        self.assertEqual((trace["requested_effort"],trace["actual_effort"]),("high","medium"))
+        req=self.bus.send_message(sender="user",recipient="antigravity",body="new",thread_id=self.tid)
+        claim=self.bus.claim_delivery("antigravity",req["message_id"])
+        self.assertTrue(claim)
+        with self.bus._connect() as db:
+            row=db.execute("SELECT requested_model FROM model_turns WHERE message_id=?",(req["message_id"],)).fetchone()
+        self.assertEqual(row[0],"unrelated")
 
     def test_quota(self):
         steps = [{"step_index": 2, "type": "ERROR", "content": "Individual quota reached. private"}]

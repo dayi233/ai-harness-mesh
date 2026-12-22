@@ -3,13 +3,14 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  windows:
-    runs-on: windows-latest
+  offline:
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.12", "3.13"]
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
     env:
       PYTHONUTF8: "1"
       AI_BRIDGE_STATE_DIR: ${{ github.workspace }}/build/test-state
@@ -21,6 +22,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - run: python -m pip install pypdf==6.21.4 pytest==9.2.0 websocket-client==1.8.0
       - run: node --check dsh-plugin-harness-bridge/lib/index.js
       - run: python -m unittest discover -s tests -v
       - run: python tests/verify_bridge.py

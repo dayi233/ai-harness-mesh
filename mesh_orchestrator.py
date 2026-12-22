@@ -64,6 +64,55 @@ MISSION_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def suggest_team(payload, readiness, *, defaults=None):
+    """Return an editable, non-authorizing plan. Never add unselected agents or infer model quality."""
+    import re
+    selected = payload.get("participants")
+    if (not isinstance(selected,list) or not selected or not all(isinstance(a,str) for a in selected)
+            or len(selected) != len(set(selected)) or not set(selected).issubset(readiness)):
+        raise ValueError("请先核对当前选择的成员")
+    hint = str(payload.get("description") or "")[:10000]
+    image = payload.get("image") is True
+    write = payload.get("write") is True
+    preset = payload.get("preset")
+    deep = write or preset=="deep_review" or bool(re.search(
+        r"跨模块|多文件|互评|多角度|完整编队|深度审查|迁移|multi[- ]file|cross[- ]review|migra(?:te|tion)|in.depth", hint, re.I))
+    review = bool(re.search(r"复核|审查|核验|验证|测试|评估|对比|review|verif|test|audit|compare", hint, re.I))
+    if preset in ("cost_saving","quick_review"):
+        deep,review = False,True
+    desired = 3 if deep else 2 if review else 1
+    lead = payload.get("lead")
+    def rank(aid):
+        r = readiness[aid]
+        return (r.get("state")=="busy", bool(r.get("telemetry",{}).get("last_quota_rejection")),
+                write and not r.get("write_capability",{}).get("supported"),
+                image and aid not in ("codex","claude-code","opencode"), aid!=lead)
+    choices = [a for a in selected if readiness[a].get("can_auto_accept") is True
+               and readiness[a].get("state") in ("ready","busy")]
+    members = sorted(choices,key=rank)[:desired]
+    mode = "single" if len(members)<=1 else "full_team" if deep else "quick_review"
+    roles = ["统筹方案、整合证据与验收" if len(members)>1 else "独立分析并列出验证步骤",
+             "独立复核假设、风险与反例", "核对接口边界和回归测试"]
+    warnings = []
+    if len(members)<desired:
+        warnings.append("可接单成员不足，当前建议已缩小范围")
+    if write:
+        warnings.append("写入须另行签发章程并核验文件")
+    if image:
+        warnings.append("传图还需要当前模型支持，路径模式需人工核对")
+    if any(readiness[a].get("state")=="busy" for a in members):
+        warnings.append("部分成员正忙，新增任务可能排队")
+    if any(readiness[a].get("telemetry",{}).get("last_quota_rejection") for a in selected):
+        warnings.append("有成员上次接单遇到额度限制，当前额度未知")
+    from mesh_advice import recommend
+    return {"participants":members,"lead":members[0] if members else "", "workflow_mode":mode,
+            "effort_advice":recommend(members, mode, preset, readiness, defaults or {}),
+            "roles":dict(zip(members,roles)), "warnings":warnings,
+            "excluded":[a for a in selected if a not in choices],
+            "phase_requests":len(members)*(2 if mode=="full_team" else 1),
+            "handoffs":int(bool(members))}
+
+
 def has_write_candidates(mission: Dict[str, Any]) -> bool:
     """Return True if mission requests any write path or RW mount (requires manual charter)."""
     brief = mission.get("brief") or {}
@@ -154,14 +203,19 @@ def _tick_orchestrator_locked(bus: BridgeBus, *, mission_id: Optional[str] = Non
         )
         if should_review:
             try:
-                start_peer_reviews(
+                result = start_peer_reviews(
                     bus,
                     mid,
                     dispatch_mode=policy.get("dispatch_mode") or "interactive",
+                    expected_policy=policy,
                 )
+                if result.get("queue_confirmation"):
+                    raise ValueError(result["error"])
                 events.append({"mission_id": mid, "action": "started_review"})
             except ValueError as exc:
                 latest_m = bus.get_mission(mid)
+                if bus.get_mission_policy(mid) != policy:
+                    continue
                 if latest_m and latest_m["status"] in ("reviewing", "executing"):
                     continue
                 bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
@@ -191,7 +245,7 @@ def _tick_orchestrator_locked(bus: BridgeBus, *, mission_id: Optional[str] = Non
         members = [
             {
                 "agent": ag,
-                "role": "主导编排与验收" if ag == lead else "协作子智能体",
+                "role": (mission["brief"].get("roles") or {}).get(ag) or ("主导编排与验收" if ag == lead else "协作子智能体"),
                 "allowed_write_paths": [],
             }
             for ag in participants
@@ -205,10 +259,14 @@ def _tick_orchestrator_locked(bus: BridgeBus, *, mission_id: Optional[str] = Non
             else "后台自动签发（提案与互评完成，只读）"
         )
         try:
-            approve_charter(bus, mid, lead=lead, members=members, notes=note)
+            result = approve_charter(bus, mid, lead=lead, members=members, notes=note, expected_policy=policy)
+            if result.get("queue_confirmation"):
+                raise ValueError(result["error"])
             events.append({"mission_id": mid, "action": "approved_charter", "lead": lead})
         except ValueError as exc:
             latest_m = bus.get_mission(mid)
+            if bus.get_mission_policy(mid) != policy:
+                continue
             if latest_m and latest_m["status"] == "executing":
                 continue
             bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
@@ -314,14 +372,27 @@ def compute_mission_metrics(bus: BridgeBus, mission_id: str) -> Dict[str, Any]:
         total_queue += q
         total_exec += ex
 
-    human_followups = sum(
-        1
+    followups = {
+        m["message_id"]
         for m in messages
         if m.get("sender") == "user"
         and (m.get("kind") == "guidance" or m.get("authorization_source") == "User Mesh follow-up")
-    )
+    }
+    current = detail["mission"]
+    finished = current["status"] in ("resolved", "cancelled")
+    end = current["updated_at"] if finished else time.time()
+    elapsed = max(0.0, end - current["created_at"])
 
+    from mesh_usage import usage_for_mission
     with bus._connect() as conn:
+        usage = usage_for_mission(conn, current["thread_id"], jobs)
+        batches = dict(conn.execute(
+            """SELECT b.message_id, b.batch_id FROM directive_batches b
+               JOIN messages m ON m.message_id=b.message_id WHERE m.thread_id=?""",
+            (current["thread_id"],),
+        ))
+        # Earlier versions only recorded deliveries. Do not guess groups from similar bodies.
+        submissions = len({batches[i] for i in followups}) if followups <= batches.keys() else None
         claim_rows = conn.execute(
             "SELECT status, COUNT(*) AS c FROM mission_claims WHERE mission_id = ? GROUP BY status",
             (mission_id,),
@@ -335,11 +406,17 @@ def compute_mission_metrics(bus: BridgeBus, mission_id: str) -> Dict[str, Any]:
 
     return {
         "mission_id": mission_id,
+        "status": current["status"],
         "workflow_mode": policy["workflow_mode"],
         "preset": policy["preset"],
         "total_jobs": len(jobs),
+        "phase_requests": sum(j["phase"] in ("proposal","review") for j in jobs),
+        "handoffs": sum(m["kind"]=="handoff" and m["sender"]=="user" for m in messages),
         "retry_count": retry_count,
-        "human_followup_count": human_followups,
+        "human_followup_count": len(followups),
+        "human_followup_batches": submissions,
+        "elapsed_seconds": round(elapsed, 1),
+        "elapsed_final": finished,
         "queue_seconds_total": round(total_queue, 1),
         "execution_seconds_total": round(total_exec, 1),
         "verified_findings_count": verified_findings,
@@ -349,9 +426,11 @@ def compute_mission_metrics(bus: BridgeBus, mission_id: str) -> Dict[str, Any]:
             for k in ("pending", "verified", "adopted", "rejected", "unreproducible")
         },
         "per_agent": list(per_agent.values()),
-        # Honest boundary: current local adapters do not expose token/cost telemetry.
-        "token_usage": "unknown",
-        "estimated_cost": "unknown",
+        "usage": usage,
+        "token_usage": (usage["tokens_reported"] if usage["requests"] and
+                        usage["requests"] == usage["token_reports"] else "unknown"),
+        "estimated_cost": (usage["usd_reported"] if usage["requests"] and
+                           usage["requests"] == usage["cost_reports"] else "unknown"),
     }
 
 

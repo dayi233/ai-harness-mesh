@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-harness-bridge",
-  "version": "1.8.0",
+  "version": "1.8.3",
   "description": "Native DSH Cordis plugin for continuous live-streaming collaboration with AI Harness Command Center (http://127.0.0.1:8765) and automatic in-window human guidance sync.",
   "keywords": [
     "dsh",

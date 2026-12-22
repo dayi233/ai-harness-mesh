@@ -134,6 +134,36 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(detail["receipt_id"])
             self.assertFalse(detail["handoff"]["failed"])
 
+    def test_reject_extra_writable_roots_even_with_expected_cwd(self):
+        client = CodexAppServerClient()
+        client._ensure_started = Mock()
+        client._rpc_raw = Mock(return_value={})
+        client._thread_write_rpc = Mock(return_value={"thread":{"id":"abc"}, "cwd":str(self.inner),
+            "runtimeWorkspaceRoots":[str(self.inner)],
+            "sandbox":{"type":"workspaceWrite", "writableRoots":[str(self.src)]}})
+        with self.assertRaisesRegex(ValueError, "未确认"):
+            client.execute_turn(prompt_text="test", title="", cwd=self.inner, existing_codex_thread_id="abc",
+                permission_mode="workspace-write", writable_roots=[str(self.inner)], restrict_to_mounts=True)
+        self.assertEqual(client._thread_write_rpc.call_count, 1)
+
+    def test_mxc_failure_from_turn_summary_never_leaks_tool_output(self):
+        client = CodexAppServerClient()
+        client._ensure_started = Mock()
+        client._rpc_raw = Mock(return_value={})
+        client._thread_write_rpc = Mock(side_effect=[{"thread":{"id":"abc"}, "cwd":str(self.inner),
+            "runtimeWorkspaceRoots":[str(self.inner)],"sandbox":{"type":"workspaceWrite"}}, {"turn":{"id":"a"}}])
+        failed = dict(type="commandExecution", status="failed", exitCode=1,
+                      aggregatedOutput="MXC launcher: backend_error: CreateProcessSecurityEnvironment failed "
+                                       "(HRESULT = 0x800706D9) private-file")
+        client._read_line = Mock(side_effect=[
+            json.dumps(dict(method="item/completed",params=dict(threadId="abc",turnId="a",
+                       item=dict(type="agentMessage",phase="final_answer",text="done")))),
+            json.dumps(dict(method="turn/completed",params=dict(threadId="abc",turn=dict(id="a",items=[failed]))))])
+        result = client.execute_turn(prompt_text="test",title="",cwd=self.inner,existing_codex_thread_id="abc",
+            permission_mode="workspace-write",writable_roots=[str(self.inner)],restrict_to_mounts=True)
+        self.assertEqual(result["sandbox_failure"], "MXC 0x800706D9")
+        self.assertNotIn("private-file", str(result))
+
     def test_denial_detection_is_scoped_to_current_failed_tools(self):
         def event(kind, turn="a", **values):
             return json.dumps({"method":kind, "params":{"threadId":"abc", "turnId":turn, **values}})
@@ -158,15 +188,26 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(result["access_denied"],expected)
                 self.assertNotIn("private",str(result))
 
+    def test_native_powershell_denial_is_not_lost_in_a_truncated_message(self):
+        from codex_appserver_bridge import _access_denied
+        output = "CategoryInfo : PermissionDenied: (...) [Set-Location], Unauthorize\ndAccessException"
+        self.assertTrue(_access_denied(dict(type="commandExecution", status="failed", aggregatedOutput=output)))
+        self.assertFalse(_access_denied(dict(type="agentMessage", status="completed", text=output)))
+        self.assertTrue(_access_denied(dict(type="fileChange", status="declined")))
+
     def test_delegation(self):
         roles = [{"agent": a, "allowed_write_paths": [str(self.inner)]} for a in ("codex", "dsh")]
         m = self.bus.create_mission(title="Test two runners", participants=["codex", "dsh"],
                                     brief={"mounts": self.mounts})
-        approve_charter(self.bus, m["mission_id"], lead="codex", members=roles)
         cfg = {"state_dir": str(self.base), "max_hops": 4, "receipts_dir": str(self.base / "receipts")}
         with patch("bridge_runners.get_config", return_value=cfg), \
                 patch("bridge_runners.resolve_safe_workspace_dir", return_value=self.base):
             for target in ("codex", "dsh"):
+                # No Git repository. Rotate the sole signed writer to exercise both transports.
+                result = approve_charter(self.bus, m["mission_id"], lead=target, members=roles)
+                signed = result["mission"]["charter"]
+                self.assertEqual(signed["fallback_writer"], target)
+                self.assertEqual([x["agent"] for x in signed["members"] if x["allowed_write_paths"]], [target])
                 def prepare(path):
                     return delegate_headless_task(self.bus, sender="user", thread_id=m["thread_id"],
                         target_harness=target, authorization_source="offline", question="check",

@@ -361,7 +361,7 @@ def test_mcp_stdio_across_harnesses(tmp_dir: Path) -> Dict[str, Any]:
         ],
     )
 
-    _assert(r_agy["tool_count"] == 22 and r_codex["tool_count"] == 22 and r_dsh["tool_count"] == 22, "Expected 22 MCP tools")
+    _assert(r_agy["tool_count"] == 23 and r_codex["tool_count"] == 23 and r_dsh["tool_count"] == 23, "Expected 23 MCP tools")
     _assert(r_dsh["negotiated_version"] == "2026-07-28", "DSH 2026-07-28 protocol negotiation failed")
     guidance_res = json.loads(r_dsh["call_results"][2]["result"]["content"][0]["text"])
     _assert(guidance_res.get("ok") and guidance_res["guidance_message"]["kind"] == "guidance", "bridge_log_guidance failed")
@@ -393,7 +393,7 @@ def test_mcp_stdio_across_harnesses(tmp_dir: Path) -> Dict[str, Any]:
             },
         ],
     )
-    _assert(r_4th["tool_count"] == 22, "4th dynamic agent should receive all 22 MCP tools")
+    _assert(r_4th["tool_count"] == 23, "4th dynamic agent should receive all 23 MCP tools")
     st_4th = json.loads(r_4th["call_results"][0]["result"]["content"][0]["text"])
     _assert(any(a["agent_id"] == "claude-code" for a in st_4th["registered_agents"]), "claude-code auto-registration failed")
 
@@ -917,6 +917,10 @@ def test_magpie_style_agent_discovery_and_roster_sync(tmp_dir: Path) -> Dict[str
     vsc_user.mkdir(parents=True, exist_ok=True)
     (vsc_user / "settings.json").write_text('{"editor.fontSize": 15}', encoding="utf-8")
 
+    from unittest.mock import patch
+    isolated = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR":"","XDG_CONFIG_HOME":str(iso_home/".config"),
+                            "OPENCODE_CONFIG":"", "OPENCODE_CONFIG_CONTENT":"", "OPENCODE_CONFIG_DIR":""})
+    isolated.start()
     orig_home = Path.home
     orig_roam = ad._appdata_roaming
     orig_local = ad._appdata_local
@@ -953,11 +957,12 @@ def test_magpie_style_agent_discovery_and_roster_sync(tmp_dir: Path) -> Dict[str
             and (iso_home / ".claude" / "skills" / "harness-bridge" / "SKILL.md").is_file(),
             f"Claude surgical connect failed: {c_after}",
         )
-        oc_after = json.loads(opencode_jsonc.read_text(encoding="utf-8"))
+        assert "// OpenCode JSONC" in opencode_jsonc.read_text(encoding="utf-8")
+        oc_after = ad._read_json_dict(opencode_jsonc)
         _assert(
             oc_after["theme"] == "tokyonight"
             and "keep_me" in oc_after["mcp"]
-            and "harness_bridge" in oc_after["mcp"],
+            and ("harness_bridge" in oc_after["mcp"] or "harness_bridge" in oc_after["mcp"].get("servers", {})),
             f"OpenCode JSONC surgical connect failed: {oc_after}",
         )
         vsc_after = json.loads((vsc_user / "mcp.json").read_text(encoding="utf-8"))
@@ -1006,6 +1011,7 @@ def test_magpie_style_agent_discovery_and_roster_sync(tmp_dir: Path) -> Dict[str
         bus.sync_catalog_roster(ad.discover_all_agents(iso_cfg))
         _assert(bus.registered_agent_ids() == ["vscode"], f"Expected only vscode left enabled, got {bus.registered_agent_ids()}")
     finally:
+        isolated.stop()
         Path.home = orig_home  # type: ignore[assignment]
         ad._appdata_roaming = orig_roam
         ad._appdata_local = orig_local

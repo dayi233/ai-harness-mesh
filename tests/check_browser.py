@@ -58,6 +58,22 @@ def run(home):
         z.writestr("other.txt", "other")
 
     with ExitStack() as stack:
+        # CLI catalog and account in this browser test are fixtures. Real signed-out
+        # detection runs separately. Never point a write test at the daily profile.
+        import mesh_models_v2 as models, mesh_agy_preferences as prefs
+        path = home/"fixture-agy.json"
+        path.write_text('{"model":"Demo Low","unrelated":3}', encoding="utf8")
+        cli = models.discover_agy_cli_models(runner=lambda _: (0,"demo-test-low\tDemo Low\ndemo-test-high\tDemo High"))
+        stack.enter_context(patch.object(prefs,"settings_path",return_value=path))
+        stack.enter_context(patch.object(models,"discover_agy_cli_models",return_value=cli))
+        real_readiness=gui.evaluate_all_readiness
+        def readiness(*args,**kw):
+            result=real_readiness(*args,**kw)
+            if "dispatch_mode" in kw and "codex" in result:
+                # Deterministic suggestion without activating any native worker.
+                result["codex"].update(state="ready",can_auto_accept=True)
+            return result
+        stack.enter_context(patch.object(gui,"evaluate_all_readiness",side_effect=readiness))
         for module in (bridge_config, gui, ca):
             stack.enter_context(patch.object(module, "get_config", return_value=cfg))
         stack.enter_context(patch.object(gui, "discover_all_agents", return_value=catalog))

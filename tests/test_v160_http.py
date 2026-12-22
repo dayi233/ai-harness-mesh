@@ -53,6 +53,23 @@ class V160HttpTests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
+    def test_native_wait_is_read_only_and_does_not_claim_a_model(self):
+        path = "/api/native-models"
+        for agent in ("codex", "dsh"):
+            body = {"agent": agent, "thread": "unbound-draft"}
+            status, view = self._req(path, "POST", body)
+            self.assertEqual(status, 200)
+            self.assertTrue(view["ok"])
+            self.assertFalse(view["available"])
+            self.assertIn("尚未绑定", view["reason"])
+            self.assertIsNone(view["current"])
+            self.assertEqual(view["models"], [])
+            for change in ({"field": "model", "value": "not-available"}, {}, "bad"):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self._req(path, "POST", dict(body, change=change))
+                self.assertEqual(error.exception.code, 400)
+            self.assertFalse(self.bus.get_model_trace(agent, body["thread"]))
+
     def test_readiness_matches_between_http_and_mcp(self):
         self.bus.touch_presence("antigravity", status="listening", note="agy-sidecar-streaming")
         ok_checks = {"antigravity": {"status": "ok", "detail": "ok"}}

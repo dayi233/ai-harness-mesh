@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 sys.dont_write_bytecode = True
 
 from bridge_bus import BridgeBus
+from mesh_usage import HostUsage, store_usage
 from bridge_config import agent_auto_sync_enabled, get_config, resolve_safe_workspace_dir
 
 # Catalog agents capable of direct CLI NDJSON/stdout streaming when their CLI binary is present
@@ -158,7 +159,8 @@ def open_cli_session_in_terminal(agent_id: str, session_id: str, workdir: str = 
 class StreamAccumulator:
     """Normalizes heterogeneous NDJSON `stream-json` events across Claude, OpenCode, Gemini, Qwen, Cursor, Kimi."""
 
-    def __init__(self, initial_session_id: Optional[str] = None) -> None:
+    def __init__(self, initial_session_id: Optional[str] = None, *, agent_id: str = "") -> None:
+        self.usage = HostUsage(agent_id)
         self.session_id: Optional[str] = initial_session_id
         self.partial_text: str = ""
         self.final_result: Optional[str] = None
@@ -191,6 +193,7 @@ class StreamAccumulator:
 
         if not isinstance(evt, dict):
             return False
+        self.usage.feed(evt)
 
         # 1. Capture native session ID across schemas (`session_id`, `sessionId`, `sessionID`, `chatId`, `thread_id`)
         for skey in ("session_id", "sessionId", "sessionID", "chat_id", "chatId", "thread_id"):
@@ -421,6 +424,7 @@ def execute_cli_streaming_turn(
     cli_exe: str,
     prompt_text: str,
     cwd: Path,
+    attachments: Optional[List[Dict[str, Any]]] = None,
     existing_session_id: Optional[str] = None,
     permission_mode: str = "read-only",
     writable_roots: Optional[List[str]] = None,
@@ -429,6 +433,7 @@ def execute_cli_streaming_turn(
     thread_id: str = "",
     db_path: str = "",
     on_progress: Optional[Callable[[StreamAccumulator], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Execute one non-interactive streaming CLI turn and emit real-time incremental updates."""
     try:
@@ -454,9 +459,23 @@ def execute_cli_streaming_turn(
     # Prevent nested-session rejection if the Command Center was launched from inside a Claude Code terminal
     env.pop("CLAUDECODE", None)
     env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    if agent_id == "opencode":
+        import mesh_opencode
+        if permission_mode != "read-only":
+            raise ValueError("OpenCode 自动接单仅支持只读")
+        has_images = any(isinstance(f,dict) and f.get("kind")=="image" for f in attachments or [])
+        extra, overrides = mesh_opencode.read_only_turn(cli_exe, images=has_images)
+        argv.extend(extra)
+        env.update(overrides)
 
+    from mesh_inputs import stream_request
+    flags, request = stream_request(agent_id, prompt_text, attachments or [])
+    argv.extend(flags)
+    if os.name == "nt" and cli_exe.lower().endswith((".cmd", ".bat")):
+        if any(re.search(r'[\x00-\x1f&|<>^%!"()]', part) for part in argv[3:]):
+            raise ValueError("请使用原生可执行文件或不含命令行特殊符号的路径与模型名")
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    acc = StreamAccumulator(initial_session_id=pre_sid)
+    acc = StreamAccumulator(initial_session_id=pre_sid, agent_id=agent_id)
     if on_progress:
         on_progress(acc)
 
@@ -471,11 +490,14 @@ def execute_cli_streaming_turn(
     )
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
-    try:
-        proc.stdin.write(prompt_text.encode("utf-8"))
-        proc.stdin.close()
-    except OSError:
-        pass
+    # Image input may exceed both pipe buffers. Start draining and the timeout
+    # watchdog before writing, even when the child never reads its stdin.
+    def _feed_input():
+        try:
+            with proc.stdin:
+                proc.stdin.write(request)
+        except OSError:
+            pass
 
     stderr_chunks: List[str] = []
 
@@ -493,10 +515,25 @@ def execute_cli_streaming_turn(
     started = time.time()
     last_emit = 0.0
     timed_out = False
+    cancelled = False
 
     def _watchdog() -> None:
-        nonlocal timed_out
+        nonlocal timed_out, cancelled
         while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
             if time.time() - started > timeout_sec:
                 timed_out = True
                 try:
@@ -504,16 +541,23 @@ def execute_cli_streaming_turn(
                 except Exception:
                     pass
                 return
-            time.sleep(0.5)
+            if cancel_event is not None:
+                cancel_event.wait(0.2)
+            else:
+                time.sleep(0.5)
 
     wd_thread = threading.Thread(target=_watchdog, daemon=True)
     wd_thread.start()
+    writer = threading.Thread(target=_feed_input, daemon=True)
+    writer.start()
 
     while True:
         raw_bytes = proc.stdout.readline()
         if not raw_bytes:
             break
         line = raw_bytes.decode("utf-8", errors="replace")
+        if agent_id in ("claude-code", "opencode") and not line.lstrip().startswith("{"):
+            continue
         changed = acc.feed_line(line)
         now = time.time()
         if changed and on_progress and (now - last_emit >= 0.18 or len(acc.partial_text) <= 40):
@@ -522,33 +566,38 @@ def execute_cli_streaming_turn(
 
     proc.wait(timeout=10)
     err_thread.join(timeout=2)
+    writer.join(timeout=2)
     if on_progress:
         on_progress(acc)
 
     stderr_text = "".join(stderr_chunks).strip()
+    if cancelled:
+        return {
+            "session_id": existing_session_id or acc.session_id,
+            "answer_text": "",
+            "usage": acc.usage.result(),
+            "returncode": proc.returncode,
+            "cancelled": True,
+            "host_confirmed": True,
+            "error": f"用户已中止 {agent_id} 本轮推理（本机子进程已终止；上游计费以服务商为准）",
+            "cwd": str(cwd),
+        }
     if timed_out:
         raise TimeoutError(f"{agent_id} CLI 流式响应超时（>{timeout_sec}s）。")
 
-    # If resuming a stale/deleted session ID failed immediately with zero answer, retry once with a fresh session!
-    if proc.returncode != 0 and not acc.best_answer() and existing_session_id:
-        return execute_cli_streaming_turn(
-            agent_id=agent_id,
-            cli_exe=cli_exe,
-            prompt_text=prompt_text,
-            cwd=cwd,
-            existing_session_id=None,
-            permission_mode=permission_mode,
-            writable_roots=writable_roots,
-            timeout_sec=timeout_sec,
-            hop_depth=hop_depth,
-            thread_id=thread_id,
-            db_path=db_path,
-            on_progress=on_progress,
-        )
+    # Never start another billable turn silently when resuming failed.
+    # A missing or different session requires an explicit user decision.
+    if existing_session_id and (proc.returncode or acc.session_id != existing_session_id):
+        if "image could not be decoded" in str(acc.error_text).lower():
+            acc.error_text = "客户端无法解码图片，请重新导出后重试"
+        elif not proc.returncode or not acc.error_text:
+            acc.error_text = "续接原生会话失败，请核对原会话或手动新建会话"
+        acc.session_id = existing_session_id
 
     return {
         "session_id": acc.session_id,
         "answer_text": acc.best_answer(),
+        "usage": acc.usage.result(),
         "returncode": proc.returncode,
         "error": acc.error_text or (stderr_text[-1200:] if proc.returncode != 0 else None),
         "cwd": str(cwd),
@@ -564,7 +613,9 @@ class UniversalCliStreamBridge:
         self._enabled = True
         self._inflight_msg_ids: Set[str] = set()
         self._agent_locks: Dict[str, threading.Lock] = {}
+        self._active_cancels: Dict[Tuple[str, str], Tuple[threading.Event, threading.Event]] = {}
         self._lock = threading.Lock()
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="universal-cli-stream-bridge", daemon=True)
         self._thread.start()
 
@@ -578,6 +629,40 @@ class UniversalCliStreamBridge:
 
     def shutdown(self) -> None:
         self._enabled = False
+        self._stop.set()
+        with self._lock:
+            cancels = list(self._active_cancels.values())
+        for ev, _ in cancels:
+            ev.set()
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2)
+
+    def cancel_active_turn(self, agent_id: str, thread_id: str) -> Dict[str, Any]:
+        key = (agent_id.strip().lower(), thread_id)
+        with self._lock:
+            pair = self._active_cancels.get(key)
+        if not pair:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "agent_id": key[0],
+                "host_confirmed": False,
+                "reason": f"当前无正在进行的 {key[0]} 推理",
+            }
+        cancel_ev, done_ev = pair
+        cancel_ev.set()
+        stopped = done_ev.wait(timeout=3.5)
+        return {
+            "ok": True,
+            "cancelled": True,
+            "agent_id": key[0],
+            "host_confirmed": stopped,
+            "billing_warning": (
+                "已终止本机 CLI 子进程；已发往模型服务商的请求仍可能产生计费。"
+                if stopped else
+                "已发送终止信号，进程正在退出；上游计费仍以服务商为准。"
+            ),
+        }
 
     def _lock_for(self, agent_id: str, thread_id: str) -> threading.Lock:
         key = f"{agent_id}:{thread_id}"
@@ -593,8 +678,16 @@ class UniversalCliStreamBridge:
         eff_cfg = cfg or get_config()
         out: Dict[str, str] = {}
         for aid in bus.registered_agent_ids():
-            if aid == "claude-code" and agent_auto_sync_enabled(aid, eff_cfg.get("overrides")):
+            if aid in ("claude-code", "opencode") and agent_auto_sync_enabled(aid, eff_cfg.get("overrides")):
                 exe = find_agent_cli(aid, eff_cfg)
+                if exe and aid == "opencode":
+                    import mesh_opencode
+                    if not mesh_opencode.major(exe) or mesh_opencode.external_config():
+                        continue
+                    try:
+                        mesh_opencode.checked_view()
+                    except (OSError, ValueError):
+                        continue
                 if exe:
                     out[aid] = exe
         return out
@@ -607,6 +700,9 @@ class UniversalCliStreamBridge:
         workdir_str = ""
         if mission:
             workdir_str = str((mission.get("brief") or {}).get("workdir") or "").strip()
+            if (mission.get("charter") or {}).get("isolation_mode") == "git_worktree":
+                # This transport does not confirm per-turn write boundaries.
+                return "read-only", [], resolve_safe_workspace_dir("MeshBridge", agent_id)
             if mission.get("status") == "executing" and mission.get("charter"):
                 for mem in mission["charter"].get("members") or []:
                     if mem.get("agent") == agent_id and mem.get("allowed_write_paths"):
@@ -647,7 +743,7 @@ class UniversalCliStreamBridge:
                 bound_sid_holder: List[Optional[str]] = [existing_sid]
 
                 def _on_prog(acc: StreamAccumulator) -> None:
-                    if acc.session_id and acc.session_id != bound_sid_holder[0]:
+                    if not existing_sid and acc.session_id and acc.session_id != bound_sid_holder[0]:
                         bound_sid_holder[0] = acc.session_id
                         bus.set_peer_session(tid, agent_id, acc.session_id, str(cwd))
                     bus.upsert_live_stream(
@@ -661,25 +757,37 @@ class UniversalCliStreamBridge:
                     )
 
                 hop = min(int(msg.get("hop_depth") or 0) + 1, int(get_config()["max_hops"]))
-                if agent_id != "claude-code" or perm_mode != "read-only":
+                if agent_id not in ("claude-code", "opencode") or perm_mode != "read-only":
                     raise ValueError("此 CLI 适配器无法验证所需权限，请在原生客户端手动接管")
-                res = execute_cli_streaming_turn(
-                    agent_id=agent_id,
-                    cli_exe=cli_exe,
-                    prompt_text=full_prompt,
-                    cwd=cwd,
-                    existing_session_id=existing_sid,
-                    permission_mode=perm_mode,
-                    writable_roots=write_roots,
-                    timeout_sec=300,
-                    hop_depth=hop,
-                    thread_id=tid,
-                    db_path=self.db_path,
-                    on_progress=_on_prog,
-                )
+                cancel_ev = threading.Event()
+                done_ev = threading.Event()
+                with self._lock:
+                    self._active_cancels[(agent_id, tid)] = (cancel_ev, done_ev)
+                try:
+                    res = execute_cli_streaming_turn(
+                        agent_id=agent_id,
+                        cli_exe=cli_exe,
+                        prompt_text=full_prompt,
+                        attachments=msg.get("evidence", []) if msg["sender"] == "user" else [],
+                        cwd=cwd,
+                        existing_session_id=existing_sid,
+                        permission_mode=perm_mode,
+                        writable_roots=write_roots,
+                        timeout_sec=300,
+                        hop_depth=hop,
+                        thread_id=tid,
+                        db_path=self.db_path,
+                        on_progress=_on_prog,
+                        cancel_event=cancel_ev,
+                    )
+                finally:
+                    with self._lock:
+                        self._active_cancels.pop((agent_id, tid), None)
+                    done_ev.set()
 
+                store_usage(bus, mid, agent_id, res.get("usage"))
                 final_sid = res.get("session_id") or bound_sid_holder[0]
-                if final_sid:
+                if final_sid and not res.get("error") and res.get("returncode") == 0:
                     bus.set_peer_session(tid, agent_id, final_sid, str(cwd))
 
                 # Deduplicate in case the CLI agent ALSO called MCP `bridge_reply` during its turn
@@ -716,6 +824,8 @@ class UniversalCliStreamBridge:
                     self._inflight_msg_ids.discard(mid)
 
     def poll_once(self, bus: BridgeBus) -> None:
+        import mesh_dsbot
+        mesh_dsbot.poll(bus)
         cli_map = self.active_cli_agents(bus)
         for aid, cli_exe in cli_map.items():
             bus.touch_presence(aid, status="listening", note=f"cli-stream:{Path(cli_exe).name}")
@@ -741,10 +851,10 @@ class UniversalCliStreamBridge:
 
     def _loop(self) -> None:
         bus = BridgeBus(db_path=self.db_path)
-        while True:
+        while not self._stop.is_set():
             if self._enabled:
                 try:
                     self.poll_once(bus)
                 except Exception:
                     pass
-            time.sleep(self.poll_interval_sec)
+            self._stop.wait(self.poll_interval_sec)

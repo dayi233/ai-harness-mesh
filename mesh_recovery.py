@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from mesh_limits import is_quota_error
 import os
 import re
 import stat
@@ -35,6 +36,24 @@ ERROR_SPECS: Dict[str, Dict[str, Any]] = {
         "retryable": False,
         "host_may_still_run": False,
         "recommended_action": "保留只读标记并核对磁盘目录，切勿盲目放宽客户端权限",
+    },
+    "tool_cwd_mismatch": {
+        "label": "工具工作目录与签发目录不一致",
+        "retryable": False,
+        "host_may_still_run": False,
+        "recommended_action": "保留只读模式，核对宿主工具实际启动位置",
+    },
+    "sandbox_unavailable": {
+        "label": "隔离环境启动失败",
+        "retryable": False,
+        "host_may_still_run": False,
+        "recommended_action": "检查原会话与宿主隔离环境，保留只读模式并核对磁盘文件",
+    },
+    "write_unverified": {
+        "label": "未发现本轮可核对的变更",
+        "retryable": False,
+        "host_may_still_run": False,
+        "recommended_action": "请核对原会话与已有文件，勿直接重复派发",
     },
     "awaiting_auth": {
         "label": "等待客户端授权",
@@ -102,15 +121,21 @@ def classify_error(text: Optional[str]) -> Dict[str, Any]:
     norm = re.sub(r"\b(?:timeout|time out)\s+(?:wasn't|not|never)\b", " ", norm)
     if not norm.strip():
         code = "unknown"
-    elif any(k in norm for k in ("quota", "额度", "配额", "insufficient_quota", "billing")):
+    elif is_quota_error(norm):
         code = "quota_exhausted"
-    elif re.search(r"\b429\b", norm) or any(k in norm for k in ("rate_limit", "rate limit", "resource_exhausted", "请求受限", "too many requests")):
+    elif re.search(r"\b429\b", norm) or any(k in norm for k in ("rate_limit", "rate limit", "ratelimitexceeded", "resource_exhausted", "请求受限", "too many requests")):
         code = "rate_limited"
     elif any(k in norm for k in ("占用", "session busy", "another writer", "already has another")):
         code = "session_busy"
     elif re.search(r"\b(?:401|403)\b", norm) or any(k in norm for k in ("awaiting approval", "approval required", "等待授权", "需要授权", "未登录", "unauthorized", "forbidden")):
         # HTTP 401/403 and explicit auth/approval blocks take precedence over local filesystem write_denied.
         code = "awaiting_auth"
+    elif "codex 工具工作目录与签发目录不一致" in norm:
+        code = "tool_cwd_mismatch"
+    elif "codex 隔离环境启动失败" in norm:
+        code = "sandbox_unavailable"
+    elif "未发现本轮可核对的工作树变更" in norm:
+        code = "write_unverified"
     elif any(k in norm for k in ("winerror 5", "access is denied", "access denied", "permission denied",
                                  "unauthorizedaccessexception", "read-only file system", "拒绝访问", "拒绝写入",
                                  "宿主拒绝了工具访问", "没有写入权限", "未确认章程中的可写工作目录")):
@@ -128,6 +153,14 @@ def classify_error(text: Optional[str]) -> Dict[str, Any]:
     else:
         code = "unknown"
     spec = ERROR_SPECS[code]
+    if code == "quota_exhausted":
+        accepted = "已送达，额度受限" in norm
+        spec = {**spec, "accepted": True if accepted else None}
+        if accepted:
+            spec["label"] = "已送达，额度受限"
+        match = re.search(r"（(\d+) (小时|分钟)窗口）", norm)
+        if match:
+            spec["window_minutes"] = int(match[1]) * (60 if match[2] == "小时" else 1)
     return {"code": code, **spec}
 
 
@@ -283,7 +316,7 @@ def inspect_mission_recovery(bus: Any, mission_id: str, *, now: Optional[float] 
         elif job["status"] == "failed" or failure_msg is not None:
             decision = "confirmed_failed"
             can_retry = True
-            requires_confirm = bool(err_info and err_info["host_may_still_run"])
+            requires_confirm = bool(err_info and (err_info["host_may_still_run"] or not err_info["retryable"]))
             reason = (err_info["label"] + "：" + err_info["recommended_action"]) if err_info else "已确认失败，可安全重试"
         elif req_msg and req_msg.get("delivery_status") == "unread":
             decision = "queued_waiting_pickup"
@@ -329,10 +362,15 @@ def snapshot_directory(root_dir: str | Path) -> Dict[str, Tuple[int, str]]:
     """Compute a read-only relative-path -> (size, sha256) snapshot for write boundary checks."""
     base = Path(root_dir).resolve()
     snap: Dict[str, Tuple[int, str]] = {}
+    def incomplete(_error=None):
+        raise ValueError("只读目录无法完整读取，请核对访问权限") from None
+
     if not base.is_dir():
-        return snap
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
+        incomplete()
+    for dirpath, dirnames, filenames in os.walk(base, onerror=incomplete):
+        dirnames[:] = [d for d in dirnames if d.lower() != ".git"
+                       and not (Path(dirpath) / d).is_symlink()
+                       and not getattr(Path(dirpath) / d, "is_junction", lambda: False)()]
         for fname in filenames:
             if fname.lower() in _FORBIDDEN_FILE_NAMES:
                 continue
@@ -341,10 +379,15 @@ def snapshot_directory(root_dir: str | Path) -> Dict[str, Tuple[int, str]]:
                 continue
             rel = fpath.relative_to(base).as_posix()
             try:
-                data = fpath.read_bytes()
+                with fpath.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    size = 0
+                    for block in iter(lambda: stream.read(128 * 1024), b""):
+                        size += len(block)
+                        digest.update(block)
             except OSError:
-                continue
-            snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
+                incomplete()
+            snap[rel] = (size, digest.hexdigest())
     return snap
 
 
@@ -368,10 +411,19 @@ def verify_write_delivery(
                 overlap_errors.append("只读目录与可写目录存在重叠，无法构成有效隔离")
 
     file_checks: List[Dict[str, Any]] = []
-    rw_ok = True
+    rw_ok = bool(rw_paths)
     max_read_bytes = 4 * 1024 * 1024
+    if isinstance(expected_files, (str, bytes, dict)):
+        raise ValueError("请提供待验收文件列表")
     for item in expected_files:
+        if not isinstance(item, (str, dict)):
+            raise ValueError("请提供文件路径和有效的验收内容")
         spec = {"path": item} if isinstance(item, str) else dict(item)
+        if not isinstance(spec.get("path"), (str, Path)) or not spec["path"] or any(key in spec and not isinstance(spec[key], str)
+                                      for key in ("contains", "exact")):
+            raise ValueError("请提供文件路径和有效的验收内容")
+        if "contains" in spec and not spec["contains"]:
+            raise ValueError("验收片段不能为空")
         raw_path = Path(spec["path"])
         target = Path(os.path.realpath(raw_path))
         parent_real = Path(os.path.realpath(raw_path.parent))
@@ -459,16 +511,21 @@ def verify_write_delivery(
             "reason": reason,
         })
 
+    # An empty checklist is not evidence of a successful write.
+    rw_ok = rw_ok and bool(file_checks)
     ro_violations = 0
     ro_checked = 0
     if ro_snapshots:
         for ro in ro_paths:
             key = str(ro)
             before = ro_snapshots.get(key)
-            if before is None:
+            if before is None or not ro.is_dir():
+                continue
+            try:
+                after = snapshot_directory(ro)
+            except ValueError:
                 continue
             ro_checked += 1
-            after = snapshot_directory(ro)
             if after != before:
                 changed = set(before.keys()) ^ set(after.keys())
                 changed |= {k for k in set(before.keys()) & set(after.keys()) if before[k] != after[k]}
@@ -476,12 +533,16 @@ def verify_write_delivery(
 
     err_cls = classify_error(failure_text) if failure_text else None
     host_denied = bool(err_cls and err_cls["code"] == "write_denied")
-    overall_ok = (not overlap_errors) and rw_ok and (ro_violations == 0) and (not host_denied)
+    ro_complete = ro_checked == len(ro_paths)
+    overall_ok = not overlap_errors and rw_ok and ro_complete and ro_violations == 0 and not host_denied
 
     return {
         "ok": overall_ok,
         "overlap_errors": overlap_errors,
         "rw_verified": rw_ok,
+        "ro_complete": ro_complete,
+        "incomplete_reason": ("未指定待验收文件" if not file_checks else
+                              "只读目录或签发时的基线不完整" if not ro_complete else ""),
         "ro_roots_checked": ro_checked,
         "ro_violations": ro_violations,
         "host_write_denied": host_denied,
@@ -496,6 +557,33 @@ def verify_write_delivery(
             err_cls=err_cls,
         ),
     }
+
+
+def write_failure_kind(error: str) -> str:
+    """Return fixed labels only. Do not include prompts, filenames or client output."""
+    if "未确认章程中的可写工作目录" in error:
+        return "scope_unconfirmed"
+    if "主责报告写入未完成" in error:
+        return "reported_incomplete"
+    code = classify_error(error)["code"]
+    if code in ("sandbox_unavailable", "write_unverified", "tool_cwd_mismatch"):
+        return code
+    return "tool_denied" if code == "write_denied" else "other"
+
+
+def write_failure_summary(bus):
+    from collections import Counter
+    counts = Counter()
+    with bus._connect() as conn:
+        for row in conn.execute("""
+            SELECT m.body FROM messages m JOIN messages orig ON orig.message_id=m.in_reply_to
+            WHERE m.kind='status' AND m.sender='codex' AND orig.recipient='codex'
+              AND (m.subject LIKE '%异常%' OR m.subject LIKE '%失败%')
+              AND orig.allowed_write_paths_json IS NOT NULL AND orig.allowed_write_paths_json <> '[]'
+        """):
+            counts[write_failure_kind(row[0] or "")] += 1
+    return {k: counts[k] for k in ("scope_unconfirmed", "tool_denied", "reported_incomplete",
+                                    "sandbox_unavailable", "tool_cwd_mismatch", "write_unverified", "other")}
 
 
 def export_write_evidence(

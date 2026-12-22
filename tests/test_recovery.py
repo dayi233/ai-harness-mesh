@@ -21,6 +21,45 @@ class RecoveryTests(unittest.TestCase):
         self.root = Path(td.name)
         self.bus = BridgeBus(db_path=str(self.root / "recovery.db"))
 
+    def test_no_delivery_without_a_file_and_complete_read_only_baseline(self):
+        ro = self.root / "reference"
+        rw = self.root / "project"
+        ro.mkdir()
+        rw.mkdir()
+        file = rw / "answer.txt"
+        file.write_text("38", encoding="utf-8")
+        snapshot = {str(ro.resolve()): recovery.snapshot_directory(ro)}
+        def check(files, baseline):
+            return recovery.verify_write_delivery(ro_roots=[ro], rw_roots=[rw],
+                                                   expected_files=files, ro_snapshots=baseline)
+        self.assertFalse(check([], snapshot)["ok"])
+        self.assertFalse(check([str(file)], {})["ro_complete"])
+        self.assertFalse(check([dict(path=str(file), exact="47")], snapshot)["ok"])
+        self.assertTrue(check([dict(path=str(file), exact="38")], snapshot)["ok"])
+        with patch.object(recovery, "snapshot_directory", side_effect=ValueError("incomplete")):
+            self.assertFalse(check([str(file)], snapshot)["ok"])
+        ro.rmdir()
+        self.assertFalse(check([str(file)], snapshot)["ok"])
+
+    def test_final_reply_after_failure_prevents_another_delivery(self):
+        m = self.bus.create_mission(title="Reconcile", brief={"goal":"Compute"}, participants=["dsh"])
+        mid = m["mission_id"]
+        start_proposals(self.bus, mid)
+        job = self.bus.list_jobs(mid)[0]
+        key = job["request_message_id"]
+        claim = self.bus.claim_delivery("dsh", key)
+        self.assertTrue(self.bus.fail_delivery("dsh", key, claim, "temporary failure"))
+        collect_phase_messages(self.bus, self.bus.get_mission(mid))
+        self.assertEqual(self.bus.list_jobs(mid)[0]["status"], "failed")
+        self.bus.send_message(sender="dsh", recipient="user", thread_id=m["thread_id"],
+                              kind="reply", body="38", in_reply_to=key)
+        with self.assertRaisesRegex(ValueError, "已有回复"):
+            retry_job(self.bus, mid, job["job_id"])
+        collect_phase_messages(self.bus, self.bus.get_mission(mid))
+        self.assertEqual([j["status"] for j in self.bus.list_jobs(mid)], ["completed"])
+        self.assertEqual(self.bus.get_mission(mid)["status"], "proposals_ready")
+        self.assertEqual(self.bus.fetch_inbox("dsh", thread_id=m["thread_id"], direct_only=True), [])
+
     def test_error_classification_taxonomy(self):
         cases = [
             ("Individual quota reached", "quota_exhausted", False),

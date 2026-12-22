@@ -51,6 +51,14 @@ def main() -> int:
         return 1
 
     try:
+        import pypdf
+        if pypdf.__version__ != "6.21.4":
+            raise ImportError
+    except ImportError:
+        print("Install pypdf==6.21.4 to package PDF text preview.", file=sys.stderr)
+        return 1
+
+    try:
         import websocket
         if websocket.__version__ != "1.8.0":
             raise ImportError

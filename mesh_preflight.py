@@ -141,16 +141,36 @@ def _check_profile(profile, cfg):
 def _dsh(cfg):
     profiles = discover_dsh_profiles(Path(cfg["dsh_home"]))
     if not profiles:
-        return _result("missing", "未发现已初始化的 DSH 配置档")
-    results = [_check_profile(p, cfg) for p in profiles]
-    issues = sorted(set(filter(None, results)))
+        return _result("missing", "未发现已初始化的 DSH 配置档。请先打开一次 Web 或桌面端，若已打开请核对 DSH 主目录")
+    # Keep the Web, desktop and CLI registrations distinct. A separate
+    # unlinked custom profile does not invalidate a verified Web plug-in.
+    rows = []
+    names = {"web": "Web", "desktop": "Desktop", "headless": "Headless", "tui": "TUI"}
+    for profile in profiles:
+        try:
+            issue = _check_profile(profile, cfg)
+            interactive = is_dsh_ui_profile(profile)
+            status = "unlinked" if issue is None else ("warning" if issue else "ok")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            issue = "无法读取或识别插件配置，请在宿主中核对"
+            status, interactive = "unknown", False
+        rows.append({"profile": names.get(profile.name, "custom"), "status": status,
+                     "interactive": interactive, "detail": issue or ""})
+    issues = sorted({row["detail"] for row in rows if row["status"] == "warning"})
+    unlinked = [r for r in rows if r["status"] == "unlinked"]
     if issues:
-        return _result("warning", "、".join(issues) + "，请核对插件来源后更新并重启")
-    if None in results:
-        return _result("unknown", "部分配置档未挂载或由宿主包管理，需单独核对")
-    if not any(is_dsh_ui_profile(p) for p in profiles):
-        return _result("ok", "仅检测到无界面配置，MCP 路径匹配")
-    return _result("ok", "MCP、流式插件路径与版本匹配")
+        result = _result("warning", "、".join(issues) + "，请核对插件来源后更新并重启")
+    elif any(r["status"] == "unknown" for r in rows):
+        result = _result("unknown", "无法读取或识别插件配置，请在宿主中核对")
+    elif unlinked and not any(r["status"] == "ok" and r["interactive"] for r in rows):
+        result = _result("unknown", "部分配置档未挂载或由宿主包管理，需单独核对")
+    elif unlinked:
+        result = _result("ok", "已挂载的 DSH 配置档通过检查，其他配置档未核实")
+    elif not any(r["interactive"] for r in rows):
+        result = _result("ok", "仅检测到无界面配置，MCP 路径匹配")
+    else:
+        result = _result("ok", "MCP、流式插件路径与版本匹配")
+    return dict(result, profiles=rows)
 
 
 def plugin_preflight(cfg):
