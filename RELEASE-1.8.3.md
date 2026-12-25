@@ -1,6 +1,6 @@
 # AI Harness Mesh 1.8.3
 
-Windows x64 正式发布版 · 2026-12-22 · MITNC-1.0 · 未签名（请核对 `SHA256SUMS.txt`）
+Windows x64 正式发布版 · 2026-12-22 · MIT · 未签名（请核对 `SHA256SUMS.txt`）
 
 [使用说明](README.md) · [English](README_EN.md) · [验收记录](TEST-REPORT-1.8.3.md) · [测试清单](TESTING.md) · [客户端矩阵](CLIENT-MATRIX.md) · [恢复指南](RECOVERY.md)
 

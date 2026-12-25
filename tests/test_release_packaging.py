@@ -64,7 +64,7 @@ class Release(unittest.TestCase):
                   ".github/ISSUE_TEMPLATE/compatibility.md",".github/PULL_REQUEST_TEMPLATE.md"}
         self.assertLessEqual(expected,source)
         self.assertFalse(expected & set(groups["windows-x64"]))
-        self.assertTrue((release.ROOT/"LICENSE").read_text(encoding="utf-8").startswith("MIT + NO CLAUDE License (MITNC-1.0)"))
+        self.assertTrue((release.ROOT/"LICENSE").read_text(encoding="utf-8").startswith("MIT License"))
         for launcher in ("bridge","start-mesh-console.sh"):
             self.assertTrue((release.ROOT/launcher).read_bytes().startswith(b"#!/usr/bin/env sh\n"))
 

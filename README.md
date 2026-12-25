@@ -2,7 +2,7 @@
 
 **v2.0.0 · 跨平台多智能体协作总控制台**
 
-[English](README_EN.md) · [MITNC-1.0](LICENSE) · [更新说明](RELEASE-2.0.0.md) · [验收记录](TEST-REPORT-2.0.0.md) · [客户端矩阵](CLIENT-MATRIX.md) · [参与测试](TESTING.md) · [安全边界](SECURITY.md)
+[English](README_EN.md) · [MIT](LICENSE) · [更新说明](RELEASE-2.0.0.md) · [验收记录](TEST-REPORT-2.0.0.md) · [客户端矩阵](CLIENT-MATRIX.md) · [参与测试](TESTING.md) · [安全边界](SECURITY.md)
 
 把一份任务交给多个本地 AI 编程助手，让它们在各自原生的账号、工具和会话里独立分析、交叉复核或并行开发，再由你在本地总控制台核对证据、确认写入范围与验收结项。Mesh 仅在本机保存编排记录（SQLite WAL 总线）；各客户端可能按你的账号设置向各自模型服务商发送请求并产生费用。
 
@@ -175,4 +175,4 @@
 
 - **欢迎反馈**：尤其欢迎提供 DSH Desktop、Antigravity 其他模型、Codex 共享会话及通用 MCP 客户端的实测反馈，请按 [测试清单](TESTING.md) 提交（分享诊断前请核对脱敏，隐私问题遵循 [SECURITY.md](SECURITY.md)）。
 - **致谢**：客户端发现和接入流程借鉴了 Magpie 的设计思路；任务拆分、协作和交接流程参考了开源 Harness 项目的架构与功能设计。
-- **相关文档**：[贡献与构建](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 许可证](LICENSE)
+- **相关文档**：[贡献与构建](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [MIT 许可证](LICENSE)

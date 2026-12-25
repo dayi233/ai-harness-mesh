@@ -2,7 +2,7 @@
 
 **v2.0.0 · Cross-Platform Multi-Agent Collaboration Console**
 
-[中文](README.md) · [MITNC-1.0](LICENSE) · [Release Notes](RELEASE-2.0.0.md) · [Test Record](TEST-REPORT-2.0.0.md) · [Client Matrix](CLIENT-MATRIX.md) · [Test Guide](TESTING.md) · [Security](SECURITY.md)
+[中文](README.md) · [MIT](LICENSE) · [Release Notes](RELEASE-2.0.0.md) · [Test Record](TEST-REPORT-2.0.0.md) · [Client Matrix](CLIENT-MATRIX.md) · [Test Guide](TESTING.md) · [Security](SECURITY.md)
 
 Give one brief to multiple local AI coding assistants so they can analyze independently, cross-review, or develop in isolated Git worktrees using their own native accounts, tools, and sessions—while you verify evidence, approve write scopes, and accept deliverables from one local console. Mesh stores orchestration state locally in SQLite WAL; connected clients may send prompts or attachments to their respective model providers and incur charges.
 
@@ -172,4 +172,4 @@ The console defaults to Simplified Chinese and switches instantaneously between 
 
 - **Contribute & Report**: Especially welcome real-host reports for DSH Desktop, Antigravity models, Codex shared sessions, and standard MCP clients via [TESTING.md](TESTING.md) (always review & redact diagnostics; private security/privacy reports follow [SECURITY.md](SECURITY.md)).
 - **Acknowledgements**: Magpie inspired client discovery & onboarding; open-source Harness architectures informed mission planning, collaboration, and handoff workflows.
-- **Links**: [Contributing & Build Guide](CONTRIBUTING.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 License](LICENSE)
+- **Links**: [Contributing & Build Guide](CONTRIBUTING.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE)

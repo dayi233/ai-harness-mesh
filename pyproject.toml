@@ -7,7 +7,7 @@ name = "ai-harness-mesh"
 version = "2.0.0"
 description = "Plug-and-play N-Agent Mesh Command Center connecting Google Antigravity, OpenAI Codex, DeepSeek Harness (DSH), and any MCP/CLI coding agent."
 readme = "README.md"
-license = { text = "LicenseRef-MITNC-1.0" }
+license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["mcp", "multi-agent", "codex", "deepseek-harness", "antigravity", "orchestration"]
@@ -17,7 +17,7 @@ classifiers = [
   "Environment :: Win32 (MS Windows)",
   "Environment :: MacOS X",
   "Intended Audience :: Developers",
-  "License :: Other/Proprietary License",
+  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",

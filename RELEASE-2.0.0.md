@@ -1,6 +1,6 @@
 # AI Harness Mesh 2.0.0
 
-v2.0.0 · MITNC-1.0 · 无商业代码签名（请核对 `SHA256SUMS.txt` 与发布签名）
+v2.0.0 · MIT · 无商业代码签名（请核对 `SHA256SUMS.txt` 与发布签名）
 
 [使用说明](README.md) · [English](README_EN.md) · [验收记录](TEST-REPORT-2.0.0.md) · [测试清单](TESTING.md) · [客户端矩阵](CLIENT-MATRIX.md) · [恢复指南](RECOVERY.md)
 
