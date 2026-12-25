@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class V2DiagnosticsAndSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="mesh-v2-sec-")
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.db = self.root / "sec.db"
         self.bus = BridgeBus(str(self.db))
 

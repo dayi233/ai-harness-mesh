@@ -1198,6 +1198,8 @@ def _validate_test_argv(argv: List[str]) -> None:
         if not resolved_exe or resolved_exe not in trusted_paths:
             raise ValueError("出于安全限制，测试命令首个参数不可包含非受信任的路径分隔符或驱动器号，请直接使用运行器名称（如 pytest / python / node）")
         exe_name = resolved_exe.name.lower()
+        if re.fullmatch(r"python\d+(?:\.\d+)?(?:\.exe)?", exe_name):
+            exe_name = "python3"
     else:
         exe_name = exe_lower
     exe_name = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
@@ -1355,7 +1357,7 @@ def run_worktree_tests(
     bounded_timeout = max(5, min(int(timeout_sec or 120), 180))
     # Resolve runner binary strictly from PATH / sys.executable — NEVER allow Windows CWD hijacking from an AI-edited worktree!
     exe_stem = Path(argv[0]).stem.lower()
-    if exe_stem in ("python", "python3", "py"):
+    if exe_stem in ("python", "python3", "py") or re.fullmatch(r"python\d+(?:\.\d+)?", exe_stem):
         resolved_exe = sys.executable
     elif ("/" in argv[0] or "\\" in argv[0]) and Path(argv[0]).is_file():
         # Already allowlisted as trusted node_exe in _validate_test_argv

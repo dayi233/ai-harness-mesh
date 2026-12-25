@@ -41,7 +41,7 @@ def _launch(command, args, mode, db_path, agent=""):
     if agent and ("--agent" not in args or args[args.index("--agent")+1:args.index("--agent")+2] != [agent]):
         return "接收方与当前客户端不一致"
     if mode == "mcp" and db_path:
-        if "--db" not in args or args.index("--db") + 1 >= len(args) or Path(args[args.index("--db")+1]) != Path(db_path):
+        if "--db" not in args or args.index("--db") + 1 >= len(args) or Path(args[args.index("--db")+1]).resolve() != Path(db_path).resolve():
             return "数据库位置不一致"
     return ""
 
@@ -118,7 +118,7 @@ def _check_profile(profile, cfg):
     issue = _launch(command, args, "mcp", cfg.get("db_path"), "dsh")
     if issue:
         return issue
-    if Path(_value(mcp, "cwd")) != ROOT:
+    if Path(_value(mcp, "cwd")).resolve() != ROOT.resolve():
         return "工作目录与本版不一致"
     if not is_dsh_ui_profile(profile):
         return ""
@@ -127,7 +127,7 @@ def _check_profile(profile, cfg):
         return "未发现本版管理的流式插件配置"
     plugin = profile / "dsh-plugin-harness-bridge-v1"
     entry = plugin / "lib" / "index.js"
-    if Path(_value(stream, "name")) != entry:
+    if Path(_value(stream, "name")).resolve() != entry.resolve():
         return "流式插件路径已变更"
     if not entry.is_file() or not (plugin / "package.json").is_file():
         return "流式插件文件缺失"

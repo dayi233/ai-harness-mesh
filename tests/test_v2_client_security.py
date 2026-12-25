@@ -172,7 +172,8 @@ class ReusableClientSecurityTests(unittest.TestCase):
         victim_mm = victim / "mcp.json"
         victim_mm.write_text('{"secret_victim": true}', encoding="utf-8")
 
-        devin_link = self.roam / "devin"
+        devin_link = (self.roam / "devin") if os.name == "nt" else (self.home / ".config" / "devin")
+        devin_link.parent.mkdir(parents=True, exist_ok=True)
         mm_link = self.home / ".minimax"
         if not (_make_dir_link(devin_link, victim) and _make_dir_link(mm_link, victim)):
             self.skipTest("Directory symlink/junction creation unavailable")

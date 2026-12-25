@@ -1430,6 +1430,17 @@ function Assert-UnderRoot([string]$candidate, [string]$rootFull) {
     return $full
 }
 
+function Get-Sha256Hex([string]$filePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($filePath)
+        try {
+            $hash = $sha.ComputeHash($fs)
+            return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        } finally { $fs.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 function Write-Log([string]$msg) {
     try {
         if (-not (Test-ReparsePoint $script:LogPath)) {
@@ -1503,7 +1514,7 @@ try {
         Assert-NoReparse $src $payloadDir
         $exp = $fileHashes[[string]$rel]
         if (-not $exp -or $exp.Length -ne 64) { throw "Missing expected hash for $rel" }
-        $act = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
+        $act = Get-Sha256Hex $src
         if ($act -ne $exp) { throw "Staged file SHA-256 mismatch for $rel" }
     }
 
@@ -1559,7 +1570,7 @@ try {
             $dst = Assert-UnderRoot (Join-Path $appRoot $relWin) $appRoot
             Assert-NoReparse $dst $appRoot
             $exp = $fileHashes[[string]$rel]
-            $act = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            $act = Get-Sha256Hex $dst
             if ($act -ne $exp) { throw "Post-copy SHA-256 verification failed for $rel" }
         }
 
