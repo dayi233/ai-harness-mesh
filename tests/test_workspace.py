@@ -180,13 +180,13 @@ class WorkspaceTests(unittest.TestCase):
                     "runtimeWorkspaceRoots":[str(self.inner)],"sandbox":{"type":"workspaceWrite"}}, {"turn":{"id":"a"}}])
                 client._read_line = Mock(side_effect=[
                     event("item/completed", turn, item=dict(type=tool, status=status,
-                          aggregatedOutput="Access to the path 'private' is denied.")),
+                          aggregatedOutput="Access to the path 'secret-vault-denied-xyz' is denied.")),
                     event("item/completed", item=dict(type="agentMessage", phase="final_answer", text="done")),
                     json.dumps({"method":"turn/completed","params":{"threadId":"abc","turn":{"id":"a"}}})])
                 result = client.execute_turn(prompt_text="test",title="",cwd=self.inner,existing_codex_thread_id="abc",
                     permission_mode="workspace-write",writable_roots=[str(self.inner)],restrict_to_mounts=True)
                 self.assertEqual(result["access_denied"],expected)
-                self.assertNotIn("private",str(result))
+                self.assertNotIn("secret-vault-denied-xyz",str(result))
 
     def test_native_powershell_denial_is_not_lost_in_a_truncated_message(self):
         from codex_appserver_bridge import _access_denied

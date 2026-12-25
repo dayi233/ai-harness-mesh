@@ -38,7 +38,8 @@ class ModelAdapter:
 
     @staticmethod
     def _is_link(p: Path) -> bool:
-        return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+        from bridge_config import is_symlink_or_junction
+        return is_symlink_or_junction(p)
 
     def _load_outbox(self):
         if not self._outbox_path:

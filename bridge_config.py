@@ -239,6 +239,19 @@ def _windows_drives() -> List[Path]:
     return drives
 
 
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or Windows NTFS junction/reparse point (Python 3.10+ compatible)."""
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+        st = os.lstat(path)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+    except OSError:
+        return False
+
+
 def system_exe(name: str) -> Optional[str]:
     """Locate a Windows OS system binary strictly under %SystemRoot% (never CWD or untrusted PATH)."""
     low = (name or "").strip().lower()

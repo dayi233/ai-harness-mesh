@@ -238,8 +238,9 @@ def export_diagnostic_bundle(
     target = Path(raw_dest).expanduser().absolute()
     if target.suffix.lower() != ".zip":
         raise ValueError("诊断包输出路径必须以 .zip 结尾")
+    from bridge_config import is_symlink_or_junction
     for anc in (target, target.parent):
-        if anc.is_symlink() or (hasattr(anc, "is_junction") and anc.is_junction()):
+        if is_symlink_or_junction(anc):
             raise ValueError("不向符号链接或联接目录导出诊断包")
     target.parent.mkdir(parents=True, exist_ok=True)
     raw, meta = build_diagnostic_bundle_bytes(bus, cfg=cfg, orchestrator_health=orchestrator_health)

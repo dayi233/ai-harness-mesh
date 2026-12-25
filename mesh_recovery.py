@@ -367,10 +367,10 @@ def snapshot_directory(root_dir: str | Path) -> Dict[str, Tuple[int, str]]:
 
     if not base.is_dir():
         incomplete()
+    from bridge_config import is_symlink_or_junction
     for dirpath, dirnames, filenames in os.walk(base, onerror=incomplete):
         dirnames[:] = [d for d in dirnames if d.lower() != ".git"
-                       and not (Path(dirpath) / d).is_symlink()
-                       and not getattr(Path(dirpath) / d, "is_junction", lambda: False)()]
+                       and not is_symlink_or_junction(Path(dirpath) / d)]
         for fname in filenames:
             if fname.lower() in _FORBIDDEN_FILE_NAMES:
                 continue

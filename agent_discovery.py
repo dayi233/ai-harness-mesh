@@ -235,7 +235,8 @@ def _managed_skill(data: bytes) -> bool:
 
 
 def _skill_is_link(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    from bridge_config import is_symlink_or_junction
+    return is_symlink_or_junction(path)
 
 
 def _write_agent_skill(skill_dir: Path, agent_id: str, display_name: str, cfg: Dict[str, Any]) -> str:

@@ -77,7 +77,8 @@ def validate_config_overrides(payload: Dict[str, Any]) -> Dict[str, Any]:
                 raw_p = Path(stripped).expanduser()
                 if not raw_p.is_absolute() or ".." in raw_p.parts:
                     raise ValueError(f"配置项 '{key}' 必须是无相对跳转的本机绝对路径")
-                if raw_p.is_symlink() or (hasattr(raw_p, "is_junction") and raw_p.is_junction()):
+                from bridge_config import is_symlink_or_junction
+                if is_symlink_or_junction(raw_p):
                     raise ValueError(f"配置项 '{key}' 不允许指向符号链接或目录联接")
                 try:
                     resolved = raw_p.resolve()

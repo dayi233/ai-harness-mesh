@@ -36,7 +36,7 @@ class _DummyWorker:
 class WorktreeParallelDevTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=getattr(self, "project_parent", None))
-        self.tmp_path = Path(self._tmp.name)
+        self.tmp_path = Path(self._tmp.name).resolve()
         self.wt_root = self.tmp_path / "worktrees"
         self.wt_root.mkdir()
         self.bus = BridgeBus(db_path=str(self.tmp_path / "wt.db"))

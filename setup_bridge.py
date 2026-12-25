@@ -49,7 +49,8 @@ from bridge_config import (
 
 
 def _is_link_path(p: Path) -> bool:
-    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+    from bridge_config import is_symlink_or_junction
+    return is_symlink_or_junction(p)
 
 
 def _reject_path_links(path: Path, depth: int = 3) -> None:
