@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
 from bridge_bus import BridgeBus
 from mesh_cordis_config import normalize_markers, unfold_quoted
@@ -43,7 +43,25 @@ from bridge_config import (
     is_dsh_ui_profile,
     local_process_lock,
     mesh_agent_token,
+    mesh_agent_token_file,
+    validate_loopback_console_url,
 )
+
+
+def _is_link_path(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
+def _reject_path_links(path: Path, depth: int = 3) -> None:
+    cur = path
+    for _ in range(depth):
+        if os.name != "nt" and str(cur) in ("/var", "/tmp", "/etc"):
+            break
+        if _is_link_path(cur):
+            raise ValueError("不自动改写或删除链接配置路径")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
 
 
 def _cli_display_cmd(cfg: Dict[str, Any]) -> str:
@@ -55,7 +73,7 @@ def _cli_display_cmd(cfg: Dict[str, Any]) -> str:
 
 def _build_skill_body_common(cfg: Dict[str, Any]) -> str:
     cli_cmd = _cli_display_cmd(cfg)
-    console_url = cfg.get("console_url", "http://127.0.0.1:8765")
+    console_url = validate_loopback_console_url(cfg.get("console_url", "http://127.0.0.1:8765"))
     return f"""# Cross-Harness Bidirectional Collaboration (`harness-bridge`)
 
 This machine runs collaborating AI Harnesses connected through `ai-harness-bridge`:
@@ -121,6 +139,9 @@ def _rename_plugin_dir(source: Path, destination: Path) -> None:
 @contextmanager
 def _profile_update(source: Path, destinations: tuple[Path, ...], patch: Path, contents: str, original: str):
     """Hold rollback data until all profiles and the companion skill have committed."""
+    _reject_path_links(patch, depth=3)
+    for dest in destinations:
+        _reject_path_links(dest, depth=2)
     patch.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".mesh-stage-", dir=patch.parent) as scratch:
         cache = Path(scratch)
@@ -224,7 +245,8 @@ def _belongs_to_install(config_text: str, agent_id: str, cfg: Dict[str, Any]) ->
     except (ValueError, TypeError, KeyError, RecursionError):
         return False
     if args[:1] == ["--mcp"]:
-        return Path(command) == ROOT / "AI-Harness-Mesh.exe" and args[1:3] == ["--agent", agent_id]
+        exe_path = Path(command)
+        return exe_path in (ROOT / "AI-Harness-Mesh.exe", ROOT / "AI-Harness-Mesh") and args[1:3] == ["--agent", agent_id]
     return (len(args) >= 5 and args[:2] == ["-X", "utf8"]
             and Path(args[2]) == ROOT / "bridge_mcp.py" and args[3:5] == ["--agent", agent_id])
 
@@ -259,11 +281,15 @@ def _remove_codex_registration(config_text: str, name: str = CODEX_MCP_NAME) -> 
 
 def _is_mesh_registration(registration: str) -> bool:
     lower = registration.lower()
-    return ("ai-harness-mesh.exe" in lower and "--mcp" in lower) or ("bridge_mcp.py" in lower and "--agent" in lower)
+    return (("ai-harness-mesh.exe" in lower or "ai-harness-mesh" in lower) and "--mcp" in lower) or (
+        "bridge_mcp.py" in lower and "--agent" in lower
+    )
 
 
 def atomic_config_write(target: Path, data: str) -> None:
+    _reject_path_links(target, depth=3)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _reject_path_links(target, depth=3)
     with TemporaryDirectory(prefix=".mesh-config-", dir=target.parent) as scratch:
         pending = Path(scratch) / target.name
         pending.write_text(data, encoding="utf-8")
@@ -281,7 +307,11 @@ def installed_helper_pids() -> List[int] | None:
         "-and $_.CommandLine -match '(^|\\s)--(mcp|agy-sidebar)(\\s|$)' } | ForEach-Object { $_.ProcessId }"
     )
     try:
-        found = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+        from bridge_config import system_exe
+        ps_exe = system_exe("powershell.exe")
+        if not ps_exe:
+            return None
+        found = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", command],
                                capture_output=True, text=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
                                env={**os.environ, "AI_MESH_HELPER_PATH": str(Path(sys.executable).resolve())}, check=True)
     except (OSError, subprocess.SubprocessError):
@@ -379,7 +409,7 @@ def _refresh_agy_manifests(plugin_dir: Path, managed: dict[Path, dict | str]) ->
     with TemporaryDirectory(dir=plugin_dir.parent.parent, prefix=".mesh-stage-") as scratch:
         pending = []
         for path, fields in managed.items():
-            if path.is_symlink():
+            if _is_link_path(path):
                 raise ValueError("请先核对 Antigravity 插件配置文件的链接")
             source = path.read_bytes() if path.exists() else None
             if isinstance(fields, str):
@@ -433,6 +463,7 @@ def _refresh_agy_manifests(plugin_dir: Path, managed: dict[Path, dict | str]) ->
 def install_antigravity_plugin() -> Dict[str, Any]:
     cfg = get_config()
     plugin_dir = Path(cfg["agy_config_dir"]) / "plugins" / "ai-harness-bridge"
+    _reject_path_links(plugin_dir, depth=3)
     (plugin_dir / "skills" / "harness-bridge").mkdir(parents=True, exist_ok=True)
     (plugin_dir / "rules").mkdir(parents=True, exist_ok=True)
     sidecar_dir = plugin_dir / "sidecars" / "mesh-listener"
@@ -599,9 +630,11 @@ def uninstall_codex_integration() -> Dict[str, Any]:
     atomic_config_write(codex_toml, _remove_codex_registration(original))
     skill_dir = codex_toml.parent / "skills" / "mesh-bridge"
     skill_file = skill_dir / "SKILL.md"
-    if skill_file.is_file() and ROOT.as_posix().casefold() in skill_file.read_text(encoding="utf-8").replace("\\", "/").casefold():
+    if skill_file.is_file() and not _is_link_path(skill_file) and not _is_link_path(skill_dir) and ROOT.as_posix().casefold() in skill_file.read_text(encoding="utf-8").replace("\\", "/").casefold():
         skill_file.unlink()
-        (skill_dir / "agents" / "openai.yaml").unlink(missing_ok=True)
+        agent_yaml = skill_dir / "agents" / "openai.yaml"
+        if not _is_link_path(agent_yaml):
+            agent_yaml.unlink(missing_ok=True)
     return {"connected": False, "mcp_removed": True,
             "restart_hint": "重载 Codex 的 MCP 配置或退出 Codex，以释放旧 MCP 进程"}
 
@@ -776,7 +809,7 @@ def install_dsh_integration() -> Dict[str, Any]:
             raise ValueError("缺少 DSH 会话插件，请完整解压或重新安装 Mesh 后再接入。")
         if json.loads((plugin_src / "package.json").read_text(encoding="utf-8")).get("version") != APP_VERSION:
             raise ValueError("DSH 会话插件与 Mesh 版本不一致，请使用同一发布包。")
-    console_url = cfg.get("console_url", "http://127.0.0.1:8765")
+    console_url = validate_loopback_console_url(cfg.get("console_url", "http://127.0.0.1:8765"))
 
     for profile_dir in profiles:
         profile_name = profile_dir.name
@@ -831,6 +864,7 @@ def install_dsh_integration() -> Dict[str, Any]:
                     )[0]
                     keep_disabled = "disabled: true" in old_blk
 
+                token_file = mesh_agent_token_file("dsh", state_dir=STATE_DIR, token=mesh_agent_token("dsh"))
                 stream_snippet = (
                     "\n# --- BEGIN mesh-v1-cordis-stream ---\n"
                     "- insert:\n"
@@ -838,9 +872,9 @@ def install_dsh_integration() -> Dict[str, Any]:
                     f"      name: {json.dumps(entry_js_posix, ensure_ascii=False)}\n"
                     f"      disabled: {'true' if keep_disabled else 'false'}\n"
                     "      config:\n"
-                    f"        consoleUrl: {json.dumps(console_url)}\n"
-                    f"        agentToken: {json.dumps(mesh_agent_token('dsh'))}\n"
-                    f"        stateDir: {json.dumps(str(STATE_DIR))}\n"
+                    f"        consoleUrl: {json.dumps(console_url, ensure_ascii=False)}\n"
+                    f"        agentTokenFile: {json.dumps(token_file.resolve().as_posix(), ensure_ascii=False)}\n"
+                    f"        stateDir: {json.dumps(STATE_DIR.resolve().as_posix(), ensure_ascii=False)}\n"
                     "        pollIntervalMs: 1500\n"
                     '        permissionMode: "read-only"\n'
                     "# --- END mesh-v1-cordis-stream ---\n"
@@ -907,6 +941,9 @@ def uninstall_dsh_integration() -> Dict[str, Any]:
             profile_dir / "dsh-plugin-harness-bridge-v1",
             profile_dir / "node_modules" / "dsh-plugin-harness-bridge-v1",
         ):
+            if _is_link_path(plugin_copy) or _is_link_path(plugin_copy.parent):
+                skipped.append(profile_dir.name)
+                continue
             if plugin_copy.exists():
                 try:
                     shutil.rmtree(plugin_copy)
@@ -914,7 +951,7 @@ def uninstall_dsh_integration() -> Dict[str, Any]:
                     skipped.append(profile_dir.name)
 
     skill_file = dsh_home / "skills" / "harness-bridge.md"
-    if not skipped and skill_file.is_file():
+    if not skipped and skill_file.is_file() and not _is_link_path(skill_file) and not _is_link_path(skill_file.parent):
         skill_file.unlink(missing_ok=True)
     if skipped:
         return {"connected": True, "skipped_profiles": sorted(set(skipped)), "error": "部分 DSH 配置属于其他安装目录，或插件文件尚未释放"}
@@ -977,12 +1014,17 @@ def get_integrations_status(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]
 
 def doctor() -> Dict[str, Any]:
     cfg = get_config()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     bus = BridgeBus()
     checks: List[Dict[str, Any]] = []
-    from mesh_preflight import plugin_preflight
+    from agent_discovery import discover_all_agents
+    from mesh_preflight import catalog_preflight, plugin_preflight
 
     st = get_integrations_status(cfg)
+    discovered = discover_all_agents(cfg)
+    handshakes = bus.list_adapter_handshakes() if hasattr(bus, "list_adapter_handshakes") else {}
     plugins = plugin_preflight(cfg)
+    all_preflight = catalog_preflight(cfg, discovered=discovered, handshakes=handshakes)
     for name, result in plugins.items():
         checks.append({"check": name + "_plugin", **result})
 
@@ -1006,7 +1048,7 @@ def doctor() -> Dict[str, Any]:
             checks.append(
                 {
                     "check": key,
-                    "status": "desktop_embedded",
+                    "status": "desktop_embedded" if "desktop" in (st["dsh"].get("profiles") or []) else "profile_detected",
                     "profiles": st["dsh"]["profiles"],
                 }
             )
@@ -1015,7 +1057,7 @@ def doctor() -> Dict[str, Any]:
             {
                 "check": key,
                 "status": "passed" if (val and Path(val).is_file()) else "optional_missing",
-                "path": val,
+                "present": bool(val and Path(val).is_file()),
             }
         )
 
@@ -1024,22 +1066,28 @@ def doctor() -> Dict[str, Any]:
             {
                 "check": f"{name}_integration",
                 "status": "passed" if st[name]["connected"] else ("not_connected" if st[name]["detected"] else "not_installed"),
-                "details": st[name],
+                "connected": bool(st[name]["connected"]),
+                "detected": bool(st[name]["detected"]),
             }
         )
 
+    catalog_summary = {
+        aid: {"status": row.get("status", "unknown"), "detail": row.get("detail", "")}
+        for aid, row in all_preflight.items()
+    }
     # Verify at least one registration and the local MCP handshake, without billing a model.
     connected_count = sum(1 for k in ("antigravity", "codex", "dsh") if st[k]["connected"])
     summary = {
         "bridge_version": APP_VERSION,
-        "install_root": str(ROOT),
         "ok": mcp_ok and any(st[name]["connected"] and (name not in plugins or plugins[name]["status"] == "ok")
                              for name in ("antigravity", "codex", "dsh")),
         "connected_harnesses": connected_count,
+        "catalog_detected": sum(1 for d in discovered if d.get("detected")),
+        "catalog_connected": sum(1 for d in discovered if d.get("connected")),
+        "catalog_preflight": catalog_summary,
         "checks": checks,
         "bus": bus.bus_summary(),
     }
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     (STATE_DIR / "doctor.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary
 

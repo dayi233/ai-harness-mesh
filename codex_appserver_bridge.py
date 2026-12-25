@@ -138,6 +138,7 @@ class CodexAppServerClient:
         self._lock = threading.RLock()
         self._stdin_lock = threading.Lock()
         self._active_lock = threading.Lock()
+        self._id_lock = threading.Lock()
         self._active_turn: Optional[Dict[str, Any]] = None
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 10
@@ -235,6 +236,7 @@ class CodexAppServerClient:
             codex_tid = active["codex_thread_id"]
             turn_id = active["turn_id"]
             done_event = active["done_event"]
+        with self._id_lock:
             self._next_id += 1
             req_id = self._next_id
         try:
@@ -271,6 +273,8 @@ class CodexAppServerClient:
             raise RuntimeError("Cannot find Codex executable (`codex.exe`); check `setup_bridge.py doctor`.")
 
         env = os.environ.copy()
+        for secret_k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
+            env.pop(secret_k, None)
         env["PYTHONUTF8"] = "1"
         env["CODEX_HOME"] = cfg["codex_home"]
         env["AI_BRIDGE_DB"] = self._db_path or cfg["db_path"]
@@ -381,8 +385,9 @@ class CodexAppServerClient:
 
     def _rpc_raw(self, proc: subprocess.Popen[str], method: str, params: Dict[str, Any]) -> Dict[str, Any]:
         assert proc.stdin is not None and proc.stdout is not None
-        self._next_id += 1
-        req_id = self._next_id
+        with self._id_lock:
+            self._next_id += 1
+            req_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         self._write_line(proc, payload)
 
@@ -1032,11 +1037,16 @@ class CodexAppServerBridge:
                 return "workspace-write", assignment["roots"], Path(assignment["cwd"])
             return "read-only", [], None
         if mission and mission.get("status") == "executing" and mission.get("charter"):
-            members = {m["agent"]: m for m in mission["charter"].get("members", [])}
+            charter = mission["charter"]
+            members = {m["agent"]: m for m in charter.get("members", [])}
             role = members.get("codex")
             if role:
                 granted = [p for p in (role.get("allowed_write_paths") or []) if p]
                 if granted and req_writes:
+                    sender = str(msg.get("sender") or "").strip().lower()
+                    kind = str(msg.get("kind") or "").strip().lower()
+                    if sender != "user" and not (sender == str(charter.get("lead") or "").lower() and kind in ("handoff", "task_request")):
+                        raise ValueError("仅人类或任务主责可向 Codex 派发写入路径授权")
                     req_writes = validate_write_paths(mission["brief"].get("mounts"), req_writes, grants=granted)
                     granted_dirs = [Path(grant).resolve() for grant in granted]
                     requested_dirs = [Path(item).resolve() for item in req_writes]

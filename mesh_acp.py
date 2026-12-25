@@ -7,6 +7,19 @@ https://agentclientprotocol.com/protocol/v1/session-config-options
 """
 from threading import Lock
 
+ACP_PROTOCOL_VERSION = 1
+SUPPORTED_ACP_VERSIONS = (1,)
+
+
+def negotiate_version(host_versions):
+    """Return highest mutually supported ACP protocol version, or raise ValueError."""
+    if not isinstance(host_versions, (list, tuple)) or not host_versions:
+        raise ValueError("ACP 宿主未提供协议版本")
+    common = [int(v) for v in host_versions if isinstance(v, int) and int(v) in SUPPORTED_ACP_VERSIONS]
+    if not common:
+        raise ValueError("ACP 协议版本不兼容")
+    return max(common)
+
 
 def _selector(options, category):
     for item in options:
@@ -100,3 +113,7 @@ class AcpSession:
                 if state["current"][field] != value:
                     raise ValueError("ACP 未确认更改，请核对会话")
                 return state
+
+    def cancel(self):
+        """Send ACP `session/cancel` to abort an active turn on this session."""
+        return self._rpc("session/cancel", {"sessionId": self.sid})

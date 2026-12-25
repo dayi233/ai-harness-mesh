@@ -10,12 +10,36 @@
  *   auto-creating/resuming sessions and mirroring both replies and in-window human guidance.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const name = "dsh-harness-bridge-stream";
 export const inject = ["agents", "sessions"];
+
+function readPluginVersion() {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const pkg = JSON.parse(readFileSync(path.join(dir, "..", "package.json"), "utf8"));
+    return String(pkg?.version || "2.0.0");
+  } catch {
+    return "2.0.0";
+  }
+}
+
+function loadAgentToken(rawConfig) {
+  if (rawConfig.agentTokenFile) {
+    try {
+      const token = readFileSync(String(rawConfig.agentTokenFile), "utf8").trim();
+      if (token) return token;
+    } catch (err) {
+      console.warn("Mesh could not read configured agentTokenFile:", err?.code || "read_error");
+    }
+  }
+  return String(rawConfig.agentToken || "");
+}
 
 function extractTextBlocks(content) {
   if (typeof content === "string") return content.trim();
@@ -37,14 +61,36 @@ function buildUserMessage(text) {
   };
 }
 
+function validateLoopbackConsoleUrl(rawUrl) {
+  const cleaned = String(rawUrl || "http://127.0.0.1:8765").trim().replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error("Invalid Mesh consoleUrl");
+  }
+  const host = (parsed.hostname || "").toLowerCase();
+  if (
+    parsed.protocol !== "http:" ||
+    !["127.0.0.1", "localhost", "::1", "[::1]"].includes(host) ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new Error("Mesh DSH plugin only allows local loopback http://127.0.0.1 or localhost consoleUrl");
+  }
+  return cleaned;
+}
+
 export function apply(ctx, rawConfig = {}) {
   const agentId = String(rawConfig.agentId || "dsh").trim().toLowerCase() || "dsh";
   const meshBase = `/api/mesh/${encodeURIComponent(agentId)}`;
-  const consoleUrl = String(rawConfig.consoleUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
-  const agentToken = String(rawConfig.agentToken || "");
+  const consoleUrl = validateLoopbackConsoleUrl(rawConfig.consoleUrl);
+  const pluginVersion = readPluginVersion();
+  const agentToken = loadAgentToken(rawConfig);
   const pollIntervalMs = Math.max(800, Number(rawConfig.pollIntervalMs || 1500));
   const defaultCwd =
     rawConfig.defaultCwd ||
+    process.env.AI_BRIDGE_WORKSPACE_DIR ||
     path.join(os.homedir(), "Documents", "deepseek-harness-default-workspace");
   const configuredProvider = rawConfig.provider || "";
   const configuredModel = rawConfig.model || "";
@@ -53,6 +99,7 @@ export function apply(ctx, rawConfig = {}) {
   const outboxKey = createHash("sha256").update(`${agentId}\n${consoleUrl}\n${agentToken}`).digest("hex");
   const outboxPath = path.join(rawConfig.stateDir || path.join(os.homedir(), ".ai-harness-bridge"), `dsh-${outboxKey}-outbox.json`);
   let loadedOutbox = false;
+  let handshakeSent = false;
   let persistOutbox = Promise.resolve();
 
   // Capture injected Cordis service proxy synchronously inside `apply()` so async timer callbacks
@@ -80,13 +127,97 @@ export function apply(ctx, rawConfig = {}) {
   async function apiJson(endpoint, method = "GET", bodyObj = undefined) {
     const opts = {
       method,
-      headers: { "Content-Type": "application/json", "X-Mesh-Worktree": "1", "Authorization": `Bearer ${agentToken}` },
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Mesh-Worktree": "1",
+        "X-Mesh-Protocol": "2.0",
+        "X-Mesh-Adapter-Version": pluginVersion,
+        "Authorization": `Bearer ${agentToken}`,
+      },
       signal: AbortSignal.timeout(10000),
     };
     if (bodyObj !== undefined) opts.body = JSON.stringify(bodyObj);
     const resp = await fetch(`${consoleUrl}${endpoint}`, opts);
     if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status} on ${endpoint}`), { status: resp.status });
     return await resp.json();
+  }
+
+  async function sendHandshake() {
+    if (handshakeSent || !isContextActive()) return;
+    try {
+      await apiJson(`${meshBase}/handshake`, "POST", {
+        protocol_version: "2.0",
+        adapter_version: pluginVersion,
+        runtime_plugin_version: pluginVersion,
+        transport: "dsh_plugin",
+        capabilities: {
+          auto_pickup: true,
+          session_resume: true,
+          streaming: true,
+          mid_turn_cancel: true,
+          worktree_write: true,
+          vision: false,
+          usage_reporting: false,
+          model_read: true,
+          model_write: true,
+          guidance_sync: true,
+        },
+      });
+      handshakeSent = true;
+    } catch {}
+  }
+
+  async function handleCancelRequest(req) {
+    const cancelId = req?.cancel_id;
+    const tid = req?.thread_id;
+    if (!cancelId || !tid) return;
+    const sid = threadToSession.get(tid);
+    const state = sid ? boundSessions.get(sid) : null;
+    const agent = sid ? agents.get(sid) : null;
+    const reqReplyTo = String(req?.in_reply_to || "");
+    let status = "failed";
+    let detail = "当前会话没有活跃的 DSH 推理轮次";
+    const hasActiveTurn = Boolean(state && (state.pendingMessageId || agent?.status === "running"));
+    const matchesTarget = !reqReplyTo || !state?.pendingMessageId || state.pendingMessageId === reqReplyTo;
+    if (agent && state && hasActiveTurn && matchesTarget) {
+      const abortFn = agent.abort || agent.cancel || agent.stop;
+      if (typeof abortFn === "function") {
+        // Clear pending state BEFORE invoking abortFn so a synchronous turn/end
+        // emitted inside abort() never posts a bogus failed reply.
+        const inReplyTo = state.pendingMessageId;
+        const prevGuidance = state.pendingGuidanceText;
+        state.cancelling = true;
+        state.pendingMessageId = null;
+        state.pendingGuidanceText = null;
+        state.lastAssistantText = "";
+        try {
+          await abortFn.call(agent);
+          if (inReplyTo) {
+            pendingReports.delete(`inflight:${inReplyTo}`);
+            pendingReports.delete(inReplyTo);
+            await saveOutbox().catch(() => {});
+          }
+          let roRestored = true;
+          try { restoreReadOnly(state); } catch { roRestored = false; }
+          status = "confirmed";
+          detail = roRestored
+            ? "DSH 宿主已中止本轮推理并恢复只读状态"
+            : "DSH 宿主已中止本轮推理，但只读权限恢复未确认，请核对原生会话权限";
+        } catch (err) {
+          state.pendingMessageId = inReplyTo;
+          state.pendingGuidanceText = prevGuidance;
+          status = "failed";
+          detail = String(err || "DSH abort failed").slice(0, 200);
+        } finally {
+          state.cancelling = false;
+        }
+      } else {
+        status = "unsupported";
+        detail = "当前 DSH 运行时未公开原生中止接口";
+      }
+    }
+    await apiJson(`${meshBase}/cancel-ack`, "POST", { cancel_id: cancelId, status, detail }).catch(() => {});
   }
 
   function saveOutbox() {
@@ -301,19 +432,38 @@ export function apply(ctx, rawConfig = {}) {
       `（本消息由 Cordis 流式桥接插件自动投递，你的最终回复将自动回传总控制台；默认只读，勿泄露凭据。）\n\n`;
     const fullText = header + (msg.body || "");
 
+    const handleFollowupFailure = (error, isAsync = false) => {
+      try { restoreReadOnly(state); } catch (restoreError) { error = restoreError; }
+      if (state.pendingMessageId === msg.message_id) state.pendingMessageId = null;
+      state.bridgeInjectedCount = Math.max(0, state.bridgeInjectedCount - 1);
+      pendingReports.delete(inflightKey);
+      if (isAsync) {
+        // `ack` is already queued/sent; emit a failed `reply` (session-bound, immune to 420s claim expiry)
+        queueReport(msg.message_id, "reply", {
+          thread_id: msg.thread_id,
+          session_id: sessionId,
+          in_reply_to: msg.message_id,
+          body: String(error).slice(0, 1000),
+          failed: true,
+        });
+      } else {
+        queueReport(`failure:${msg.message_id}`, "fail", { ...claimPayload, error: String(error).slice(0, 1000) });
+      }
+    };
     try {
       if (assignment) {
         state.writeSession = agent.session;
         ctx.get("permissionPresets").set(agent.session, "workspace-write");
         verifyIsolatedPolicy(agent.session, assignment, true);
       }
-      agent.followup(buildUserMessage(fullText));
+      const maybePromise = agent.followup(buildUserMessage(fullText));
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.catch((asyncErr) => {
+          handleFollowupFailure(asyncErr, true);
+        });
+      }
     } catch (error) {
-      try { restoreReadOnly(state); } catch (restoreError) { error = restoreError; }
-      state.pendingMessageId = null;
-      state.bridgeInjectedCount = Math.max(0, state.bridgeInjectedCount - 1);
-      pendingReports.delete(inflightKey);
-      queueReport(`failure:${msg.message_id}`, "fail", { ...claimPayload, error: String(error) });
+      handleFollowupFailure(error, false);
       return;
     }
     queueReport(`ack:${msg.message_id}`, "ack", claimPayload);
@@ -386,6 +536,17 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     if (event.type === "turn/end") {
+      if (state.cancelling) {
+        state.pendingMessageId = null;
+        state.pendingGuidanceText = null;
+        state.lastAssistantText = "";
+        if (state.writeSession) {
+          queueMicrotask(() => {
+            try { restoreReadOnly(state); } catch {}
+          });
+        }
+        return;
+      }
       const replyText = (state.lastAssistantText || "").trim();
       const reason = event.data?.reason;
       let failure = reason?.kind === "error" ? reason.error?.message : null;
@@ -480,7 +641,10 @@ export function apply(ctx, rawConfig = {}) {
     try {
       if (!loadedOutbox) {
         try {
-          for (const [key, report] of JSON.parse(await readFile(outboxPath, "utf8"))) {
+          const parsed = JSON.parse(await readFile(outboxPath, "utf8"));
+          if (!Array.isArray(parsed)) throw new SyntaxError("Outbox is not an array");
+          for (const [key, report] of parsed) {
+            if (!Array.isArray(report) || report.length < 2) continue;
             if (report[0] !== "inflight") {
               pendingReports.set(key, report);
               continue;
@@ -493,18 +657,37 @@ export function apply(ctx, rawConfig = {}) {
             }]);
           }
         } catch (error) {
-          if (error.code !== "ENOENT") throw error;
+          if (error.code !== "ENOENT") {
+            console.warn("Mesh quarantined corrupted DSH outbox:", String(error));
+            await rename(outboxPath, `${outboxPath}.corrupt.${Date.now()}`).catch(() => {});
+          }
         }
         loadedOutbox = true;
       }
+      await sendHandshake();
       const reports = [...pendingReports].sort((first, second) => Number(first[1][0] === "reply") - Number(second[1][0] === "reply"));
       for (const [key, [action, payload]] of reports) {
         if (action === "inflight") continue;
         try {
           await apiJson(`${meshBase}/${action}`, "POST", payload);
         } catch (error) {
-          if (error.status !== 409 || action === "reply") throw error;
-          console.error("Mesh DSH delivery claim expired", payload.message_id);
+          const st = Number(error?.status || 0);
+          if (action === "reply" && (st === 400 || st === 404 || st === 422)) {
+            console.warn("Mesh rejected DSH reply permanently (HTTP " + st + "); dropping poison outbox entry", payload?.in_reply_to || key);
+            if (!payload?.failed && payload?.thread_id && payload?.session_id && payload?.in_reply_to) {
+              await apiJson(`${meshBase}/reply`, "POST", {
+                thread_id: payload.thread_id,
+                session_id: payload.session_id,
+                in_reply_to: payload.in_reply_to,
+                body: "DSH 原始回复因合规或格式校验未通过，请在原生会话核对。",
+                failed: true,
+              }).catch(() => {});
+            }
+          } else if (st === 409 && action !== "reply") {
+            console.error("Mesh DSH delivery claim expired", payload.message_id);
+          } else {
+            throw error;
+          }
         }
         pendingReports.delete(key);
         await saveOutbox();
@@ -531,6 +714,12 @@ export function apply(ctx, rawConfig = {}) {
           });
         }
         if (!threadToSession.has(tid)) threadToSession.set(tid, sid);
+      }
+
+      const cancelReqs = Array.isArray(data.cancel_requests) ? data.cancel_requests : [];
+      for (const creq of cancelReqs) {
+        if (!isContextActive()) break;
+        await handleCancelRequest(creq);
       }
 
       const items = Array.isArray(data.messages) ? data.messages : [];

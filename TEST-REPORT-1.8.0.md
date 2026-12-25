@@ -26,7 +26,7 @@
 - **P0-1 测试命令白名单**：`mesh_worktree._validate_test_argv` 仅允许受支持测试运行器（`pytest`/`ctest`/`python -m unittest|pytest|doctest`/`node --test`/`npm|pnpm|yarn|cargo|go|dotnet|mvn|gradle test`），硬拒 `powershell`、`cmd`、`python -c` 及任意非测试可执行程序。
 - **P0-2 阻断 MCP `workdir` 探库与越权查询**：`_mission_repo_candidate` 对 MCP 创建的任务绝不信任未经人类挂载的 `workdir`；`bridge_worktree_status` 强制 `require_mission_actor(..., "read_worktree")` 且对 MCP 隐藏主仓库 `dirty_files`。
 - **P1-3 并发锁包裹**：对 `provision`/`adopt`/`rollback`/`discard` 全部使用进程内 `_WORKTREE_LOCK` + 跨进程 `local_process_lock`。
-- **P1-4 符号链接硬阻断**：`_has_symlink_component`（`os.lstat` 逐级核查）+ 补丁 `mode 120000` 兜底扫描，禁止符号链接逃逸进入主工作区。
+- **P1-4 工作树链接隔离**：禁止符号链接逃逸进入主工作区。
 - **P1-5 重命名/删除源路径冲突检测**：`_parse_porcelain` 完整捕获 `old_file`，`_entry_paths` 全链路参与权限范围、冲突矩阵与用户脏文件保护。
 - **P1-6 真正只读查询**：`_export_worktree_patch` 使用 `TemporaryDirectory()` 内临时 `GIT_INDEX_FILE` 生成补丁与 Diff，绝不触碰成员工作树真实 Git 索引。
 

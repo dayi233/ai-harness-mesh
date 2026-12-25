@@ -942,4 +942,79 @@ UI_STYLES = r"""<style>
   .claim-item, .ledger-item { padding: 11px 13px; border-radius: 10px; background: var(--surface-sunken); border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 6px; }
   .claim-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
   .stage-pill { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-ring); }
+  .btn.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.1); }
+  .btn.danger:hover { border-color: var(--danger); background: rgba(239, 68, 68, 0.18); }
+  .muted { color: var(--text-3); font-size: 11.5px; }
+
+  /* Version Update Quick Button & Dismissible Banner */
+  a.btn { text-decoration: none; }
+  .update-quick-btn {
+    background: var(--ok-soft);
+    border-color: rgba(16, 185, 129, 0.38);
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .update-quick-btn:hover {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--ok);
+  }
+  .update-quick-btn.is-ready {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+    box-shadow: 0 2px 10px var(--accent-ring);
+  }
+  .update-quick-btn.is-ready:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+  .update-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+  .update-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent), var(--ok));
+    transition: width 0.25s ease;
+  }
+  .update-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 8px 20px;
+    background: linear-gradient(90deg, var(--accent-soft), var(--ok-soft));
+    border-bottom: 1px solid var(--border-default);
+    font-size: 12.5px;
+  }
+  .update-banner-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+  .update-banner-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .update-notes-box {
+    max-height: 220px;
+    overflow: auto;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--code-bg);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-2);
+  }
 </style>"""

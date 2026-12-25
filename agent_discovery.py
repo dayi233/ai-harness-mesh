@@ -36,7 +36,10 @@ from bridge_config import (
     get_self_invocation,
     is_dsh_ui_profile,
     mesh_agent_token,
+    mesh_agent_token_file,
     local_process_lock,
+    safe_which,
+    validate_loopback_console_url,
 )
 from cli_stream_bridge import find_agent_cli
 import mesh_jsonc
@@ -57,20 +60,41 @@ def _pretty_home_path(p: Path | str) -> str:
     return s
 
 
+def _is_unsafe_env_root(raw: str) -> bool:
+    if not raw or any(ord(c) < 32 for c in raw):
+        return True
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+    p = Path(raw).expanduser()
+    return not p.is_absolute() or ".." in p.parts
+
+
 def _appdata_roaming() -> Path:
     if os.name == "nt":
-        return Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        raw = os.environ.get("APPDATA", "").strip()
+        if raw and not _is_unsafe_env_root(raw):
+            return Path(raw)
+        return Path.home() / "AppData" / "Roaming"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support"
-    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    raw = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if raw and not _is_unsafe_env_root(raw):
+        return Path(raw)
+    return Path.home() / ".config"
 
 
 def _appdata_local() -> Path:
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        raw = os.environ.get("LOCALAPPDATA", "").strip()
+        if raw and not _is_unsafe_env_root(raw):
+            return Path(raw)
+        return Path.home() / "AppData" / "Local"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support"
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    raw = os.environ.get("XDG_DATA_HOME", "").strip()
+    if raw and not _is_unsafe_env_root(raw):
+        return Path(raw)
+    return Path.home() / ".local" / "share"
 
 
 def _backup_adjacent(path: Path) -> Optional[Path]:
@@ -94,24 +118,35 @@ def _read_json_dict(path: Path) -> Dict[str, Any]:
     return mesh_jsonc.parse(mesh_jsonc.read_bytes(path))
 
 
-def _claude_paths(home: Path) -> Tuple[Path, Path]:
-    directory = os.environ.get("CLAUDE_CONFIG_DIR")
-    root = Path(directory).expanduser() if directory else home / ".claude"
-    return root, (root if directory else home) / ".claude.json"
+def _claude_paths(home: Path, *, writing: bool = False) -> Tuple[Optional[Path], Optional[Path]]:
+    directory = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if directory:
+        if _is_unsafe_env_root(directory):
+            if writing:
+                raise ValueError("CLAUDE_CONFIG_DIR 必须是本机绝对路径，不能为相对或网络路径")
+            return None, None
+        root = Path(directory).expanduser()
+        return root, root / ".claude.json"
+    return home / ".claude", home / ".claude.json"
 
 
 def _profile_file(home: Path, variable: str, *, writing: bool = False) -> Optional[Path]:
-    """Use each CLI's user profile, never a relative path in the current project."""
+    """Use each CLI's user profile, never a relative, traversal, or UNC network path."""
     value = os.environ.get(variable, "").strip()
     if value:
-        root = Path(value).expanduser()
-        if not root.is_absolute():
+        if _is_unsafe_env_root(value):
             if writing:
-                raise ValueError(f"{variable} 必须是绝对路径，请先核对客户端配置目录")
+                raise ValueError(f"{variable} 必须是本机绝对路径，不能为相对或网络路径")
             return None
+        root = Path(value).expanduser()
     else:
-        root = home / ".kimi-code" if variable == "KIMI_CODE_HOME" else home
-    if variable == "KIMI_CODE_HOME":
+        if variable == "KIMI_CODE_HOME":
+            root = home / ".kimi-code"
+        elif variable == "MINIMAX_DATA_DIR":
+            root = home / ".minimax"
+        else:
+            root = home
+    if variable in ("KIMI_CODE_HOME", "MINIMAX_DATA_DIR"):
         return root / "mcp.json"
     if variable == "GEMINI_CLI_HOME":
         return root / ".gemini" / "settings.json"
@@ -127,6 +162,7 @@ def _servers(data: dict, key: str) -> dict:
 
 
 def _edit_server(path: Path, top_key: str, entry: Any) -> None:
+    mesh_jsonc._reject_links(path)
     with local_process_lock(path.with_name(".mesh-model.lock")) as locked:
         if not locked:
             raise ValueError("客户端配置正忙，请稍后重试")
@@ -173,8 +209,8 @@ def _command_parts(entry: dict) -> list:
 def _current_install(entry: dict) -> bool:
     parts = _command_parts(entry)
     root = ROOT.resolve().as_posix().casefold()
-    return any(isinstance(p, str) and p.replace("\\", "/").casefold() in
-               (root + "/bridge_mcp.py", root + "/ai-harness-mesh.exe") for p in parts)
+    valid_bins = (root + "/bridge_mcp.py", root + "/ai-harness-mesh.exe", root + "/ai-harness-mesh")
+    return any(isinstance(p, str) and p.replace("\\", "/").casefold() in valid_bins for p in parts)
 
 
 def _mcp_invocation_for(agent_id: str, cfg: Dict[str, Any]) -> Tuple[str, List[str]]:
@@ -205,8 +241,9 @@ def _skill_is_link(path: Path) -> bool:
 def _write_agent_skill(skill_dir: Path, agent_id: str, display_name: str, cfg: Dict[str, Any]) -> str:
     from setup_bridge import _build_skill_body_common
 
-    if _skill_is_link(skill_dir):
-        raise ValueError("技能目录是链接，已保留")
+    for anc in (skill_dir, skill_dir.parent, skill_dir.parent.parent):
+        if _skill_is_link(anc):
+            raise ValueError("技能目录是链接，已保留")
     skill_dir.mkdir(parents=True, exist_ok=True)
     skill_file = skill_dir / "SKILL.md"
     content = (
@@ -229,8 +266,9 @@ def _write_agent_skill(skill_dir: Path, agent_id: str, display_name: str, cfg: D
 
 def _remove_agent_skill(skill_dir: Path) -> None:
     skill = skill_dir / "SKILL.md"
-    if _skill_is_link(skill_dir) or _skill_is_link(skill):
-        raise ValueError("技能路径是链接，已保留")
+    for anc in (skill, skill_dir, skill_dir.parent, skill_dir.parent.parent):
+        if _skill_is_link(anc):
+            raise ValueError("技能路径是链接，已保留")
     if not skill.is_file():
         return
     if not _managed_skill(mesh_jsonc.read_bytes(skill)):
@@ -286,7 +324,8 @@ def _mesh_managed_stdio(entry: Any) -> bool:
         return False
     command, *args = _command_parts(entry) or [""]
     command = str(command).replace("\\", "/").lower()
-    return (command.endswith("/ai-harness-mesh.exe") and "--mcp" in args) or any(
+    is_frozen_cmd = (command.endswith("/ai-harness-mesh.exe") or command.endswith("/ai-harness-mesh")) and "--mcp" in args
+    return is_frozen_cmd or any(
         isinstance(part, str) and part.replace("\\", "/").lower().endswith("/bridge_mcp.py") for part in args
     )
 
@@ -316,7 +355,11 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
             "error": f"未在 {_pretty_home_path(home_dir / 'profiles')} 下探测到已初始化的配置档，请先至少启动一次客户端。",
         }
 
+    console_url = validate_loopback_console_url(cfg.get("console_url", "http://127.0.0.1:8765"))
     skills_dir = home_dir / "skills"
+    for anc in (home_dir, skills_dir, skills_dir / "harness-bridge.md"):
+        if _skill_is_link(anc):
+            raise ValueError("Cordis 技能路径是链接，已拒绝写入")
     skills_dir.mkdir(parents=True, exist_ok=True)
     from setup_bridge import _build_skill_body_common
 
@@ -353,7 +396,6 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
     plugin_src = ROOT / "dsh-plugin-harness-bridge"
     if not plugin_src.is_dir() and getattr(sys, "_MEIPASS", None):
         plugin_src = Path(getattr(sys, "_MEIPASS")) / "dsh-plugin-harness-bridge"
-    console_url = cfg.get("console_url", "http://127.0.0.1:8765")
 
     connected_profiles: List[str] = []
     for pdir in profiles:
@@ -374,17 +416,19 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
                 updated = _strip_delimited_block(
                     updated, "# --- BEGIN dsh-harness-bridge-stream ---", "# --- END dsh-harness-bridge-stream ---"
                 )
+                eff_state_dir = Path(cfg["state_dir"])
+                token_file = mesh_agent_token_file(agent_id, state_dir=eff_state_dir, token=mesh_agent_token(agent_id))
                 stream_snippet = (
                     "\n# --- BEGIN dsh-harness-bridge-stream ---\n"
                     "- insert:\n"
                     "    - id: dsh-harness-bridge-stream\n"
-                    f"      name: {json.dumps(entry_js)}\n"
+                    f"      name: {json.dumps(entry_js, ensure_ascii=False)}\n"
                     "      disabled: false\n"
                     "      config:\n"
-                    f"        agentId: {json.dumps(agent_id)}\n"
-                    f"        consoleUrl: {json.dumps(console_url)}\n"
-                    f"        agentToken: {json.dumps(mesh_agent_token(agent_id))}\n"
-                    f"        stateDir: {json.dumps(cfg['state_dir'])}\n"
+                    f"        agentId: {json.dumps(agent_id, ensure_ascii=False)}\n"
+                    f"        consoleUrl: {json.dumps(console_url, ensure_ascii=False)}\n"
+                    f"        agentTokenFile: {json.dumps(token_file.resolve().as_posix(), ensure_ascii=False)}\n"
+                    f"        stateDir: {json.dumps(eff_state_dir.resolve().as_posix(), ensure_ascii=False)}\n"
                     "        pollIntervalMs: 1500\n"
                     '        permissionMode: "read-only"\n'
                     "# --- END dsh-harness-bridge-stream ---\n"
@@ -402,24 +446,27 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
 
 
 def _disconnect_cordis_home(home_dir: Path) -> Dict[str, Any]:
-    from setup_bridge import _strip_delimited_block
+    from setup_bridge import _strip_delimited_block, atomic_config_write
 
     for pdir in discover_dsh_profiles(home_dir):
+        if _skill_is_link(pdir):
+            continue
         pf = pdir / "cordis.patch.yml"
-        if pf.is_file():
+        if pf.is_file() and not _skill_is_link(pf):
             orig = pf.read_text(encoding="utf-8")
             cleaned = _strip_delimited_block(orig, "# --- BEGIN ai-harness-bridge ---", "# --- END ai-harness-bridge ---")
             cleaned = _strip_delimited_block(
                 cleaned, "# --- BEGIN dsh-harness-bridge-stream ---", "# --- END dsh-harness-bridge-stream ---"
             )
             if cleaned != orig:
-                _backup_adjacent(pf)
-                pf.write_text(cleaned, encoding="utf-8")
+                atomic_config_write(pf, cleaned)
         for dest in (pdir / "dsh-plugin-harness-bridge", pdir / "node_modules" / "dsh-plugin-harness-bridge"):
+            if _skill_is_link(dest) or _skill_is_link(dest.parent):
+                continue
             if dest.exists():
                 shutil.rmtree(dest, ignore_errors=True)
     sf = home_dir / "skills" / "harness-bridge.md"
-    if sf.is_file():
+    if sf.is_file() and not _skill_is_link(sf) and not _skill_is_link(sf.parent):
         sf.unlink(missing_ok=True)
     return {"connected": False}
 
@@ -491,21 +538,27 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     # 4. Claude Code (`~/.claude/settings.json` / `~/.claude.json` / `claude` CLI)
     claude_dir, claude_global_mcp = _claude_paths(home)
-    claude_settings = claude_dir / "settings.json"
+    claude_settings = (claude_dir / "settings.json") if claude_dir else None
     claude_cli = find_agent_cli("claude-code", cfg)
     claude_hit = (
         Path(claude_cli)
         if claude_cli
-        else (claude_settings if claude_settings.is_file() else (claude_global_mcp if claude_global_mcp.is_file() else (claude_dir if claude_dir.is_dir() else None)))
+        else (
+            claude_settings if (claude_settings and claude_settings.is_file())
+            else (
+                claude_global_mcp if (claude_global_mcp and claude_global_mcp.is_file())
+                else (claude_dir if (claude_dir and claude_dir.is_dir()) else None)
+            )
+        )
     )
-    claude_conn = _has_json_mcp_key(claude_global_mcp, "mcpServers")
+    claude_conn = bool(claude_global_mcp and _has_json_mcp_key(claude_global_mcp, "mcpServers"))
 
     # 5. Cursor (`~/.cursor/cli-config.json` / `~/.cursor/mcp.json` / Cursor App / `cursor-agent` CLI)
     cursor_mcp = home / ".cursor" / "mcp.json"
     cursor_cli_cfg = home / ".cursor" / "cli-config.json"
     cursor_app = local / "Programs" / "cursor" / "Cursor.exe" if os.name == "nt" else Path("/Applications/Cursor.app")
     cursor_agent_cli = find_agent_cli("cursor", cfg)
-    cursor_editor_bin = shutil.which("cursor")
+    cursor_editor_bin = safe_which("cursor")
     cursor_hit = next(
         (p for p in (Path(cursor_agent_cli) if cursor_agent_cli else None, cursor_cli_cfg, cursor_mcp, cursor_app, Path(cursor_editor_bin) if cursor_editor_bin else None) if p and p.exists()),
         None,
@@ -513,12 +566,15 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     cursor_conn = _has_json_mcp_key(cursor_mcp, "mcpServers")
 
     # 6. OpenCode (`~/.config/opencode/opencode.json` / `opencode` CLI)
-    opencode_cfg = mesh_opencode.config_path()
+    try:
+        opencode_cfg = mesh_opencode.config_path()
+    except ValueError:
+        opencode_cfg = None
     opencode_cli = find_agent_cli("opencode", cfg)
-    opencode_hit = Path(opencode_cli) if opencode_cli else (opencode_cfg if opencode_cfg.is_file() else None)
-    opencode_major = mesh_opencode.major(opencode_cli) if opencode_cfg.exists() else None
-    oc_key = mesh_opencode.mcp_key(opencode_cfg, opencode_major)
-    opencode_conn = _has_json_mcp_key(opencode_cfg, oc_key)
+    opencode_hit = Path(opencode_cli) if opencode_cli else (opencode_cfg if (opencode_cfg and opencode_cfg.is_file()) else None)
+    opencode_major = mesh_opencode.major(opencode_cli) if (opencode_cfg and opencode_cfg.exists()) else None
+    oc_key = mesh_opencode.mcp_key(opencode_cfg, opencode_major) if opencode_cfg else "mcp"
+    opencode_conn = bool(opencode_cfg and _has_json_mcp_key(opencode_cfg, oc_key))
     oc_stream = opencode_major in (1, 2) and not mesh_opencode.external_config()
 
     # 7. Gemini CLI (`gemini` CLI / `~/.gemini/settings.json`)
@@ -564,7 +620,7 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     # 14. Zed (`<Roaming>/Zed/settings.json` or `~/.config/zed/settings.json`)
     zed_cfg = (roam / "Zed" / "settings.json") if os.name == "nt" else (home / ".config" / "zed" / "settings.json")
-    zed_bin = shutil.which("zed")
+    zed_bin = safe_which("zed")
     zed_hit = zed_cfg if zed_cfg.is_file() else (Path(zed_bin) if zed_bin else None)
     zed_conn = _has_json_mcp_key(zed_cfg, "context_servers")
 
@@ -593,6 +649,32 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     wbai_mcp = wbai_dir / ".mcp.json"
     wbai_hit = (wbai_dir / "models.json") if (wbai_dir / "models.json").is_file() else ((wbai_dir / "settings.json") if (wbai_dir / "settings.json").is_file() else None)
     wbai_conn = _has_json_mcp_key(wbai_mcp, "mcpServers")
+
+    # 19. MiniMax Code (`mcode` CLI / `~/.minimax/mcp.json` / `~/.minimax/config.yaml`)
+    minimax_mcp = _profile_file(home, "MINIMAX_DATA_DIR")
+    minimax_dir = minimax_mcp.parent if minimax_mcp else None
+    minimax_cli = find_agent_cli("minimax-code", cfg)
+    minimax_hit = Path(minimax_cli) if minimax_cli else None
+    if not minimax_hit and minimax_dir:
+        minimax_yaml = minimax_dir / "config.yaml"
+        if minimax_mcp and minimax_mcp.is_file():
+            minimax_hit = minimax_mcp
+        elif minimax_yaml.is_file():
+            minimax_hit = minimax_yaml
+        elif minimax_dir.is_dir():
+            minimax_hit = minimax_dir
+    minimax_conn = bool(minimax_mcp and _has_json_mcp_key(minimax_mcp, "mcpServers"))
+
+    # 20. Devin (`devin` CLI / `%APPDATA%\devin\mcp_config.json` or `~/.config/devin/mcp_config.json`)
+    devin_mcp = (roam / "devin" / "mcp_config.json") if os.name == "nt" else (home / ".config" / "devin" / "mcp_config.json")
+    devin_cfg = devin_mcp.parent / "config.json"
+    devin_bin = safe_which("devin")
+    devin_hit = (
+        Path(devin_bin)
+        if devin_bin
+        else (devin_mcp if devin_mcp.is_file() else (devin_cfg if devin_cfg.is_file() else (devin_mcp.parent if devin_mcp.parent.is_dir() else None)))
+    )
+    devin_conn = _has_json_mcp_key(devin_mcp, "mcpServers")
 
     entries: List[Dict[str, Any]] = [
         {
@@ -654,18 +736,18 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "default_role": "架构重构、复杂工程实现与代码审阅",
             "detected": claude_hit is not None,
             "connected": claude_conn,
-            "detected_path": _pretty_home_path(claude_hit or claude_settings),
-            "target_config": _pretty_home_path(claude_global_mcp),
+            "detected_path": _pretty_home_path(claude_hit or claude_settings or ""),
+            "target_config": _pretty_home_path(claude_global_mcp or ""),
         },
         {
             "agent_id": "cursor",
             "display_name": "Cursor",
             "color": "#38bdf8",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if cursor_agent_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if cursor_agent_cli else "mcp_passive",
+            "auto_stream": bool(cursor_agent_cli),
             "cli_exe": cursor_agent_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if cursor_agent_cli else "MCP 手动接单",
             "default_role": "多文件编辑实现、交互调试与前端精修",
             "detected": cursor_hit is not None,
             "connected": cursor_conn,
@@ -684,8 +766,8 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "default_role": "终端敏捷编码、跨模型对比验证与脚本自动化",
             "detected": opencode_hit is not None,
             "connected": opencode_conn,
-            "detected_path": _pretty_home_path(opencode_hit or opencode_cfg),
-            "target_config": _pretty_home_path(opencode_cfg),
+            "detected_path": _pretty_home_path(opencode_hit or opencode_cfg or ""),
+            "target_config": _pretty_home_path(opencode_cfg or ""),
         },
         {
             "agent_id": "ds-bot",
@@ -708,11 +790,11 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "agent_id": "gemini-cli",
             "display_name": "Gemini CLI",
             "color": "#3b82f6",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if gem_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if gem_cli else "mcp_passive",
+            "auto_stream": bool(gem_cli),
             "cli_exe": gem_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if gem_cli else "MCP 手动接单",
             "default_role": "超长上下文检索、多模态资料汇总与快速核查",
             "detected": gem_hit is not None,
             "connected": gem_conn,
@@ -813,11 +895,11 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "agent_id": "kimi-code",
             "display_name": "Kimi Code",
             "color": "#6366f1",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if kimi_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if kimi_cli else "mcp_passive",
+            "auto_stream": bool(kimi_cli),
             "cli_exe": kimi_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if kimi_cli else "MCP 手动接单",
             "default_role": "长文档理解、逻辑查漏与专项实现",
             "detected": kimi_hit is not None,
             "connected": kimi_conn,
@@ -828,11 +910,11 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "agent_id": "qwen-code",
             "display_name": "Qwen Code",
             "color": "#22c55e",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if qwen_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if qwen_cli else "mcp_passive",
+            "auto_stream": bool(qwen_cli),
             "cli_exe": qwen_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if qwen_cli else "MCP 手动接单",
             "default_role": "多语言工程编码与测试生成",
             "detected": qwen_hit is not None,
             "connected": qwen_conn,
@@ -843,11 +925,11 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "agent_id": "codebuddy",
             "display_name": "WorkBuddy",
             "color": "#0ea5e9",
-            "transport": "mcp_stdio",
-            "stream_mode": "mcp_passive",
-            "auto_stream": False,
+            "transport": "cli_stream" if wb_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if wb_cli else "mcp_passive",
+            "auto_stream": bool(wb_cli),
             "cli_exe": wb_cli or "",
-            "capability_tag": "MCP 手动接单",
+            "capability_tag": "只读 CLI · 可选" if wb_cli else "MCP 手动接单",
             "default_role": "桌面端研发助手与工作流协同",
             "detected": wb_hit is not None,
             "connected": wb_conn,
@@ -868,6 +950,36 @@ def _build_catalog_entries(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "connected": wbai_conn,
             "detected_path": _pretty_home_path(wbai_hit or wbai_mcp),
             "target_config": _pretty_home_path(wbai_mcp),
+        },
+        {
+            "agent_id": "minimax-code",
+            "display_name": "MiniMax Code",
+            "color": "#f97316",
+            "transport": "cli_stream" if minimax_cli else "mcp_stdio",
+            "stream_mode": "cli_live" if minimax_cli else "mcp_passive",
+            "auto_stream": bool(minimax_cli),
+            "cli_exe": minimax_cli or "",
+            "capability_tag": "只读 CLI · 可选" if minimax_cli else "MCP 手动接单",
+            "default_role": "终端流式编码、长上下文工程分析与交叉复核",
+            "detected": minimax_hit is not None,
+            "connected": minimax_conn,
+            "detected_path": _pretty_home_path(minimax_hit or minimax_mcp or ""),
+            "target_config": _pretty_home_path(minimax_mcp or ""),
+        },
+        {
+            "agent_id": "devin",
+            "display_name": "Devin",
+            "color": "#10b981",
+            "transport": "mcp_stdio",
+            "stream_mode": "mcp_passive",
+            "auto_stream": False,
+            "cli_exe": devin_bin or "",
+            "capability_tag": "MCP 手动接单",
+            "default_role": "自主软件工程、多步骤仓库分析与端到端实现",
+            "detected": devin_hit is not None,
+            "connected": devin_conn,
+            "detected_path": _pretty_home_path(devin_hit or devin_mcp),
+            "target_config": _pretty_home_path(devin_mcp),
         },
     ]
     return entries
@@ -920,11 +1032,12 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
     }
 
     if aid == "claude-code":
+        cdir, cmcp = _claude_paths(home, writing=True)
         return _connect_json_mcp(
-            _claude_paths(home)[1],
+            cmcp,
             "mcpServers",
             {"type": "stdio", **stdio_entry},
-            skill_dir=_claude_paths(home)[0] / "skills" / "harness-bridge",
+            skill_dir=cdir / "skills" / "harness-bridge",
             agent_id=aid,
             display_name="Claude Code",
             cfg=effective_cfg,
@@ -1069,6 +1182,27 @@ def connect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -
             display_name="WorkBuddy AI",
             cfg=effective_cfg,
         )
+    if aid == "minimax-code":
+        mm_mcp = _profile_file(home, "MINIMAX_DATA_DIR", writing=True)
+        return _connect_json_mcp(
+            mm_mcp,
+            "mcpServers",
+            stdio_entry,
+            skill_dir=mm_mcp.parent / "skills" / "harness-bridge",
+            agent_id=aid,
+            display_name="MiniMax Code",
+            cfg=effective_cfg,
+        )
+    if aid == "devin":
+        devin_mcp = (roam / "devin" / "mcp_config.json") if os.name == "nt" else (home / ".config" / "devin" / "mcp_config.json")
+        return _connect_json_mcp(
+            devin_mcp,
+            "mcpServers",
+            stdio_entry,
+            agent_id=aid,
+            display_name="Devin",
+            cfg=effective_cfg,
+        )
 
     raise ValueError(f"Unknown catalog agent '{agent_id}'")
 
@@ -1095,7 +1229,8 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
     if aid == "ds-bot":
         return _disconnect_cordis_home(home / ".ds-bot")
     if aid == "claude-code":
-        return _disconnect_json_mcp(_claude_paths(home)[1], "mcpServers", skill_dir=_claude_paths(home)[0] / "skills" / "harness-bridge")
+        cdir, cmcp = _claude_paths(home, writing=True)
+        return _disconnect_json_mcp(cmcp, "mcpServers", skill_dir=cdir / "skills" / "harness-bridge")
     if aid == "cursor":
         return _disconnect_json_mcp(home / ".cursor" / "mcp.json", "mcpServers", skill_dir=home / ".cursor" / "skills" / "harness-bridge")
     if aid == "opencode":
@@ -1133,5 +1268,11 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
         return _disconnect_json_mcp(home / ".workbuddy" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy" / "skills" / "harness-bridge")
     if aid == "codebuddy-pro":
         return _disconnect_json_mcp(home / ".workbuddy-ai" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy-ai" / "skills" / "harness-bridge")
+    if aid == "minimax-code":
+        mm_mcp = _profile_file(home, "MINIMAX_DATA_DIR", writing=True)
+        return _disconnect_json_mcp(mm_mcp, "mcpServers", skill_dir=mm_mcp.parent / "skills" / "harness-bridge")
+    if aid == "devin":
+        devin_mcp = (roam / "devin" / "mcp_config.json") if os.name == "nt" else (home / ".config" / "devin" / "mcp_config.json")
+        return _disconnect_json_mcp(devin_mcp, "mcpServers")
 
     raise ValueError(f"Unknown catalog agent '{agent_id}'")

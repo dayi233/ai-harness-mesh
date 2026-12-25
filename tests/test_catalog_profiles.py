@@ -29,7 +29,7 @@ class CatalogProfiles(unittest.TestCase):
                      "AI_BRIDGE_WORKSPACE_DIR": str(h/"workspace"), "AI_BRIDGE_PYTHON": sys.executable,
                      "AGY_CONFIG_DIR": str(h/"agy"), "CODEX_HOME": str(h/"codex"),
                      "DSH_HOME": str(h/"dsh"), "CLAUDE_CONFIG_DIR": str(h/".claude"),
-                     "KIMI_CODE_HOME":"", "GEMINI_CLI_HOME":"", "PYTHONDONTWRITEBYTECODE":"1"}
+                     "KIMI_CODE_HOME":"", "GEMINI_CLI_HOME":"", "MINIMAX_DATA_DIR":"", "PYTHONDONTWRITEBYTECODE":"1"}
         stack.enter_context(patch.dict(os.environ, overrides))
         stack.enter_context(patch.object(hosts, "_appdata_roaming", return_value=r))
         stack.enter_context(patch.object(hosts, "find_agent_cli", return_value=None))
@@ -50,6 +50,8 @@ class CatalogProfiles(unittest.TestCase):
             "qwen-code": h/".qwen/settings.json",
             "codebuddy": h/".workbuddy/.mcp.json",
             "codebuddy-pro": h/".workbuddy-ai/.mcp.json",
+            "minimax-code": h/".minimax/mcp.json",
+            "devin": r/"devin/mcp_config.json" if os.name == "nt" else h/".config/devin/mcp_config.json",
         }
         self.assertEqual(Path.home(), h)
 
@@ -83,7 +85,7 @@ class CatalogProfiles(unittest.TestCase):
         self.assertFalse(entry["auto_stream"])
 
     def test_twelve_profiles_real_stdio_twice_and_clean_disconnect(self):
-        self.assertEqual(len(self.paths), 12)
+        self.assertEqual(len(self.paths), 14)
         for agent, path in self.paths.items():
             with self.subTest(agent=agent):
                 key = {"zed":"context_servers", "vscode":"servers"}.get(agent, "mcpServers")
@@ -113,7 +115,8 @@ class CatalogProfiles(unittest.TestCase):
         legacy.parent.mkdir()
         legacy.write_bytes(b'{"keep":true}')
         for agent, variable, suffix in (("kimi-code","KIMI_CODE_HOME","mcp.json"),
-                                       ("gemini-cli","GEMINI_CLI_HOME",".gemini/settings.json")):
+                                       ("gemini-cli","GEMINI_CLI_HOME",".gemini/settings.json"),
+                                       ("minimax-code","MINIMAX_DATA_DIR","mcp.json")):
             folder = self.home / "custom" / agent
             with patch.dict(os.environ, {variable: str(folder)}):
                 result = hosts.connect_catalog_agent(agent, self.cfg)

@@ -4,7 +4,7 @@
 
 按顺序检查「已识别 → 已挂载 → 近期监听在线 → 测试消息收到真实回复」。安装痕迹只用于发现。配置检查核对文件和启动参数，无法证明模型有额度。测试请使用已登录的临时会话，记录客户端版本与模式。
 
-分项结论、实测版本和未验证能力见[18 个客户端的验收矩阵](CLIENT-MATRIX.md)。发现安装、识别注册、MCP 初始化、读取工具列表、领取任务和拿到最终回执分别有独立证据。确认接入前请核对目标路径，尤其是多个配置档并存的情况。
+分项结论、实测版本和未验证能力见[20 个客户端的验收矩阵](CLIENT-MATRIX.md)。发现安装、识别注册、MCP 初始化、读取工具列表、领取任务和拿到最终回执分别有独立证据。确认接入前请核对目标路径，尤其是多个配置档并存的情况。
 
 ### Codex
 
@@ -33,13 +33,16 @@ Mesh 读取 `agy login --status` 和 `agy models`，对账号、配置和可执�
 
 侧栏监听器优先处理在途请求。宿主仍在运行时，即使出现错误记录也等待最终结果，不将失败尝试的半截文本作为最终回复。宿主明确报告失败、取消、额度受限或长时间空闲无结果时，请核对原会话后决定是否重试。反重力未提供本集成可用的逐轮沙箱控制，使用前请核实客户端的真实权限。
 
-### Claude Code、OpenCode 与 DS Bot
+### Claude Code、OpenCode、MiniMax Code 与 DS Bot
 
 - Claude Code 通过只读 CLI 接单。其命令只开放读取、目录匹配和检索工具，使用独立的 MCP 配置范围。请在实际项目下运行 `claude mcp list`。若出现 `Not checked` 和目录信任提示，先确认项目来源。不要为了验证接入而信任未知目录。
 - OpenCode 自动领取默认关闭。1.x 和 2.x 使用不同的配置结构，模型及档位来自已启用的配置。更新时保留 JSONC 注释，模型只读派发与 MCP 状态分开验证。
+- MiniMax Code（`mcode`，官方包 `@minimax-ai/code`）自动领取默认关闭，支持通过 `mcode exec --input - --output-format stream-json` 执行只读实时流式接单、`--session` 同会话续聊、子进程级中止本轮推理、`--file` 原生传图及按轮 Token 用量采集；MCP 与 Skill 挂载至 `~/.minimax/mcp.json`（或绝对路径 `MINIMAX_DATA_DIR/mcp.json`）与 `~/.minimax/skills/harness-bridge/SKILL.md`，可通过 `mcode provider add` 接入自定义模型商（BYOK）。
 - DS Bot 只向用户指定的原生对话投递文字。重连后核对绑定。全局窗口、其他对话和模型默认值没有随这次验证一起覆盖。
 
 ### 通用 MCP 接入
+
+- Devin（CLI / Desktop）在 Windows 读取 `%APPDATA%\devin\mcp_config.json`，在 macOS / Linux 读取 `~/.config/devin/mcp_config.json` 下的 `mcpServers`，采用通用只读/手动 MCP 接入。
 
 - Kimi Code 2.x 默认读取 `~/.kimi-code/mcp.json`，`KIMI_CODE_HOME` 可指定用户目录。旧版 `.kimi` 不自动迁移或清空。保留旧注册时，请先在原客户端核对再决定是否移除。见 [Kimi MCP 配置](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/customization/mcp.md)。
 - Gemini CLI 读取 `~/.gemini/settings.json`。指定 `GEMINI_CLI_HOME` 时，配置在该根目录的 `.gemini` 下。执行 `gemini mcp list` 核对目录信任和挂载。见 [Gemini CLI 配置](https://geminicli.com/docs/get-started/configuration-v1/)。
@@ -61,7 +64,9 @@ adapter = ModelAdapter.from_acp(agent_id, port, agent_token, session)
 
 这是宿主侧接线片段。使用已有连接的参数，勿在代码里写入实际授权值。宿主接到 `session/update` 时调用 `session.notify(params)`。在独立工作线程定期调用 `adapter.tick()`，离开当前会话时销毁对应适配器。
 
-如需收发消息，宿主实现 `open_session(message)` 和 `respond(sid, message, emit)`，串行调用 `adapter.deliver(open_session, respond)`。用 `emit` 更新当前全文，返回最终文本。端内指导可用 `adapter.guidance(thread, sid, text)` 回传。通用示例只在进程中保留待重传回复。宿主需处理自己的持久化、断线恢复、授权和工作目录。
+如需收发消息，宿主实现 `open_session(message)` 和 `respond(sid, message, emit)`，先调用 `adapter.handshake()` 声明 Protocol v2.0 能力与版本，再串行调用 `adapter.deliver(open_session, respond, on_cancel=...)`。支持传入 `outbox_path` 将待重传回复原子持久化到磁盘。用 `emit` 更新当前全文，返回最终文本。端内指导可用 `adapter.guidance(thread, sid, text)` 回传；ACP 会话另提供 `negotiate_version()` 与 `session.cancel()`。宿主仍需处理自身断线恢复、授权和工作目录。
+
+适配器自测命令：在源码或打包环境执行 `python bridge_cli.py adapter-selftest --agent <id>`（或省略 `--agent` 检验全部 20 端），零计费验证 Protocol v2 协商、插件版本漂移检测、25 工具 MCP stdio 握手及 `ModelAdapter` / `AcpSession` 回环契约。
 
 测试示例见源码中的 `tests/test_hosts.py`、`tests/test_acp.py` 和 `tests/test_compat_matrix.py`。提交适配器时附上真实宿主验证范围。仅模拟通过的接口归类为协议测试。
 

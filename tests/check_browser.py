@@ -104,8 +104,9 @@ def run(home):
         worker.start()
         stack.callback(worker.join, 3)
         stack.callback(server.shutdown)
+        env = {**os.environ, "MESH_BOOTSTRAP_TOKEN": gui.BridgeGUIHandler.browser_token}
         subprocess.run(["node","tests/shared_browser.cjs",str(server.server_port),str(sample),model],
-                       check=True, timeout=110, cwd=ROOT)
+                       check=True, timeout=110, cwd=ROOT, env=env)
         session = peer.rpc("thread/read",{"threadId":sid,"includeTurns":False})["thread"]
         assert session["reasoningEffort"]=="medium" and session["model"]==model
         defaults = client.rpc("config/read", {"includeLayers":False})["config"]

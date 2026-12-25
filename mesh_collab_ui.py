@@ -33,6 +33,8 @@ const collabCache = {
   claimsByMission: {},
   ledgerByMission: {},
   metricsByMission: {},
+  stagesByMission: {},
+  subtasksByMission: {},
   draftClaim: { source_message_id: "", claim_text: "", verification_method: "" },
   draftLedger: { category: "decision", summary: "", source_message_id: "" }
 };
@@ -221,7 +223,10 @@ function renderWorkflowAndPresets(nm) {
   const wfBtns = [
     ["single", uiLabel("单智能体")],
     ["quick_review", uiLabel("快速复核")],
-    ["full_team", uiLabel("完整编队")]
+    ["full_team", uiLabel("完整编队")],
+    ["pipeline", uiLabel("流水线编排")],
+    ["master_slave", uiLabel("主从分工")],
+    ["dispute_arbitration", uiLabel("争议仲裁")]
   ].map(function(item) {
     return '<button type="button" class="seg-btn ' + (wf === item[0] ? "on" : "") + '" data-act="set-nm-workflow" data-val="' + item[0] + '">' + esc(item[1]) + '</button>';
   }).join("");
@@ -267,14 +272,18 @@ function renderSubmitDisclosure(nm) {
 async function fetchMissionEvidenceData(mid) {
   if (!mid) return;
   try {
-    const [cResp, lResp, mResp] = await Promise.all([
+    const [cResp, lResp, mResp, sResp, tResp] = await Promise.all([
       fetch("/api/missions/" + encodeURIComponent(mid) + "/claims"),
       fetch("/api/missions/" + encodeURIComponent(mid) + "/ledger"),
-      fetch("/api/missions/" + encodeURIComponent(mid) + "/metrics")
+      fetch("/api/missions/" + encodeURIComponent(mid) + "/metrics"),
+      fetch("/api/missions/" + encodeURIComponent(mid) + "/stages"),
+      fetch("/api/missions/" + encodeURIComponent(mid) + "/subtasks")
     ]);
     if (cResp.ok) collabCache.claimsByMission[mid] = await cResp.json();
     if (lResp.ok) collabCache.ledgerByMission[mid] = (await lResp.json()).entries || [];
     if (mResp.ok) collabCache.metricsByMission[mid] = await mResp.json();
+    if (sResp.ok) collabCache.stagesByMission[mid] = (await sResp.json()).stages || [];
+    if (tResp.ok) collabCache.subtasksByMission[mid] = await tResp.json();
   } catch (_) {}
 }
 
@@ -294,7 +303,14 @@ function formatUsage(metrics) {
 // Comparison is read-only. Fetch the selected missions' metrics only, never their
 // messages, claims or ledger. Discard all selections when the dialog closes.
 function comparisonTable(runs) {
-  const modes = {single:uiLabel("单智能体"), quick_review:uiLabel("快速复核"), full_team:uiLabel("完整编队")};
+  const modes = {
+    single: uiLabel("单智能体"),
+    quick_review: uiLabel("快速复核"),
+    full_team: uiLabel("完整编队"),
+    pipeline: uiLabel("流水线编排"),
+    master_slave: uiLabel("主从分工"),
+    dispute_arbitration: uiLabel("争议仲裁")
+  };
   const number = (value, unit="") => Number.isFinite(value) ? value+unit : "—";
   const seconds = v => number(v, "s");
   const rows = [
@@ -435,7 +451,10 @@ function renderEvidenceView(detail) {
     e.positions.map(p=>'<div style="min-width:0;overflow-wrap:anywhere"><b>'+esc(actorOf(p.author_agent).name)+'</b> · '+
       esc(uiLabel(p.status_label))+'<div>'+esc(p.claim_text)+'</div>'+
       (p.rationale?'<small>'+esc(p.rationale)+'</small>':"")+original(p)+'</div>').join("")+
-    '</div><b>'+uiLabel("最小验证步骤")+'</b> · '+esc(e.verification_method)+'</section>').join("");
+    '</div><div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">'+
+    '<span><b>'+uiLabel("最小验证步骤")+'</b> · '+esc(e.verification_method)+'</span>'+
+    (!["resolved","cancelled"].includes(m.status)?'<button type="button" class="mini-pill" data-act="arbitrate-dispute" data-val="'+esc(e.entry_id)+'">'+uiLabel("指派独立仲裁")+'</button>':"")+
+    '</div></section>').join("");
 
   const msgOptions = '<option value="">—</option>' + messages.map(function(msg) {
     const preview = String(msg.subject || msg.body || "").replace(/\s+/g, " ").slice(0, 42);
@@ -556,9 +575,43 @@ function renderEvidenceView(detail) {
     '<div style="display:flex;flex-direction:column;gap:8px">' + ledgerRows + '</div>' +
   '</div>';
 
+  const stagesList = collabCache.stagesByMission[mid] || [];
+  const subPack = collabCache.subtasksByMission[mid] || { subtasks: [], counts: {} };
+  const subtasksList = subPack.subtasks || [];
+  const curWfMode = getEffectivePolicy(detail).workflow_mode;
+  const wfCard = (stagesList.length || subtasksList.length || ["pipeline","master_slave","dispute_arbitration"].includes(curWfMode)) ? (
+    '<div class="surface-card" data-v2-wf-card style="display:flex;flex-direction:column;gap:10px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">' +
+        '<strong>' + uiLabel("v2.0 编排阶段与子任务") + '</strong>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+          (!["resolved","cancelled"].includes(m.status) && curWfMode === "pipeline" ? '<button type="button" class="btn sm" data-act="edit-pipeline-stages">' + uiLabel("配置流水线阶段") + '</button>' : '') +
+          (!["resolved","cancelled"].includes(m.status) && curWfMode === "pipeline" ? '<button type="button" class="btn sm" data-act="advance-pipeline">' + uiLabel("推进流水线阶段") + '</button>' : '') +
+          (!["resolved","cancelled"].includes(m.status) && curWfMode === "master_slave" ? '<button type="button" class="btn sm" data-act="advance-master-slave">' + uiLabel("推进主从流程") + '</button>' : '') +
+          (!["resolved","cancelled"].includes(m.status) ? '<button type="button" class="btn sm" data-act="create-subtask">' + uiLabel("新建只读子任务") + '</button>' : '') +
+        '</div>' +
+      '</div>' +
+      (stagesList.length ? '<div style="display:flex;flex-direction:column;gap:6px">' + stagesList.map(function(s) {
+        return '<div class="ledger-item" data-stage-row="' + esc(s.stage_id) + '"><div style="display:flex;justify-content:space-between;gap:8px"><strong>#' + esc(s.stage_order) + ' ' + esc(s.name) + '</strong><span class="pill-badge">' + esc(s.stage_type) + ' · ' + esc(s.status) + '</span></div>' +
+          '<small>' + esc((s.participants || []).map(a => actorOf(a).name).join(", ")) + '</small>' +
+          (s.output_summary ? '<div style="font-size:12px;white-space:pre-wrap">' + esc(s.output_summary.slice(0, 300)) + '</div>' : '') + '</div>';
+      }).join("") + '</div>' : '') +
+      (subtasksList.length ? '<div style="display:flex;flex-direction:column;gap:6px">' + subtasksList.map(function(st) {
+        var subActs = (!["resolved","cancelled"].includes(m.status) && ["pending","dispatched"].includes(st.status))
+          ? '<div style="display:flex;gap:6px;margin-top:4px">' +
+              '<button type="button" class="micro-act" data-act="complete-subtask" data-val="' + esc(st.subtask_id) + '">' + uiLabel("标记完成") + '</button>' +
+              '<button type="button" class="micro-act" style="color:var(--danger)" data-act="cancel-subtask" data-val="' + esc(st.subtask_id) + '">' + uiLabel("取消子任务") + '</button>' +
+            '</div>'
+          : '';
+        return '<div class="ledger-item" data-subtask-row="' + esc(st.subtask_id) + '"><div style="display:flex;justify-content:space-between;gap:8px"><strong>' + esc(st.title) + '</strong><span class="pill-badge">' + esc(actorOf(st.assignee).name) + ' · ' + esc(st.status) + '</span></div>' +
+          (st.result_summary ? '<div style="font-size:12px;white-space:pre-wrap">' + esc(st.result_summary.slice(0, 300)) + '</div>' : '') + subActs + '</div>';
+      }).join("") + '</div>' : '') +
+    '</div>'
+  ) : "";
+
   return '<div class="container">' +
     renderPipelineBanner(detail) +
     metricsCard +
+    wfCard +
     claimsCard +
     ledgerCard +
   '</div>';
@@ -581,6 +634,173 @@ async function handleCollabAction(act, btn, val) {
     }
     return true;
   }
+  if (act === "edit-pipeline-stages") {
+    const m = activeMissionDetail?.mission;
+    if (!m) return true;
+    const team = m.participants || [];
+    const existing = (collabCache.stagesByMission[m.mission_id] || []).filter(s => s.stage_type !== "arbitration");
+    const initStages = existing.length ? existing.map(s => ({
+      name: s.name, stage_type: s.stage_type, participants: s.participants || team, prompt_template: s.prompt_template || ""
+    })) : [
+      { name: "独立分析", stage_type: "proposal", participants: team, prompt_template: "" },
+      { name: "交叉核验", stage_type: "verify", participants: team, prompt_template: "" },
+      { name: "主责汇总", stage_type: "synthesis", participants: [team[0]].filter(Boolean), prompt_template: "" }
+    ];
+    const rowHtml = (st, idx) =>
+      '<div data-stg-item style="border:1px solid var(--border);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:6px">' +
+        '<div style="display:flex;gap:6px;align-items:center">' +
+          '<input data-stg-name class="modern-input" style="flex:1" maxlength="120" value="' + esc(st.name) + '" placeholder="' + uiLabel("阶段名称") + '" />' +
+          '<select data-stg-type class="modern-input" style="width:130px">' +
+            ["proposal","review","verify","synthesis","custom"].map(t => '<option value="' + t + '" ' + (st.stage_type === t ? "selected" : "") + '>' + t + '</option>').join("") +
+          '</select>' +
+          '<button type="button" class="micro-act" data-stg-del>×</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+          team.map(a => '<label style="font-size:12px"><input type="checkbox" data-stg-member value="' + esc(a) + '" ' + ((st.participants || []).includes(a) ? "checked" : "") + '> ' + esc(actorOf(a).name) + '</label>').join("") +
+        '</div>' +
+        '<input data-stg-prompt class="modern-input" value="' + esc(st.prompt_template || "") + '" placeholder="' + uiLabel("阶段补充要求（只读，可选）") + '" />' +
+      '</div>';
+    const dlg = meshDialog(uiLabel("配置流水线阶段"),
+      '<div id="stgEditorList" style="display:flex;flex-direction:column;gap:8px;max-height:50vh;overflow:auto">' +
+        initStages.map(rowHtml).join("") +
+      '</div>' +
+      '<div style="display:flex;justify-content:space-between;gap:8px;margin-top:8px">' +
+        '<button type="button" class="btn sm" data-stg-add>+ ' + uiLabel("新增阶段") + '</button>' +
+        '<div style="display:flex;gap:8px">' +
+          '<button type="button" class="btn sm" data-stg-cancel>' + uiLabel("取消") + '</button>' +
+          '<button type="button" class="btn primary sm" data-stg-save>' + uiLabel("保存流水线阶段") + '</button>' +
+        '</div>' +
+      '</div>');
+    const bindDel = () => dlg.querySelectorAll("[data-stg-del]").forEach(b => {
+      b.onclick = () => { if (dlg.querySelectorAll("[data-stg-item]").length > 1) b.closest("[data-stg-item]").remove(); };
+    });
+    bindDel();
+    dlg.querySelector("[data-stg-add]").onclick = () => {
+      const box = dlg.querySelector("#stgEditorList");
+      if (box.querySelectorAll("[data-stg-item]").length >= 12) return;
+      box.insertAdjacentHTML("beforeend", rowHtml({ name: "自定义阶段", stage_type: "custom", participants: team, prompt_template: "" }, box.children.length));
+      bindDel();
+    };
+    dlg.querySelector("[data-stg-cancel]").onclick = () => dlg.close();
+    dlg.querySelector("[data-stg-save]").onclick = async () => {
+      const items = [...dlg.querySelectorAll("[data-stg-item]")].map((row, idx) => ({
+        name: row.querySelector("[data-stg-name]").value.trim() || ("阶段 " + (idx + 1)),
+        stage_type: row.querySelector("[data-stg-type]").value,
+        participants: [...row.querySelectorAll("[data-stg-member]:checked")].map(cb => cb.value),
+        prompt_template: row.querySelector("[data-stg-prompt]").value.trim()
+      }));
+      if (!items.length || items.some(it => !it.participants.length)) {
+        toast(uiLabel("每个阶段至少需要选择一名成员"), true);
+        return;
+      }
+      dlg.close();
+      try {
+        await meshPost("/api/missions/" + encodeURIComponent(m.mission_id) + "/stages", { stages: items });
+        toast(uiLabel("已保存自定义流水线阶段"));
+        await fetchMissionEvidenceData(m.mission_id);
+        lastMainHash = "";
+        await refresh(true);
+      } catch (err) { toast(uiNotice(err.message), true); }
+    };
+    return true;
+  }
+  if (act === "advance-master-slave") {
+    const mid = activeMissionDetail?.mission?.mission_id;
+    if (!mid) return true;
+    try {
+      const res = await meshPost("/api/missions/" + encodeURIComponent(mid) + "/master-slave/advance", {});
+      if (res.ok === false) {
+        toast(uiNotice(res.error || "主从流程推进受阻，请检查成员状态"), true);
+      } else {
+        toast(uiLabel("主从流程状态已更新：") + (res.action || "ok"));
+      }
+      await fetchMissionEvidenceData(mid);
+      lastMainHash = "";
+      await refresh(true);
+    } catch (err) { toast(uiNotice(err.message), true); }
+    return true;
+  }
+  if (act === "complete-subtask" || act === "cancel-subtask") {
+    const mid = activeMissionDetail?.mission?.mission_id;
+    if (!mid || !val) return true;
+    const nextStatus = act === "complete-subtask" ? "completed" : "cancelled";
+    try {
+      await meshPost("/api/missions/" + encodeURIComponent(mid) + "/subtasks/" + encodeURIComponent(val), { status: nextStatus });
+      toast(nextStatus === "completed" ? uiLabel("子任务已标记完成") : uiLabel("子任务已取消"));
+      await fetchMissionEvidenceData(mid);
+      lastMainHash = "";
+      await refresh(true);
+    } catch (err) { toast(uiNotice(err.message), true); }
+    return true;
+  }
+  if (act === "advance-pipeline") {
+    const mid = activeMissionDetail?.mission?.mission_id;
+    if (!mid) return true;
+    try {
+      const res = await meshPost("/api/missions/" + encodeURIComponent(mid) + "/stages/advance", {});
+      if (res.ok === false) {
+        toast(uiNotice(res.error || "流水线阶段执行失败，已暂停自动流转"), true);
+      } else {
+        toast(uiLabel("流水线状态已更新：") + (res.action || "ok"));
+      }
+      await fetchMissionEvidenceData(mid);
+      lastMainHash = "";
+      await refresh(true);
+    } catch (err) { toast(uiNotice(err.message), true); }
+    return true;
+  }
+  if (act === "create-subtask") {
+    const m = activeMissionDetail?.mission;
+    if (!m) return true;
+    const team = m.participants || [];
+    const dlg = meshDialog(uiLabel("新建只读子任务"),
+      '<label class="field-box"><span class="field-lbl">' + uiLabel("子任务标题") + '</span><input id="subTitle" class="modern-input" maxlength="120"></label>' +
+      '<label class="field-box"><span class="field-lbl">' + uiLabel("执行成员") + '</span><select id="subAssignee" class="modern-input">' +
+        team.map(a => '<option value="' + esc(a) + '">' + esc(actorOf(a).name) + '</option>').join("") + '</select></label>' +
+      '<label class="field-box"><span class="field-lbl">' + uiLabel("任务说明（只读）") + '</span><textarea id="subDesc" class="modern-input" rows="3"></textarea></label>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn sm" data-sub-cancel>' + uiLabel("取消") + '</button>' +
+      '<button class="btn primary sm" data-sub-go>' + uiLabel("创建并派发") + '</button></div>');
+    dlg.querySelector("[data-sub-cancel]").onclick = () => dlg.close();
+    dlg.querySelector("[data-sub-go]").onclick = async () => {
+      const title = meshId("subTitle").value.trim();
+      const assignee = meshId("subAssignee").value;
+      const description = meshId("subDesc").value.trim();
+      if (!title) { toast(uiLabel("子任务标题不能为空"), true); return; }
+      dlg.close();
+      try {
+        await meshPost("/api/missions/" + encodeURIComponent(m.mission_id) + "/subtasks", { title, assignee, description, dispatch: true });
+        toast(uiLabel("只读子任务已派发"));
+        await fetchMissionEvidenceData(m.mission_id);
+        lastMainHash = "";
+        await refresh(true);
+      } catch (err) { toast(uiNotice(err.message), true); }
+    };
+    return true;
+  }
+  if (act === "arbitrate-dispute") {
+    const m = activeMissionDetail?.mission;
+    if (!m || !val) return true;
+    const team = m.participants || [];
+    const dlg = meshDialog(uiLabel("指派独立仲裁"),
+      '<p>' + uiLabel("选择一名参与成员对该分歧执行只读核验仲裁，最终结论仍由人类确认。") + '</p>' +
+      '<select id="arbSelect" class="modern-input">' +
+        team.map(a => '<option value="' + esc(a) + '">' + esc(actorOf(a).name) + '</option>').join("") + '</select>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn sm" data-arb-cancel>' + uiLabel("取消") + '</button>' +
+      '<button class="btn primary sm" data-arb-go>' + uiLabel("确认派发仲裁") + '</button></div>');
+    dlg.querySelector("[data-arb-cancel]").onclick = () => dlg.close();
+    dlg.querySelector("[data-arb-go]").onclick = async () => {
+      const arbitrator = meshId("arbSelect").value;
+      dlg.close();
+      try {
+        await meshPost("/api/missions/" + encodeURIComponent(m.mission_id) + "/disputes/" + encodeURIComponent(val) + "/arbitrate", { arbitrator });
+        toast(uiLabel("已派发独立争议仲裁"));
+        await fetchMissionEvidenceData(m.mission_id);
+        lastMainHash = "";
+        await refresh(true);
+      } catch (err) { toast(uiNotice(err.message), true); }
+    };
+    return true;
+  }
   if (act === "set-nm-workflow") {
     const nm = S.newMission;
     nm.workflowMode = val;
@@ -594,7 +814,7 @@ async function handleCollabAction(act, btn, val) {
         nm.lead = keep;
       }
       toast(uiLabel("单智能体模式仅保留当前主导成员"));
-    } else if (val === "quick_review") {
+    } else if (["quick_review", "pipeline", "master_slave"].includes(val)) {
       nm.includeReview = false;
       nm.anonymousReview = false;
     } else {

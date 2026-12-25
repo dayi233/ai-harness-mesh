@@ -98,14 +98,28 @@ def edit(raw, path, value):
     return result
 
 
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
+def _reject_links(path: Path) -> None:
+    for cand in (path, path.parent, path.parent.parent):
+        if os.name != "nt" and str(cand) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_link(cand):
+            raise ValueError("不自动改写链接配置")
+
+
 def read_bytes(path):
-    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-        raise ValueError("不自动改写链接配置")
+    _reject_links(path)
     return path.read_bytes() if path.exists() else b""
 
 
 def replace(path: Path, before: bytes, content: bytes):
     """Fail on concurrent edits. Retry transient Windows sharing conflicts only."""
+    _reject_links(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _reject_links(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fp:
         tmp = Path(fp.name)
         try:

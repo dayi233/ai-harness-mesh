@@ -45,6 +45,10 @@ def main() -> int:
 
     # status
     sub.add_parser("status", help="Show bridge configuration, runtime paths, and unread counts.")
+    p_diag = sub.add_parser("diagnostics", help="Print redacted diagnostics JSON or export a redacted .zip bundle.")
+    p_diag.add_argument("--out", default=None, help="Optional output .zip path for a full redacted diagnostic bundle.")
+    p_self = sub.add_parser("adapter-selftest", help="Run zero-billing Protocol v2 adapter & MCP self-test.")
+    p_self.add_argument("--agent", default=None, help="Optional specific agent_id to test (omit to check all 20).")
     sub.add_parser("db-info", help="Check schema, integrity and counts without starting Mesh or upgrading the database.")
     backup = sub.add_parser("db-backup", help="Save a private, consistent SQLite backup to a new file.")
     backup.add_argument("destination", help="New database file in an existing private directory.")
@@ -150,10 +154,23 @@ def main() -> int:
             return 2
         _print_json(result)
         return 0
+    if args.cmd == "adapter-selftest":
+        from mesh_capabilities import run_adapter_selftest
+        report = run_adapter_selftest(agent_id=args.agent)
+        _print_json(report)
+        return 0 if report.get("ok") else 1
     bus = BridgeBus(db_path=args.db)
 
     if args.cmd == "status":
         _print_json({"config": get_config(), "bus": bus.bus_summary()})
+        return 0
+
+    if args.cmd == "diagnostics":
+        from mesh_diagnostics import build_redacted_diagnostics, export_diagnostic_bundle
+        if args.out:
+            _print_json(export_diagnostic_bundle(bus, args.out))
+        else:
+            _print_json(build_redacted_diagnostics(bus))
         return 0
 
     if args.cmd == "send":

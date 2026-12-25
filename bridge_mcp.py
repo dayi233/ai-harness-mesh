@@ -7,9 +7,12 @@ JSON-RPC 2.0 over binary stdio to avoid Windows CRLF translation issues.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
@@ -22,6 +25,7 @@ from bridge_config import APP_VERSION, VALID_AGENTS, get_config
 from bridge_runners import delegate_headless_task
 from mesh_evidence import require_mission_actor
 from mesh_readiness import evaluate_agent_readiness, evaluate_all_readiness, query_tracking_status, needs_queue_confirmation
+from mesh_workflows_v2 import build_dispatch_packet, resolve_preset_policy, structured_error
 
 KNOWN_PROTOCOL_VERSIONS = {
     "2024-11-05",
@@ -472,7 +476,7 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                     "workdir": {"type": "string", "default": ""},
                     "workflow_mode": {
                         "type": "string",
-                        "enum": ["single", "quick_review", "full_team"],
+                        "enum": ["single", "quick_review", "full_team", "pipeline", "master_slave", "dispute_arbitration"],
                         "default": "full_team",
                     },
                     "preset": {
@@ -607,6 +611,53 @@ def build_tools_schema(agent_id: str, registered_agents: Optional[List[str]] = N
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "bridge_manage_subtasks",
+            "description": (
+                "Manage mission-scoped read-only master-slave subtasks (`list`, `create`, `update`) "
+                "and ordered pipeline stages (`list_stages`, `create_stages`, `advance_stage`)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "update", "list_stages", "create_stages", "advance_stage", "advance_master_slave"],
+                    },
+                    "subtask_id": {"type": "string"},
+                    "parent_subtask_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "assignee": {"type": "string"},
+                    "dispatch": {"type": "boolean", "default": False},
+                    "status": {"type": "string", "enum": ["pending", "dispatched", "completed", "failed", "cancelled"]},
+                    "result_summary": {"type": "string"},
+                    "stages": {"type": "array", "items": {"type": "object"}},
+                    "queue_if_sync_only": {"type": "boolean", "default": False},
+                },
+                "required": ["mission_id", "action"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "bridge_arbitrate_dispute",
+            "description": (
+                "Dispatch an independent read-only arbitrator to evaluate a linked `mission_disputes` claim pair "
+                "with its minimal verification method. Final adoption remains strictly human-confirmed."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string"},
+                    "entry_id": {"type": "string", "description": "Ledger entry_id of the linked disagreement."},
+                    "arbitrator": {"type": "string", "description": "Independent participant agent_id."},
+                    "queue_if_sync_only": {"type": "boolean", "default": False},
+                },
+                "required": ["mission_id", "entry_id", "arbitrator"],
+                "additionalProperties": False,
+            },
+        },
     ])
 
 
@@ -614,29 +665,48 @@ class BridgeMCPServer:
     def __init__(self, agent_id: str, db_path: Optional[str] = None) -> None:
         self.agent_id = agent_id.lower().strip()
         self.bus = BridgeBus(db_path=db_path)
+        self._write_lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._cancelled_ids: set = set()
+        self._active_events: Dict[Any, threading.Event] = {}
+        self._shutdown_event = threading.Event()
         known = set(self.bus.registered_agent_ids()) | {"user"}
         if self.agent_id not in known:
             # Auto-register newly connected MCP agent so zero-friction onboarding works!
             self.bus.register_agent(agent_id=self.agent_id, display_name=self.agent_id, transport="mcp_stdio")
         self.tools = build_tools_schema(self.agent_id, self.bus.registered_agent_ids())
 
-    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        # A mission and its thread have the same audience. Standalone chats are unchanged.
+    def _dispatch_tool(self, name: str, args: Dict[str, Any], *, cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
+        # A mission and its thread have the same audience; standalone private threads also require participation.
         thread_id = args.get("thread_id")
-        if name in ("bridge_reply", "bridge_mark_review"):
-            parent = self.bus.get_message(args.get("in_reply_to") or args.get("message_id"))
+        ref_msg_id = args.get("in_reply_to") or (args.get("message_id") if name == "bridge_mark_review" else None)
+        if ref_msg_id:
+            parent = self.bus.get_message(ref_msg_id)
             if parent:
+                if thread_id and thread_id != parent["thread_id"]:
+                    raise ValueError("Message thread_id mismatch with referenced message.")
                 thread_id = parent["thread_id"]
         if thread_id:
             mission = self.bus.get_mission_by_thread(thread_id)
             if mission:
                 require_mission_actor(mission, self.agent_id, "read_mission")
-        if name in ("bridge_mission_progress", "bridge_manage_claims", "bridge_log_guidance") and args.get("mission_id"):
+            elif name in ("bridge_get_thread", "bridge_mark_review", "bridge_log_guidance", "bridge_stream_progress"):
+                if not self.bus.can_actor_access_thread(thread_id, self.agent_id):
+                    raise ValueError(f"无权访问非参与线程 '{thread_id}'")
+            elif name in ("bridge_send_message", "bridge_consult_peer", "bridge_delegate_headless"):
+                if self.bus.is_bot_chat(thread_id):
+                    raise ValueError("DS Bot 专用对话不可转投其他成员")
+                with self.bus._connect() as conn:
+                    exists = conn.execute("SELECT 1 FROM threads WHERE thread_id = ?", (thread_id,)).fetchone()
+                if exists and not self.bus.can_actor_access_thread(thread_id, self.agent_id):
+                    raise ValueError(f"无权向非参与线程 '{thread_id}' 发送消息")
+        if name in ("bridge_mission_progress", "bridge_manage_claims", "bridge_log_guidance",
+                    "bridge_manage_subtasks", "bridge_arbitrate_dispute") and args.get("mission_id"):
             mission = self.bus.get_mission(str(args["mission_id"]).strip())
             if not mission:
                 raise ValueError("Mission not found.")
             require_mission_actor(mission, self.agent_id, "read_mission")
-        result = self._run_tool(name, args)
+        result = self._run_tool(name, args, cancel_event=cancel_event)
         # Verification snapshots contain local filenames and digests. Only the
         # console needs them, including when a tool returns an updated mission.
         if isinstance(result, dict):
@@ -646,7 +716,7 @@ class BridgeMCPServer:
                     item["charter"].pop("ro_baseline", None)
         return result
 
-    def _run_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _run_tool(self, name: str, args: Dict[str, Any], *, cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
         self.bus.touch_presence(
             self.agent_id,
             status="listening" if name == "bridge_wait_for_message" else "online",
@@ -703,6 +773,21 @@ class BridgeMCPServer:
 
         if name == "bridge_send_message":
             recipient = str(args["recipient"]).lower().strip()
+            req_writes = [p for p in (args.get("allowed_write_paths") or []) if p]
+            if req_writes:
+                eff_tid = args.get("thread_id")
+                if not eff_tid and args.get("in_reply_to"):
+                    pmsg = self.bus.get_message(args["in_reply_to"])
+                    eff_tid = pmsg["thread_id"] if pmsg else None
+                m_for_w = self.bus.get_mission_by_thread(eff_tid) if eff_tid else None
+                charter_w = (m_for_w or {}).get("charter") or {}
+                if (
+                    not m_for_w
+                    or m_for_w.get("status") != "executing"
+                    or charter_w.get("lead") != self.agent_id
+                    or args.get("kind", "question") not in ("handoff", "task_request")
+                ):
+                    raise ValueError("非任务主责或非执行阶段不可通过 MCP 附加 allowed_write_paths")
             rcpt_readiness = None
             if recipient not in ("user", "broadcast"):
                 rcpt_readiness = evaluate_agent_readiness(
@@ -731,6 +816,20 @@ class BridgeMCPServer:
             out: Dict[str, Any] = {"ok": True, "message": msg}
             if rcpt_readiness is not None:
                 out["recipient_readiness"] = rcpt_readiness
+            if recipient not in ("user", "broadcast"):
+                ps = self.bus.get_peer_session(msg["thread_id"], recipient)
+                m_ref = self.bus.get_mission_by_thread(msg["thread_id"])
+                out["dispatch_packet"] = build_dispatch_packet(
+                    mission_id=m_ref["mission_id"] if m_ref else "",
+                    thread_id=msg["thread_id"],
+                    stage=f"mcp:{args.get('kind', 'question')}",
+                    attempt_id=msg["message_id"],
+                    agent_id=recipient,
+                    session_id=(ps or {}).get("native_session_id", ""),
+                    attachments=args.get("evidence") or [],
+                    write_scope=args.get("allowed_write_paths") or [],
+                    readiness=rcpt_readiness,
+                )
             return out
 
         if name == "bridge_reply":
@@ -775,10 +874,11 @@ class BridgeMCPServer:
                 thread_id=args.get("thread_id"),
                 timeout_sec=float(args.get("timeout_sec", 60)),
                 mark_read=bool(args.get("mark_read", True)),
+                cancel_event=cancel_event,
             )
             return {
                 "agent": self.agent_id,
-                "status": "received" if msgs else "timeout_no_new_messages",
+                "status": "cancelled" if (cancel_event is not None and cancel_event.is_set() and not msgs) else ("received" if msgs else "timeout_no_new_messages"),
                 "count": len(msgs),
                 "messages": msgs,
             }
@@ -802,8 +902,20 @@ class BridgeMCPServer:
             if needs_queue_confirmation(rcpt_readiness):
                 return {"ok":True, "status":"queued", "thread_id":sent["thread_id"],
                         "sent_message_id":sent["message_id"], "recipient_readiness":rcpt_readiness}
+            ps = self.bus.get_peer_session(sent["thread_id"], rcpt) if rcpt not in ("user", "broadcast") else None
+            m_ref = self.bus.get_mission_by_thread(sent["thread_id"])
+            consult_packet = build_dispatch_packet(
+                mission_id=m_ref["mission_id"] if m_ref else "",
+                thread_id=sent["thread_id"],
+                stage="mcp:consult",
+                attempt_id=sent["message_id"],
+                agent_id=rcpt,
+                session_id=(ps or {}).get("native_session_id", ""),
+                attachments=args.get("evidence") or [],
+                readiness=rcpt_readiness,
+            )
             wait_sec = float(args.get("wait_seconds", 90))
-            reply = self.bus.wait_for_reply(sent["message_id"], timeout_sec=wait_sec)
+            reply = self.bus.wait_for_reply(sent["message_id"], timeout_sec=wait_sec, cancel_event=cancel_event)
             if reply:
                 self.bus.ack_messages(self.agent_id, [reply["message_id"]])
                 return {
@@ -812,6 +924,7 @@ class BridgeMCPServer:
                     "sent_message_id": sent["message_id"],
                     "reply": reply,
                     "recipient_readiness": rcpt_readiness,
+                    "dispatch_packet": consult_packet,
                 }
             advisory = (
                 f" ({rcpt_readiness['label']}: {rcpt_readiness['reason']}; {rcpt_readiness['action']})"
@@ -823,6 +936,7 @@ class BridgeMCPServer:
                 "thread_id": sent["thread_id"],
                 "sent_message_id": sent["message_id"],
                 "recipient_readiness": rcpt_readiness,
+                "dispatch_packet": consult_packet,
                 "note": (
                     f"Message queued in '{args['recipient']}' inbox. No live reply arrived within {wait_sec}s{advisory} "
                     "(use `bridge_query_status` with `sent_message_id` to inspect progress without re-dispatching)."
@@ -860,10 +974,21 @@ class BridgeMCPServer:
                 execute=bool(args.get("execute", True)),
                 timeout_sec=int(args.get("timeout_sec", 300)),
                 allow_duplicate=bool(args.get("allow_duplicate", False)),
+                cancel_event=cancel_event,
             )
 
         if name == "bridge_mark_review":
-            updated = self.bus.update_review_status(args["message_id"], args["review_status"])
+            target_msg = self.bus.get_message(args["message_id"])
+            if not target_msg:
+                raise ValueError(f"Message '{args['message_id']}' not found.")
+            if not self.bus.can_actor_access_thread(target_msg["thread_id"], self.agent_id):
+                raise ValueError("无权修改非参与线程的消息审核状态")
+            new_status = str(args["review_status"]).strip().lower()
+            if new_status == "integrated":
+                raise ValueError("`integrated` 终态仅允许人类操作者在总控制台标记")
+            if new_status == "verified" and target_msg["sender"] == self.agent_id:
+                raise ValueError("智能体不可将自己发送的消息标记为 verified（禁止自证核验）")
+            updated = self.bus.update_review_status(args["message_id"], new_status)
             return {"ok": True, "message": updated}
 
         if name == "bridge_stream_progress":
@@ -952,27 +1077,18 @@ class BridgeMCPServer:
             if unknown:
                 raise ValueError(f"Unknown agent(s): {unknown}. Registered: {reg}")
 
-            preset = str(args.get("preset") or "").strip().lower()
-            wf = "full_team"
-            include_review = True
-            anon = False
-            max_chars = None
-            if preset:
-                if preset not in MISSION_PRESETS:
-                    raise ValueError(f"Unknown preset '{preset}'")
-                pdef = MISSION_PRESETS[preset]
-                wf = pdef["workflow_mode"]
-                include_review = bool(pdef["include_review"])
-                anon = bool(pdef["anonymous_review"])
-                if pdef.get("recommended_max_chars"):
-                    max_chars = int(pdef["recommended_max_chars"])
-            if "workflow_mode" in args and args["workflow_mode"] is not None:
-                wf = str(args["workflow_mode"]).strip().lower()
-                include_review = wf == "full_team"
-            if "anonymous_review" in args and args["anonymous_review"] is not None:
-                anon = bool(args["anonymous_review"])
-            if "max_reply_chars" in args and args["max_reply_chars"] is not None:
-                max_chars = args["max_reply_chars"]
+            resolved = resolve_preset_policy(
+                preset=str(args.get("preset") or ""),
+                workflow_mode=args.get("workflow_mode"),
+                include_review=None,
+                anonymous_review=args.get("anonymous_review"),
+                max_reply_chars=args.get("max_reply_chars"),
+            )
+            wf = resolved["workflow_mode"]
+            include_review = resolved["include_review"]
+            anon = resolved["anonymous_review"]
+            max_chars = resolved["max_reply_chars"]
+            preset = resolved["preset"]
             if wf == "single" and len(parts) > 1:
                 raise ValueError("workflow_mode='single' accepts exactly 1 participant.")
             lead = str(args.get("lead") or parts[0]).strip().lower()
@@ -988,25 +1104,24 @@ class BridgeMCPServer:
                 "candidate_write_paths": "",
                 "mounts": [],
                 "created_via_mcp_agent": self.agent_id,
-                "roles": args.get("roles",{}),
-                "stage_advice": args.get("stage_advice",{}),
+                "roles": args.get("roles", {}),
+                "stage_advice": args.get("stage_advice", {}),
             }
             if max_chars is not None:
-                if type(max_chars) is not int or not 1 <= max_chars <= 50000:
-                    raise ValueError("max_reply_chars must be an integer between 1 and 50000.")
                 brief["max_reply_chars"] = max_chars
 
-            m = self.bus.create_mission(title=title, brief=brief, participants=parts)
-            pol = self.bus.save_mission_policy(
-                m["mission_id"],
-                workflow_mode=wf,
-                preset=preset,
-                auto_advance=False,
-                include_review=include_review,
-                anonymous_review=anon,
-                preferred_lead=lead,
-                dispatch_mode="interactive",
-            )
+            with self.bus.transaction():
+                m = self.bus.create_mission(title=title, brief=brief, participants=parts)
+                pol = self.bus.save_mission_policy(
+                    m["mission_id"],
+                    workflow_mode=wf,
+                    preset=preset,
+                    auto_advance=False,
+                    include_review=include_review,
+                    anonymous_review=anon,
+                    preferred_lead=lead,
+                    dispatch_mode="interactive",
+                )
             return {"ok": True, "mission": m, "policy": pol, "read_only_enforced": True}
 
         if name == "bridge_dispatch_mission":
@@ -1022,10 +1137,10 @@ class BridgeMCPServer:
             timeout = int(args.get("timeout_sec", 180))
             if phase == "proposal":
                 return start_proposals(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode,
-                                       queue_if_sync_only=args.get("queue_if_sync_only") is True)
+                                       queue_if_sync_only=args.get("queue_if_sync_only") is True, actor=self.agent_id)
             if phase == "review":
                 return start_peer_reviews(self.bus, mid, timeout_sec=timeout, dispatch_mode=dmode,
-                                       queue_if_sync_only=args.get("queue_if_sync_only") is True)
+                                       queue_if_sync_only=args.get("queue_if_sync_only") is True, actor=self.agent_id)
             raise ValueError("phase must be 'proposal' or 'review'")
 
         if name == "bridge_mission_progress":
@@ -1172,15 +1287,99 @@ class BridgeMCPServer:
             return list_mission_worktrees(self.bus, mid, include_diff=False, for_mcp_agent=True,
                                           requesting_agent=self.agent_id)
 
+        if name == "bridge_manage_subtasks":
+            from mesh_workflows_v2 import (
+                create_pipeline_stages,
+                create_subtask,
+                list_pipeline_stages,
+                list_subtasks,
+                reconcile_and_advance_master_slave,
+                reconcile_and_advance_pipeline,
+                update_subtask,
+            )
+
+            mid = str(args.get("mission_id") or "").strip()
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list":
+                return list_subtasks(self.bus, mid)
+            if act == "create":
+                return create_subtask(
+                    self.bus,
+                    mid,
+                    title=str(args.get("title") or ""),
+                    description=str(args.get("description") or ""),
+                    assignee=str(args.get("assignee") or ""),
+                    parent_subtask_id=args.get("parent_subtask_id"),
+                    created_by=self.agent_id,
+                    dispatch=bool(args.get("dispatch", False)),
+                    queue_if_sync_only=args.get("queue_if_sync_only") is True,
+                )
+            if act == "update":
+                return update_subtask(
+                    self.bus,
+                    mid,
+                    str(args.get("subtask_id") or ""),
+                    status=args.get("status"),
+                    result_summary=args.get("result_summary"),
+                    actor=self.agent_id,
+                )
+            if act == "list_stages":
+                return {"ok": True, "mission_id": mid, "stages": list_pipeline_stages(self.bus, mid)}
+            if act == "create_stages":
+                stages = create_pipeline_stages(self.bus, mid, args.get("stages") or [], actor=self.agent_id)
+                return {"ok": True, "mission_id": mid, "stages": stages}
+            if act == "advance_stage":
+                return reconcile_and_advance_pipeline(
+                    self.bus, mid, actor=self.agent_id, queue_if_sync_only=args.get("queue_if_sync_only") is True
+                )
+            if act == "advance_master_slave":
+                return reconcile_and_advance_master_slave(
+                    self.bus, mid, actor=self.agent_id, queue_if_sync_only=args.get("queue_if_sync_only") is True
+                )
+            raise ValueError(f"Unsupported action: {act}")
+
+        if name == "bridge_arbitrate_dispute":
+            from mesh_workflows_v2 import dispatch_dispute_arbitration
+
+            return dispatch_dispute_arbitration(
+                self.bus,
+                str(args.get("mission_id") or "").strip(),
+                str(args.get("entry_id") or "").strip(),
+                arbitrator=str(args.get("arbitrator") or "").strip(),
+                actor=self.agent_id,
+                queue_if_sync_only=args.get("queue_if_sync_only") is True,
+            )
+
         raise ValueError(f"Unknown tool: {name}")
 
     def handle_rpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not isinstance(msg, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         method = msg.get("method")
         req_id = msg.get("id")
-        params = msg.get("params") or {}
+        if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be string, integer, or null"}}
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: Dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
 
         # Notifications have no `id` and expect no response
         if req_id is None:
+            if method == "notifications/cancelled":
+                cancelled_id = params.get("requestId")
+                if isinstance(cancelled_id, (str, int)) and not isinstance(cancelled_id, bool):
+                    with self._cancel_lock:
+                        ev = self._active_events.get(cancelled_id)
+                        if ev is not None:
+                            ev.set()
+                        else:
+                            self._cancelled_ids.add(cancelled_id)
             return None
 
         if method in ("initialize", "tools/list"):
@@ -1189,9 +1388,11 @@ class BridgeMCPServer:
         if method == "initialize":
             requested_ver = str(params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION))
             negotiated = requested_ver if requested_ver in KNOWN_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+            active_peers = [a for a in self.bus.registered_agent_ids() if a != self.agent_id]
+            peers_label = ", ".join(active_peers) or "registered mesh peers"
             instructions = (
-                f"Connected to 3-way AI Harness Bridge as '{self.agent_id}'. "
-                "Peers: antigravity, codex, dsh. "
+                f"Connected to AI Harness Mesh v{APP_VERSION} as '{self.agent_id}'. "
+                f"Active peers: {peers_label}. "
                 "IN-WINDOW MANIFESTATION & GUIDANCE SYNC RULE: Prefer live interactive collaboration via "
                 "`bridge_wait_for_message` / `bridge_inbox` / `bridge_send_message` / `bridge_consult_peer` / `bridge_reply` "
                 "so all exchanges remain visible inside each agent's native UI. Whenever the user gives you mid-task "
@@ -1205,7 +1406,7 @@ class BridgeMCPServer:
                 "result": {
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": {"listChanged": False},
+                        "tools": {"listChanged": True},
                     },
                     "serverInfo": {
                         "name": "ai-harness-bridge",
@@ -1219,6 +1420,7 @@ class BridgeMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
+            self.tools = build_tools_schema(self.agent_id, self.bus.registered_agent_ids())
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tools}}
 
         if method == "resources/list":
@@ -1232,9 +1434,29 @@ class BridgeMCPServer:
 
         if method == "tools/call":
             tool_name = params.get("name", "")
-            tool_args = params.get("arguments") or {}
+            tool_args = params.get("arguments")
+            if tool_args is None:
+                tool_args = {}
+            elif not isinstance(tool_args, dict):
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid tool arguments"}}
+            ev = threading.Event()
+            with self._cancel_lock:
+                if req_id in self._cancelled_ids or self._shutdown_event.is_set():
+                    self._cancelled_ids.discard(req_id)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32800, "message": "Request cancelled"},
+                    }
+                self._active_events[req_id] = ev
             try:
-                output = self._dispatch_tool(tool_name, tool_args)
+                output = self._dispatch_tool(tool_name, tool_args, cancel_event=ev)
+                if ev.is_set():
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32800, "message": "Request cancelled"},
+                    }
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1249,6 +1471,7 @@ class BridgeMCPServer:
                     },
                 }
             except Exception as exc:
+                err_payload = structured_error(exc, tool=tool_name)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1256,16 +1479,16 @@ class BridgeMCPServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(
-                                    {"ok": False, "tool": tool_name, "error": str(exc)},
-                                    ensure_ascii=False,
-                                    indent=2,
-                                ),
+                                "text": json.dumps(err_payload, ensure_ascii=False, indent=2),
                             }
                         ],
                         "isError": True,
                     },
                 }
+            finally:
+                with self._cancel_lock:
+                    self._active_events.pop(req_id, None)
+                    self._cancelled_ids.discard(req_id)
 
         return {
             "jsonrpc": "2.0",
@@ -1274,50 +1497,97 @@ class BridgeMCPServer:
         }
 
     def serve_stdio(self, stdin_buf: BinaryIO, stdout_buf: BinaryIO) -> None:
-        while True:
-            raw_line = stdin_buf.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
+        # Handle blocking wait/consult calls concurrently so `ping` and fast status calls never stall.
+        pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mesh-mcp")
+        pending_futures: list = []
 
-            # Support optional Content-Length header framing if a legacy client uses it
-            if line.lower().startswith("content-length:"):
-                length = int(line.split(":", 1)[1].strip())
-                while True:
-                    hdr = stdin_buf.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                body_bytes = stdin_buf.read(length)
-                payload_str = body_bytes.decode("utf-8", errors="replace")
-                use_content_length = True
-            else:
-                payload_str = line
-                use_content_length = False
-
+        def _dispatch_message(payload_obj: Any, use_cl: bool) -> None:
             try:
-                msg = json.loads(payload_str)
-            except json.JSONDecodeError as exc:
-                err_resp = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
-                self._write_frame(stdout_buf, err_resp, use_content_length)
-                continue
-
-            try:
-                if isinstance(msg, list):
-                    responses = [r for item in msg if (r := self.handle_rpc(item)) is not None]
+                if isinstance(payload_obj, list):
+                    responses = [r for item in payload_obj if (r := self.handle_rpc(item)) is not None]
                     if responses:
-                        self._write_frame(stdout_buf, responses, use_content_length)
+                        with self._write_lock:
+                            self._write_frame(stdout_buf, responses, use_cl)
                 else:
-                    resp = self.handle_rpc(msg)
+                    resp = self.handle_rpc(payload_obj)
                     if resp is not None:
-                        self._write_frame(stdout_buf, resp, use_content_length)
+                        with self._write_lock:
+                            self._write_frame(stdout_buf, resp, use_cl)
             except Exception:
                 traceback.print_exc(file=sys.stderr)
+
+        try:
+            while True:
+                raw_line = stdin_buf.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+
+                if line.lower().startswith("content-length:"):
+                    raw_len = line.split(":", 1)[1].strip()
+                    try:
+                        length = int(raw_len)
+                        if length < 0 or length > 50_000_000:
+                            raise ValueError("out of range")
+                    except ValueError:
+                        err_resp = {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Invalid Content-Length header"},
+                        }
+                        with self._write_lock:
+                            self._write_frame(stdout_buf, err_resp, True)
+                        continue
+                    while True:
+                        hdr = stdin_buf.readline()
+                        if not hdr or hdr in (b"\r\n", b"\n"):
+                            break
+                    body_bytes = stdin_buf.read(length)
+                    payload_str = body_bytes.decode("utf-8", errors="replace")
+                    use_content_length = True
+                else:
+                    payload_str = line
+                    use_content_length = False
+
+                try:
+                    msg = json.loads(payload_str)
+                except json.JSONDecodeError as exc:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    }
+                    with self._write_lock:
+                        self._write_frame(stdout_buf, err_resp, use_content_length)
+                    continue
+
+                pending_futures = [f for f in pending_futures if not f.done()]
+                raw_p = msg.get("params") if isinstance(msg, dict) else None
+                is_blocking_tool = (
+                    isinstance(msg, dict)
+                    and msg.get("method") == "tools/call"
+                    and isinstance(raw_p, dict)
+                    and raw_p.get("name") in ("bridge_wait_for_message", "bridge_consult_peer", "bridge_delegate_headless")
+                )
+                if is_blocking_tool:
+                    pending_futures.append(pool.submit(_dispatch_message, msg, use_content_length))
+                else:
+                    _dispatch_message(msg, use_content_length)
+        finally:
+            self._shutdown_event.set()
+            with self._cancel_lock:
+                for ev in self._active_events.values():
+                    ev.set()
+            deadline = time.monotonic() + 2.0
+            for fut in pending_futures:
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    fut.result(timeout=rem)
+                except Exception:
+                    pass
+            pool.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def _write_frame(stdout_buf: BinaryIO, payload: Any, use_content_length: bool = False) -> None:

@@ -18,6 +18,7 @@ from bridge_config import (
 )
 from mesh_preflight import plugin_preflight
 from mesh_models_v2 import agy_link_blocked
+from mesh_capabilities import resolve_agent_capabilities
 
 READINESS_LABELS: Dict[str, str] = {
     "ready": "可接单",
@@ -56,7 +57,11 @@ ARTIFACT_STATE_LABELS: Dict[str, str] = {
     "rejected": "已退回",
 }
 
-AUTO_STREAM_DEFAULTS = {"antigravity", "codex", "dsh", "ds-bot", "claude-code"}
+AUTO_STREAM_DEFAULTS = {
+    "antigravity", "codex", "dsh", "ds-bot",
+    "claude-code", "opencode", "minimax-code",
+    "qwen-code", "kimi-code", "gemini-cli", "codebuddy", "cursor",
+}
 
 
 def _active_claims_by_agent(bus: Any) -> Dict[str, int]:
@@ -106,6 +111,18 @@ def _write_capability(agent_id: str) -> Dict[str, Any]:
             "status": "charter_scoped",
             "note": "需在章程中授权目录并在完成后核对磁盘文件。",
         }
+    if aid == "dsh":
+        return {
+            "supported": True,
+            "status": "worktree_scoped",
+            "note": "DSH 支持通过隔离 Git 工作树在单一获准目录内写入，完成后自动恢复只读。",
+        }
+    if aid == "minimax-code":
+        return {
+            "supported": False,
+            "status": "host_controlled",
+            "note": "MiniMax Code 自动接单仅以只读模式调用 `--permission smart`，实际工具边界由宿主策略控制，Mesh 不会授予写目录权限。",
+        }
     return {
         "supported": False,
         "status": "host_controlled",
@@ -137,7 +154,12 @@ def evaluate_agent_readiness(
     running_map = running_map if running_map is not None else _running_headless_by_agent(bus)
     plugin_checks = plugin_checks if plugin_checks is not None else plugin_preflight(cfg)
 
+    registered_rows = {
+        str(r.get("agent_id") or "").lower(): r
+        for r in (bus.list_agents() if hasattr(bus, "list_agents") else [])
+    }
     registered = set(bus.registered_agent_ids())
+    reg_transport = str((registered_rows.get(aid) or {}).get("transport") or "").lower()
     disc = (discovered_map or {}).get(aid) or {}
     pres = presence_map.get(aid) or {"status": "offline", "seconds_ago": None, "note": ""}
     check = plugin_checks.get(aid)
@@ -153,7 +175,12 @@ def evaluate_agent_readiness(
     fresh_heartbeat = pres_status in ("online", "listening") and (seconds_ago is None or float(seconds_ago) <= 180.0)
 
     auto_sync = agent_auto_sync_enabled(aid, cfg.get("overrides"))
-    is_auto_stream = bool(disc.get("auto_stream")) if disc else (aid in AUTO_STREAM_DEFAULTS)
+    if disc:
+        is_auto_stream = bool(disc.get("auto_stream"))
+    elif reg_transport == "mcp_stdio":
+        is_auto_stream = False
+    else:
+        is_auto_stream = aid in AUTO_STREAM_DEFAULTS
     mode = (dispatch_mode or "interactive").lower().strip()
 
     telemetry = {
@@ -170,6 +197,8 @@ def evaluate_agent_readiness(
         telemetry["last_quota_rejection"] = bus.last_quota_rejection(aid)
     write_cap = _write_capability(aid)
     write_warning = write_cap["note"] if (requires_write and not write_cap["supported"]) else ""
+    handshakes = bus.list_adapter_handshakes() if hasattr(bus, "list_adapter_handshakes") else {}
+    cap_info = resolve_agent_capabilities(aid, handshake=handshakes.get(aid))
 
     def _pack(
         state: str,
@@ -197,6 +226,7 @@ def evaluate_agent_readiness(
             "auto_sync": auto_sync,
             "write_capability": write_cap,
             "write_warning": write_warning,
+            "capabilities": cap_info,
             "telemetry": telemetry,
         }
 
@@ -256,6 +286,15 @@ def evaluate_agent_readiness(
             manual_pickup_required=True,
             reason=check.get("detail") or "插件配置异常或未挂载",
             action="请在设置中更新或重新挂载插件后重启对应客户端",
+        )
+
+    if cap_info.get("version_drift") and not is_busy:
+        return _pack(
+            "needs_attention",
+            can_auto_accept=False,
+            manual_pickup_required=True,
+            reason=cap_info.get("drift_message") or "运行中插件版本与当前 Mesh 不一致，请重启宿主",
+            action="请重启对应客户端以加载最新版本的 Mesh 插件",
         )
 
     if disc and not disc.get("connected") and aid in AUTO_STREAM_DEFAULTS:
@@ -702,5 +741,7 @@ def query_tracking_status(bus: Any, identifier: str, *, actor: str = 'user') -> 
             if candidate.get("request_message_id") == ident or candidate.get("reply_message_id") == ident:
                 linked_job = candidate
                 break
+    elif actor != "user" and not bus.can_actor_access_thread(msg["thread_id"], actor):
+        raise ValueError("无权查询非参与线程的消息状态")
     result = build_three_layer_status(bus, job=linked_job, message=msg, mission=mission)
     return {"ok": True, "query_id": ident, "kind": "message", **result}

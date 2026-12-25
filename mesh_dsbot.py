@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,28 +21,42 @@ _ERROR = "DS Bot 本机接口不可用，请核对端口和授权"
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,180}")
 
 
+def _is_safe_local_dir(raw: str) -> bool:
+    if not raw or any(ord(c) < 32 for c in raw) or raw.startswith("\\\\") or raw.startswith("//"):
+        return False
+    p = Path(raw).expanduser()
+    return p.is_absolute() and ".." not in p.parts
+
+
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
 def endpoint_hint(cfg):
     """Only read the public port hint. Never scan data, settings, chat or credential files."""
     home = Path.home()
-    locations = Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
-                     or home / ".config") / "DS Bot" / "locations.json"
-    if os.sys.platform == "darwin":
+    env_cfg = (os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    cfg_base = Path(env_cfg) if _is_safe_local_dir(env_cfg) else (home / ".config")
+    locations = cfg_base / "DS Bot" / "locations.json"
+    if sys.platform == "darwin":
         locations = home / "Library/Application Support/DS Bot/locations.json"
     roots = [home / ".ds-bot" / "bot", Path(cfg["dsh_home"]) / "bot"]
-    if os.environ.get("DS_BOT_HOME"):
-        explicit = Path(os.environ["DS_BOT_HOME"])
+    ds_bot_env = os.environ.get("DS_BOT_HOME", "").strip()
+    if _is_safe_local_dir(ds_bot_env):
+        explicit = Path(ds_bot_env)
         roots = [explicit, explicit / "bot", *roots]
     try:
-        if locations.is_file() and locations.stat().st_size <= 8192:
+        if (locations.is_file() and not _is_link(locations) and not _is_link(locations.parent)
+                and locations.stat().st_size <= 8192):
             folder = Path(json.loads(locations.read_text("utf-8-sig"))["dataDir"])
-            if folder.is_absolute() and not folder.drive.startswith("\\\\"):
+            if folder.is_absolute() and not str(folder).startswith("\\\\") and not str(folder).startswith("//"):
                 roots.append(folder / "bot")
     except (OSError, KeyError, ValueError, TypeError):
         pass
     for root in roots:
         try:
             path = root / "api-endpoint.json"
-            if not path.is_file() or path.is_symlink() or path.stat().st_size > 8192:
+            if not path.is_file() or _is_link(path) or _is_link(root) or path.stat().st_size > 8192:
                 continue
             url = urlsplit(json.loads(path.read_text("utf-8-sig"))["baseUrl"])
             if (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port and

@@ -36,14 +36,19 @@ class HostUsage:
         if not isinstance(event, dict):
             return
         kind = event.get("type")
-        if self.agent == "claude-code" and kind == "result":
-            usage = event.get("usage")
+        if self.agent in ("claude-code", "qwen-code", "codebuddy", "cursor", "gemini-cli") and kind == "result":
+            usage = event.get("usage") or event.get("stats")
             total = tokens(_read(usage, "total_tokens"))
+            if total is None:
+                total = tokens(_read(usage, "totalTokens"))
             if total is None and isinstance(usage, dict):
                 parts = [tokens(usage.get(k)) for k in ("input_tokens", "output_tokens")]
-                parts.extend(tokens(usage.get(k, 0)) for k in ("cache_creation_input_tokens","cache_read_input_tokens"))
+                if None in parts:
+                    parts = [tokens(usage.get(k)) for k in ("inputTokens", "outputTokens")]
                 if None not in parts:
-                    total = tokens(sum(parts))
+                    extra = [tokens(usage.get(k, 0)) for k in ("cache_creation_input_tokens", "cache_read_input_tokens")]
+                    if None not in extra:
+                        total = tokens(sum(parts) + sum(extra))
             self._entries["result"] = total, dollars(event.get("total_cost_usd"))
         elif self.agent == "opencode" and kind in ("step_finish", "step-finish"):
             part = event.get("part")
@@ -53,6 +58,27 @@ class HostUsage:
                 return
             # OpenCode's explicit total includes cached tokens. Do not add them again.
             self._entries[ident] = (tokens(_read(part.get("tokens"), "total")), dollars(part.get("cost")))
+        elif self.agent == "minimax-code" and kind in ("turn.completed", "exec.completed"):
+            payload = event.get("result") if (kind == "exec.completed" and isinstance(event.get("result"), dict)) else event
+            if payload.get("usageIncomplete") is True:
+                return
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                total = tokens(_read(usage, "totalTokens"))
+                if total is None:
+                    total = tokens(_read(usage, "total_tokens"))
+                if total is None:
+                    parts = [tokens(usage.get(k)) for k in ("input", "output")]
+                    if None in parts:
+                        parts = [tokens(usage.get(k)) for k in ("inputTokens", "outputTokens")]
+                    if None not in parts:
+                        extra = [tokens(usage.get(k, 0)) for k in ("cacheRead", "cacheWrite")]
+                        if None not in extra:
+                            total = tokens(sum(parts) + sum(extra))
+                cost_obj = usage.get("cost")
+                cost = dollars(_read(cost_obj, "total")) if isinstance(cost_obj, dict) else dollars(payload.get("total_cost_usd"))
+                if total is not None or cost is not None:
+                    self._entries["result"] = (total, cost)
 
     def result(self):
         if self.incomplete or not self._entries:
@@ -76,7 +102,10 @@ def codex_usage(params, thread_id, turn_id):
 
 def store_usage(bus, message_id, agent, report):
     """Bind once to the original request. A duplicate receipt cannot double-charge a task."""
-    if agent not in ("claude-code", "opencode", "codex") or not isinstance(report, dict):
+    if agent not in (
+        "claude-code", "opencode", "minimax-code", "qwen-code", "kimi-code",
+        "gemini-cli", "codebuddy", "cursor", "codex",
+    ) or not isinstance(report, dict):
         return False
     scope = report.get("scope")
     if scope != ("last_request" if agent == "codex" else "turn"):

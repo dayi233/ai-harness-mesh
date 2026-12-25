@@ -34,7 +34,10 @@ def _expand_short_path(path: Path) -> Path:
 def _directory(value: str) -> Path:
     if not isinstance(value, str) or not value.strip() or any(ord(ch) < 32 for ch in value):
         raise ValueError("目录路径不能为空或含有控制字符")
-    path = Path(value)
+    stripped = value.strip()
+    if stripped.startswith("\\\\") or stripped.startswith("//"):
+        raise ValueError("挂载目录必须为本机路径，不允许使用网络共享 UNC 路径")
+    path = Path(stripped)
     if not path.is_absolute():
         raise ValueError("请选择已有目录的绝对路径")
     try:
@@ -68,7 +71,19 @@ def normalize_mounts(rows) -> list[dict[str, str]]:
 def validate_write_paths(mounts, paths, *, grants=None) -> list[str]:
     """Check the intersection of mounted RW directories and signed grants."""
     if mounts is None or mounts == []:
-        return paths
+        if grants is None:
+            return paths
+        if not isinstance(paths, list):
+            raise ValueError("授权写入目录必须是列表")
+        signed = [_directory(value) for value in grants]
+        result = []
+        for value in paths:
+            path = _directory(value)
+            if not any(path.is_relative_to(root) for root in signed):
+                raise ValueError("写入目录必须位于已签发的授权范围内")
+            if str(path) not in result:
+                result.append(str(path))
+        return result
     rows = normalize_mounts(mounts)
     if any(_expand_short_path(Path(item["path"])) != Path(row["path"]) for item, row in zip(mounts, rows)):
         raise ValueError("挂载目录已变化，请重新确认任务范围")

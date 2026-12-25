@@ -424,7 +424,10 @@ def verify_write_delivery(
             raise ValueError("请提供文件路径和有效的验收内容")
         if "contains" in spec and not spec["contains"]:
             raise ValueError("验收片段不能为空")
-        raw_path = Path(spec["path"])
+        raw_str = str(spec["path"]).strip()
+        if any(ord(c) < 32 for c in raw_str) or raw_str.startswith("\\\\") or raw_str.startswith("//"):
+            raise ValueError("验收文件路径必须为本机路径，不允许使用网络共享 UNC 路径")
+        raw_path = Path(raw_str)
         target = Path(os.path.realpath(raw_path))
         parent_real = Path(os.path.realpath(raw_path.parent))
         in_rw = any(

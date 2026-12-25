@@ -135,6 +135,15 @@ def _check_profile(profile, cfg):
         return "流式插件版本不一致"
     if cfg.get("console_url") and _value(stream, "consoleUrl") != cfg["console_url"]:
         return "控制台地址与当前配置不一致"
+    tok_path_str = _value(stream, "agentTokenFile")
+    if tok_path_str:
+        tok_path = Path(tok_path_str)
+        if not tok_path.is_file() or tok_path.stat().st_size == 0:
+            return "流式插件令牌文件缺失或路径不一致"
+        if cfg.get("state_dir"):
+            expected_tok = (Path(cfg["state_dir"]) / "tokens" / "dsh.token").resolve()
+            if tok_path.resolve() != expected_tok:
+                return "流式插件令牌文件缺失或路径不一致"
     return ""
 
 
@@ -181,4 +190,33 @@ def plugin_preflight(cfg):
             report[agent] = check(cfg)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             report[agent] = _result("unknown", "无法读取或识别插件配置，请在宿主中核对")
+    return report
+
+
+def catalog_preflight(cfg, *, discovered=None, handshakes=None):
+    """Inspect all 18+ catalog agents (built-in preflight + catalog connectivity + plugin drift)."""
+    from agent_discovery import discover_all_agents
+    from mesh_capabilities import detect_plugin_drift
+
+    base = plugin_preflight(cfg)
+    disc = discovered if discovered is not None else discover_all_agents(cfg)
+    hs_map = handshakes or {}
+    report = dict(base)
+    for item in disc:
+        aid = str(item.get("agent_id") or "").lower().strip()
+        if not aid:
+            continue
+        drift = detect_plugin_drift(aid, hs_map.get(aid))
+        if aid in report:
+            if drift and drift["drifted"] and report[aid].get("status") == "ok":
+                report[aid] = _result("warning", drift["message"])
+            continue
+        if not item.get("detected"):
+            report[aid] = _result("not_installed", "未检测到该客户端安装")
+        elif not item.get("connected"):
+            report[aid] = _result("unlinked", "已检测到客户端，尚未挂载 Mesh 接入")
+        elif drift and drift["drifted"]:
+            report[aid] = _result("warning", drift["message"])
+        else:
+            report[aid] = _result("ok", "已挂载 Mesh 配置")
     return report

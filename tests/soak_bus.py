@@ -56,7 +56,7 @@ def exercise(root, seconds, interval, report):
         bus.set_peer_session(tid,agent,"test-" + agent,str(root))
     start = last = time.monotonic()
     stats = dict(version=APP_VERSION, started_utc=now(), cycles=0, status="running", replies=0,
-                 max_cycle_seconds=0, max_gap_seconds=0, integrity_checks=0,
+                 max_cycle_seconds=0, max_gap_seconds=0, max_wal_bytes=0, integrity_checks=0,
                  bus_sha256=hashlib.sha256((ROOT / "bridge_bus.py").read_bytes()).hexdigest())
 
     def save():
@@ -89,6 +89,11 @@ def exercise(root, seconds, interval, report):
                     require(not bus.list_live_streams(tid), "orphaned stream")
                     for a in CLIENTS:
                         require(bus.get_peer_session(tid,a)["native_session_id"]=="test-"+a, "lost session")
+                    wal_path = Path(str(db) + "-wal")
+                    if wal_path.is_file():
+                        wal_sz = wal_path.stat().st_size
+                        stats["max_wal_bytes"] = max(stats["max_wal_bytes"], wal_sz)
+                        require(wal_sz < 64 * 1024 * 1024, f"WAL grew unexpectedly: {wal_sz}")
                     stats["integrity_checks"] += 1
                 stats["max_cycle_seconds"] = max(stats["max_cycle_seconds"], round(time.monotonic()-begin,3))
                 save()

@@ -71,6 +71,16 @@ def main() -> int:
     dist_dir = ROOT / "dist"
     build_dir = ROOT / "build"
 
+    import json as _json
+    import re as _re
+    meta = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    mod_match = _re.search(r"(?ms)^py-modules = (\[.*?^\])", meta)
+    py_modules = _json.loads(_re.sub(r",\s*\]$", "]", mod_match[1])) if mod_match else []
+    hidden_flags: list[str] = []
+    for mod_name in py_modules:
+        if mod_name != "build_exe":
+            hidden_flags.extend(["--hidden-import", mod_name])
+
     cmd = [
         sys.executable,
         "-m",
@@ -92,30 +102,7 @@ def main() -> int:
         f"{plugin_src / 'package.json'}{sep}dsh-plugin-harness-bridge",
         "--add-data",
         f"{plugin_src / 'lib/index.js'}{sep}dsh-plugin-harness-bridge/lib",
-        "--hidden-import",
-        "agent_discovery",
-        "--hidden-import",
-        "cli_stream_bridge",
-        "--hidden-import",
-        "bridge_mcp",
-        "--hidden-import",
-        "bridge_cli",
-        "--hidden-import",
-        "bridge_gui",
-        "--hidden-import",
-        "bridge_bus",
-        "--hidden-import",
-        "bridge_config",
-        "--hidden-import",
-        "bridge_missions",
-        "--hidden-import",
-        "bridge_runners",
-        "--hidden-import",
-        "codex_appserver_bridge",
-        "--hidden-import",
-        "agy_sidebar_bridge",
-        "--hidden-import",
-        "setup_bridge",
+        *hidden_flags,
         str(ROOT / "app_launcher.py"),
     ]
 

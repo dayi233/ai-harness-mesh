@@ -31,18 +31,51 @@ sys.dont_write_bytecode = True
 
 from bridge_bus import BridgeBus
 from mesh_usage import HostUsage, store_usage
-from bridge_config import agent_auto_sync_enabled, get_config, resolve_safe_workspace_dir
+from bridge_config import agent_auto_sync_enabled, get_config, resolve_safe_workspace_dir, safe_which, system_exe
+
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$")
+_MAX_STREAM_CHARS = 200_000
+_MAX_STDERR_BYTES = 65_536
+_MAX_STDOUT_LINE_BYTES = 262_144
+_SCRUBBED_CHILD_ENV_KEYS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "AI_BRIDGE_UI_TOKEN",
+    "AI_BRIDGE_BROWSER_TOKEN",
+    "AI_BRIDGE_ADMIN_TOKEN",
+)
+
+
+def _sanitize_session_id(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if _SAFE_SESSION_ID_RE.fullmatch(s):
+        return s
+    return None
 
 # Catalog agents capable of direct CLI NDJSON/stdout streaming when their CLI binary is present
 CLI_STREAM_BINARIES: Dict[str, Tuple[str, ...]] = {
     "claude-code": ("claude",),
     "opencode": ("opencode",),
+    "minimax-code": ("mcode",),
     "gemini-cli": ("gemini",),
     "qwen-code": ("qwen",),
     "cursor": ("cursor-agent",),
     "kimi-code": ("kimi",),
-    "codebuddy": ("codebuddy",),
+    "codebuddy": ("codebuddy", "cbc"),
 }
+OPT_IN_CLI_STREAM_AGENTS: Tuple[str, ...] = (
+    "opencode",
+    "minimax-code",
+    "qwen-code",
+    "kimi-code",
+    "gemini-cli",
+    "codebuddy",
+    "cursor",
+)
+ALL_CLI_STREAM_AGENTS: Tuple[str, ...] = ("claude-code", *OPT_IN_CLI_STREAM_AGENTS)
 
 
 def _candidate_bin_dirs() -> List[Path]:
@@ -50,6 +83,8 @@ def _candidate_bin_dirs() -> List[Path]:
     dirs: List[Path] = [
         home / ".local" / "bin",
         home / ".opencode" / "bin",
+        home / ".minimax-code" / "bin",
+        home / ".minimax-code",
         home / ".bun" / "bin",
         home / ".cargo" / "bin",
         home / "go" / "bin",
@@ -89,7 +124,7 @@ def find_agent_cli(agent_id: str, cfg: Optional[Dict[str, Any]] = None) -> Optio
 
     exts = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
     for bname in bin_names:
-        hit = shutil.which(bname)
+        hit = safe_which(bname)
         if hit and Path(hit).is_file():
             return str(Path(hit).resolve())
         for d in _candidate_bin_dirs():
@@ -106,7 +141,7 @@ def build_takeover_argv(agent_id: str, cli_exe: str, session_id: str) -> List[st
     aid = (agent_id or "").lower().strip()
     if aid == "opencode":
         return [cli_exe, "-s", session_id]
-    if aid == "kimi-code":
+    if aid in ("kimi-code", "minimax-code"):
         return [cli_exe, "--session", session_id]
     return [cli_exe, "--resume", session_id]
 
@@ -147,7 +182,7 @@ def open_cli_session_in_terminal(agent_id: str, session_id: str, workdir: str = 
         subprocess.Popen(["osascript", "-e", osa, command])
     else:
         for term in ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm"):
-            if shutil.which(term):
+            if safe_which(term):
                 flag = "--" if term == "gnome-terminal" else "-e"
                 subprocess.Popen([term, flag, *argv], cwd=wdir)
                 break
@@ -161,7 +196,7 @@ class StreamAccumulator:
 
     def __init__(self, initial_session_id: Optional[str] = None, *, agent_id: str = "") -> None:
         self.usage = HostUsage(agent_id)
-        self.session_id: Optional[str] = initial_session_id
+        self.session_id: Optional[str] = _sanitize_session_id(initial_session_id)
         self.partial_text: str = ""
         self.final_result: Optional[str] = None
         self.phase: str = "thinking"
@@ -169,6 +204,16 @@ class StreamAccumulator:
         self.error_text: Optional[str] = None
         self._saw_delta: bool = False
         self._plain_lines: List[str] = []
+        self._plain_chars: int = 0
+
+    def _append_partial(self, chunk: str) -> None:
+        if not chunk or len(self.partial_text) >= _MAX_STREAM_CHARS:
+            return
+        remaining = _MAX_STREAM_CHARS - len(self.partial_text)
+        self.partial_text += chunk[:remaining]
+
+    def _set_partial(self, text: str) -> None:
+        self.partial_text = text[:_MAX_STREAM_CHARS]
 
     def feed_line(self, raw_line: str) -> bool:
         """Feed one stdout line. Returns True if visible state changed."""
@@ -177,8 +222,11 @@ class StreamAccumulator:
             return False
 
         if not stripped.startswith("{"):
-            self._plain_lines.append(raw_line.rstrip("\r\n"))
-            self.partial_text = "\n".join(self._plain_lines).strip()
+            if self._plain_chars < _MAX_STREAM_CHARS:
+                clean_line = raw_line.rstrip("\r\n")[: _MAX_STREAM_CHARS - self._plain_chars]
+                self._plain_lines.append(clean_line)
+                self._plain_chars += len(clean_line) + 1
+                self._set_partial("\n".join(self._plain_lines).strip())
             self.phase = "streaming"
             self.status_note = f"正在实时流式输出 ({len(self.partial_text)} 字)…"
             return True
@@ -186,8 +234,11 @@ class StreamAccumulator:
         try:
             evt = json.loads(stripped)
         except json.JSONDecodeError:
-            self._plain_lines.append(raw_line.rstrip("\r\n"))
-            self.partial_text = "\n".join(self._plain_lines).strip()
+            if self._plain_chars < _MAX_STREAM_CHARS:
+                clean_line = raw_line.rstrip("\r\n")[: _MAX_STREAM_CHARS - self._plain_chars]
+                self._plain_lines.append(clean_line)
+                self._plain_chars += len(clean_line) + 1
+                self._set_partial("\n".join(self._plain_lines).strip())
             self.phase = "streaming"
             return True
 
@@ -197,9 +248,9 @@ class StreamAccumulator:
 
         # 1. Capture native session ID across schemas (`session_id`, `sessionId`, `sessionID`, `chatId`, `thread_id`)
         for skey in ("session_id", "sessionId", "sessionID", "chat_id", "chatId", "thread_id"):
-            sval = evt.get(skey)
-            if isinstance(sval, str) and sval.strip():
-                self.session_id = sval.strip()
+            clean_sid = _sanitize_session_id(evt.get(skey))
+            if clean_sid:
+                self.session_id = clean_sid
 
         etype = str(evt.get("type") or "")
 
@@ -212,7 +263,7 @@ class StreamAccumulator:
                 dtype = delta.get("type")
                 if dtype == "text_delta" and isinstance(delta.get("text"), str):
                     self._saw_delta = True
-                    self.partial_text += delta["text"]
+                    self._append_partial(delta["text"])
                     self.phase = "streaming"
                     self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
                     return True
@@ -235,13 +286,13 @@ class StreamAccumulator:
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 txt = part["text"]
                 self._saw_delta = True
-                self.partial_text += txt
+                self._append_partial(txt)
                 self.phase = "streaming"
                 self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
                 return True
             if isinstance(evt.get("text"), str):
                 self._saw_delta = True
-                self.partial_text += evt["text"]
+                self._append_partial(evt["text"])
                 self.phase = "streaming"
                 self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
                 return True
@@ -253,19 +304,31 @@ class StreamAccumulator:
             self.status_note = f"正在调用工具 `{tname}`…"
             return True
 
-        # 4. Gemini CLI / Qwen Code `stream-json` (`{"type": "message", "role": "assistant", "content": "...", "delta": true}`)
-        if etype == "message":
+        # 4. Gemini CLI / Qwen Code / Kimi Code 2.x (`{"type": "message", "role": "assistant", "content": "..."}` or bare `{"role": "assistant", "content": "..."}`)
+        if etype == "message" or (not etype and evt.get("role") == "assistant"):
             role = evt.get("role")
             content = evt.get("content")
             if role == "assistant" and isinstance(content, str):
                 if evt.get("delta"):
                     self._saw_delta = True
-                    self.partial_text += content
+                    self._append_partial(content)
                 elif not self._saw_delta or len(content) >= len(self.partial_text):
-                    self.partial_text = content
+                    self._set_partial(content)
                 self.phase = "streaming"
                 self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
                 return True
+            if role == "assistant" and isinstance(content, list):
+                texts = [
+                    str(b.get("text") or "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                ]
+                joined = "".join(texts).strip()
+                if joined and (not self._saw_delta or len(joined) >= len(self.partial_text)):
+                    self._set_partial(joined)
+                    self.phase = "streaming"
+                    self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                    return True
 
         # 5. Claude Code / Cursor full `assistant` message snapshot
         if etype == "assistant":
@@ -296,7 +359,67 @@ class StreamAccumulator:
                     self.phase = "streaming"
                     return True
 
-        # 6. Terminal `result` / `final` / `error` events
+        # 6. MiniMax Code `mcode exec --output-format stream-json` events
+        # (`item.started`/`item.updated`/`item.completed`, `turn.failed`, `exec.completed`)
+        if etype in ("item.started", "item.updated", "item.completed"):
+            item = evt.get("item")
+            if isinstance(item, dict):
+                itype = str(item.get("type") or "")
+                if itype == "reasoning":
+                    self.phase = "thinking"
+                    self.status_note = "正在深度推演思考 (Thinking)…"
+                    return True
+                if itype == "agent_message":
+                    delta_txt = item.get("contentDelta")
+                    if isinstance(delta_txt, str) and delta_txt:
+                        self._saw_delta = True
+                        self._append_partial(delta_txt)
+                        self.phase = "streaming"
+                        self.status_note = f"正在实时流式生成 ({len(self.partial_text)} 字)…"
+                        return True
+                    full_txt = item.get("content")
+                    if isinstance(full_txt, str) and full_txt:
+                        if not self._saw_delta or len(full_txt) >= len(self.partial_text):
+                            self._set_partial(full_txt)
+                        self.phase = "streaming"
+                        self.status_note = f"正在流式同步输出 ({len(self.partial_text)} 字)…"
+                        return True
+                if itype == "tool_call":
+                    tc = item.get("toolCall") if isinstance(item.get("toolCall"), dict) else {}
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tname = tc.get("name") or fn.get("name") or "tool"
+                    self.phase = "tool_use"
+                    self.status_note = f"正在调用工具 `{tname}`…"
+                    return True
+            return False
+
+        if etype == "turn.failed":
+            err = evt.get("error") or evt.get("message") or "MiniMax Code turn failed"
+            if isinstance(err, dict):
+                self.error_text = str(err.get("message") or json.dumps(err, ensure_ascii=False))
+            else:
+                self.error_text = str(err)
+            return True
+
+        if etype == "exec.completed":
+            res_obj = evt.get("result") if isinstance(evt.get("result"), dict) else {}
+            clean_rsid = _sanitize_session_id(res_obj.get("sessionId") or res_obj.get("session_id"))
+            if clean_rsid:
+                self.session_id = clean_rsid
+            status = str(res_obj.get("status") or "")
+            out_txt = res_obj.get("output")
+            if status == "succeeded" and isinstance(out_txt, str) and out_txt.strip():
+                self.final_result = out_txt.strip()[:_MAX_STREAM_CHARS]
+                self._set_partial(self.final_result)
+            if (status and status != "succeeded") or res_obj.get("error"):
+                err = res_obj.get("error") or f"CLI exited with status={status}"
+                if isinstance(err, dict):
+                    self.error_text = str(err.get("message") or json.dumps(err, ensure_ascii=False))
+                else:
+                    self.error_text = str(err)
+            return True
+
+        # 7. Terminal `result` / `final` / `error` events
         if etype in ("result", "final"):
             res_txt = evt.get("result") or evt.get("text") or evt.get("response")
             if isinstance(res_txt, str) and res_txt.strip():
@@ -320,7 +443,10 @@ class StreamAccumulator:
 
 def _wrap_windows_cmd_shim(argv: List[str]) -> List[str]:
     if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
-        return ["cmd.exe", "/d", "/c", *argv]
+        cmd_exe = system_exe("cmd.exe")
+        if not cmd_exe:
+            raise FileNotFoundError("未找到系统 cmd.exe，无法运行命令脚本")
+        return [cmd_exe, "/d", "/c", *argv]
     return argv
 
 
@@ -334,6 +460,11 @@ def build_cli_stream_command(
 ) -> Tuple[List[str], Optional[str]]:
     """Build `(argv, preassigned_session_id)` expecting the prompt on UTF-8 `stdin`."""
     aid = (agent_id or "").lower().strip()
+    if existing_session_id is not None:
+        safe_sid = _sanitize_session_id(existing_session_id)
+        if not safe_sid:
+            raise ValueError("无效的原生会话 ID")
+        existing_session_id = safe_sid
     is_write = permission_mode == "workspace-write" and bool(writable_roots)
     add_dir_flags: List[str] = []
     if is_write:
@@ -384,36 +515,83 @@ def build_cli_stream_command(
             argv.extend(["--session", existing_session_id])
         return _wrap_windows_cmd_shim(argv), existing_session_id
 
-    if aid in ("gemini-cli", "qwen-code"):
-        argv = [cli_exe, "--output-format", "stream-json"]
+    if aid == "minimax-code":
+        argv = [cli_exe, "exec", "--input", "-", "--output-format", "stream-json", "--permission", "smart"]
         if existing_session_id:
-            argv.extend(["--resume", existing_session_id])
-        if is_write:
-            argv.extend(["--approval-mode", "auto_edit"])
-        argv.extend(["-p", " "])
+            argv.extend(["--session", existing_session_id])
         return _wrap_windows_cmd_shim(argv), existing_session_id
 
+    if aid == "qwen-code":
+        argv = [
+            cli_exe,
+            "--approval-mode",
+            "plan",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+        ]
+        if existing_session_id:
+            argv.extend(["--resume", existing_session_id, "-p", " "])
+            return _wrap_windows_cmd_shim(argv), existing_session_id
+        fresh_uuid = str(uuid.uuid4())
+        argv.extend(["--session-id", fresh_uuid, "-p", " "])
+        return _wrap_windows_cmd_shim(argv), fresh_uuid
+
+    if aid == "gemini-cli":
+        argv = [
+            cli_exe,
+            "--approval-mode",
+            "plan",
+            "--output-format",
+            "stream-json",
+        ]
+        if existing_session_id:
+            argv.extend(["--resume", existing_session_id, "-p", " "])
+            return _wrap_windows_cmd_shim(argv), existing_session_id
+        fresh_uuid = str(uuid.uuid4())
+        argv.extend(["--session-id", fresh_uuid, "-p", " "])
+        return _wrap_windows_cmd_shim(argv), fresh_uuid
+
     if aid == "cursor":
-        argv = [cli_exe, "-p", "--output-format", "stream-json"]
+        argv = [
+            cli_exe,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--stream-partial-output",
+            "--mode=ask",
+        ]
         if existing_session_id:
             argv.extend(["--resume", existing_session_id])
-        if is_write:
-            argv.append("--force")
         return _wrap_windows_cmd_shim(argv), existing_session_id
 
     if aid == "kimi-code":
-        argv = [cli_exe, "--print", "--output-format", "stream-json"]
+        # Kimi Code 2.x uses `-p --stdin --output-format stream-json` without `-y`/`--auto` (read-only).
+        argv = [cli_exe, "-p", "--stdin", "--output-format", "stream-json"]
         if existing_session_id:
             argv.extend(["--session", existing_session_id])
-        if is_write:
-            argv.append("--yolo")
         return _wrap_windows_cmd_shim(argv), existing_session_id
 
     if aid == "codebuddy":
-        argv = [cli_exe, "-p", "--output-format", "stream-json"]
+        argv = [
+            cli_exe,
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--permission-mode",
+            "plan",
+            "--tools",
+            "Read,Glob,Grep",
+            "--strict-mcp-config",
+        ]
         if existing_session_id:
             argv.extend(["--resume", existing_session_id])
-        return _wrap_windows_cmd_shim(argv), existing_session_id
+            return _wrap_windows_cmd_shim(argv), existing_session_id
+        fresh_uuid = str(uuid.uuid4())
+        argv.extend(["--session-id", fresh_uuid])
+        return _wrap_windows_cmd_shim(argv), fresh_uuid
 
     raise ValueError(f"Agent '{agent_id}' is not registered in CLI_STREAM_BINARIES.")
 
@@ -456,9 +634,9 @@ def execute_cli_streaming_turn(
         env["AI_BRIDGE_THREAD_ID"] = thread_id
     if db_path:
         env["AI_BRIDGE_DB"] = db_path
-    # Prevent nested-session rejection if the Command Center was launched from inside a Claude Code terminal
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    # Prevent nested-session rejection and strip sensitive Mesh/host tokens from third-party CLI child env
+    for secret_key in _SCRUBBED_CHILD_ENV_KEYS:
+        env.pop(secret_key, None)
     if agent_id == "opencode":
         import mesh_opencode
         if permission_mode != "read-only":
@@ -467,28 +645,63 @@ def execute_cli_streaming_turn(
         extra, overrides = mesh_opencode.read_only_turn(cli_exe, images=has_images)
         argv.extend(extra)
         env.update(overrides)
+    if agent_id in OPT_IN_CLI_STREAM_AGENTS and agent_id != "opencode" and permission_mode != "read-only":
+        raise ValueError(f"{agent_id} 自动接单仅支持只读")
 
     from mesh_inputs import stream_request
     flags, request = stream_request(agent_id, prompt_text, attachments or [])
     argv.extend(flags)
     if os.name == "nt" and cli_exe.lower().endswith((".cmd", ".bat")):
-        if any(re.search(r'[\x00-\x1f&|<>^%!"()]', part) for part in argv[3:]):
+        if any(re.search(r'[\x00-\x1f&|<>^%!"();`]', part) for part in argv[3:]):
             raise ValueError("请使用原生可执行文件或不含命令行特殊符号的路径与模型名")
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     acc = StreamAccumulator(initial_session_id=pre_sid, agent_id=agent_id)
     if on_progress:
         on_progress(acc)
 
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=str(cwd),
-        env=env,
-        creationflags=no_win,
-    )
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": str(cwd),
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = no_win | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(argv, **popen_kwargs)
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    def _terminate_tree() -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            try:
+                from bridge_config import system_exe
+                tk_exe = system_exe("taskkill.exe")
+                if tk_exe:
+                    subprocess.run(
+                        [tk_exe, "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        creationflags=no_win,
+                        timeout=5,
+                    )
+                    return
+            except Exception:
+                pass
+        else:
+            try:
+                import signal
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                return
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
     # Image input may exceed both pipe buffers. Start draining and the timeout
     # watchdog before writing, even when the child never reads its stdin.
@@ -503,9 +716,15 @@ def execute_cli_streaming_turn(
 
     def _drain_stderr() -> None:
         try:
-            raw_err = proc.stderr.read().decode("utf-8", errors="replace")
-            if raw_err:
-                stderr_chunks.append(raw_err)
+            total = 0
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if total < _MAX_STDERR_BYTES:
+                    keep = chunk[: _MAX_STDERR_BYTES - total]
+                    stderr_chunks.append(keep.decode("utf-8", errors="replace"))
+                    total += len(keep)
         except Exception:
             pass
 
@@ -522,10 +741,7 @@ def execute_cli_streaming_turn(
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                _terminate_tree()
                 try:
                     proc.wait(timeout=1.5)
                 except Exception:
@@ -536,10 +752,7 @@ def execute_cli_streaming_turn(
                 return
             if time.time() - started > timeout_sec:
                 timed_out = True
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                _terminate_tree()
                 return
             if cancel_event is not None:
                 cancel_event.wait(0.2)
@@ -551,22 +764,50 @@ def execute_cli_streaming_turn(
     writer = threading.Thread(target=_feed_input, daemon=True)
     writer.start()
 
-    while True:
-        raw_bytes = proc.stdout.readline()
-        if not raw_bytes:
-            break
-        line = raw_bytes.decode("utf-8", errors="replace")
-        if agent_id in ("claude-code", "opencode") and not line.lstrip().startswith("{"):
-            continue
-        changed = acc.feed_line(line)
-        now = time.time()
-        if changed and on_progress and (now - last_emit >= 0.18 or len(acc.partial_text) <= 40):
-            last_emit = now
-            on_progress(acc)
+    try:
+        while True:
+            raw_bytes = proc.stdout.readline(_MAX_STDOUT_LINE_BYTES)
+            if not raw_bytes:
+                break
+            if not raw_bytes.endswith(b"\n") and len(raw_bytes) >= _MAX_STDOUT_LINE_BYTES:
+                # Drain remainder of an oversized line without buffering unbounded memory
+                while True:
+                    extra = proc.stdout.readline(_MAX_STDOUT_LINE_BYTES)
+                    if not extra or extra.endswith(b"\n"):
+                        break
+            line = raw_bytes.decode("utf-8", errors="replace")
+            if agent_id in ALL_CLI_STREAM_AGENTS and not line.lstrip().startswith("{"):
+                continue
+            changed = acc.feed_line(line)
+            now = time.time()
+            if changed and on_progress and (now - last_emit >= 0.18 or len(acc.partial_text) <= 40):
+                last_emit = now
+                on_progress(acc)
 
-    proc.wait(timeout=10)
-    err_thread.join(timeout=2)
-    writer.join(timeout=2)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _terminate_tree()
+            proc.wait(timeout=3)
+        err_thread.join(timeout=2)
+        writer.join(timeout=2)
+        wd_thread.join(timeout=1)
+    finally:
+        if proc.poll() is None:
+            _terminate_tree()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if pipe and not pipe.closed:
+                    pipe.close()
+            except OSError:
+                pass
     if on_progress:
         on_progress(acc)
 
@@ -678,7 +919,7 @@ class UniversalCliStreamBridge:
         eff_cfg = cfg or get_config()
         out: Dict[str, str] = {}
         for aid in bus.registered_agent_ids():
-            if aid in ("claude-code", "opencode") and agent_auto_sync_enabled(aid, eff_cfg.get("overrides")):
+            if aid in ALL_CLI_STREAM_AGENTS and agent_auto_sync_enabled(aid, eff_cfg.get("overrides")):
                 exe = find_agent_cli(aid, eff_cfg)
                 if exe and aid == "opencode":
                     import mesh_opencode
@@ -757,8 +998,11 @@ class UniversalCliStreamBridge:
                     )
 
                 hop = min(int(msg.get("hop_depth") or 0) + 1, int(get_config()["max_hops"]))
-                if agent_id not in ("claude-code", "opencode") or perm_mode != "read-only":
+                if agent_id not in ALL_CLI_STREAM_AGENTS or perm_mode != "read-only":
                     raise ValueError("此 CLI 适配器无法验证所需权限，请在原生客户端手动接管")
+                # Mark delivery confirmed BEFORE starting the billable CLI turn so restart never double-dispatches
+                # and queue_seconds vs execution_seconds timing stays accurate.
+                bus.confirm_delivery(agent_id, mid, claim_id)
                 cancel_ev = threading.Event()
                 done_ev = threading.Event()
                 with self._lock:
@@ -790,6 +1034,7 @@ class UniversalCliStreamBridge:
                 if final_sid and not res.get("error") and res.get("returncode") == 0:
                     bus.set_peer_session(tid, agent_id, final_sid, str(cwd))
 
+                failed_already = False
                 # Deduplicate in case the CLI agent ALSO called MCP `bridge_reply` during its turn
                 existing_rep = bus.find_reply(mid)
                 if not (existing_rep and existing_rep.get("sender") == agent_id):
@@ -810,15 +1055,18 @@ class UniversalCliStreamBridge:
                         )
                     else:
                         bus.fail_delivery(agent_id, mid, claim_id, res.get("error") or "CLI 轮次未返回结果")
+                        failed_already = True
                 bus.clear_live_stream(tid, agent_id)
                 mission = bus.get_mission_by_thread(tid)
                 if mission:
                     collect_phase_messages(bus, mission)
             except Exception as exc:
+                failed_already = True
                 bus.clear_live_stream(tid, agent_id)
                 bus.fail_delivery(agent_id, mid, claim_id, f"CLI 流式桥接执行失败：{exc}")
             finally:
-                bus.confirm_delivery(agent_id, mid, claim_id)
+                if not locals().get("failed_already"):
+                    bus.confirm_delivery(agent_id, mid, claim_id)
                 bus.release_delivery(mid, claim_id)
                 with self._lock:
                     self._inflight_msg_ids.discard(mid)

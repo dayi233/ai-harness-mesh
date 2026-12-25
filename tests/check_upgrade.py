@@ -91,8 +91,9 @@ def run(old: Path, folder: Path, cli: list[str]):
         check(record == invoke(runner, READ, directory, path, json.dumps(ids)), "Second open changed records")
         records.append(record)
     upgraded = invoke(cli, "--db", newdb, "db-info")
-    check(upgraded["counts"] == info["counts"] and upgraded["revision"] >= 1, "Migration mismatch")
-    check(len(upgraded["history"]) == 1, "Unexpected schema migration count")
+    check(upgraded["counts"] == info["counts"] and upgraded["revision"] >= max(1, info["revision"]), "Migration mismatch")
+    expected_history_len = 1 if info["revision"] in (0, upgraded["revision"]) else len(info["history"]) + 1
+    check(len(upgraded["history"]) == expected_history_len, f"Unexpected schema migration count: {upgraded['history']}")
     check(records[1]["version"] == ids["version"], "Wrong rollback version")
     for record in records:
         check({k:v for k,v in record.items() if k != "version"} == dict(

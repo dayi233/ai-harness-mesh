@@ -27,7 +27,8 @@ const path = require("node:path");
     await page.addInitScript(id => {
       localStorage.setItem("harness_auto_prefs_v1", JSON.stringify({[id]: {auto:true, includeReview:true}}));
     },paused);
-    await page.goto("http://127.0.0.1:"+port);
+    const boot = process.env.MESH_BOOTSTRAP_TOKEN ? "/?bootstrap=" + encodeURIComponent(process.env.MESH_BOOTSTRAP_TOKEN) : "";
+    await page.goto("http://127.0.0.1:"+port+boot);
     await btn("select-mission",paused).click();
     await btn("set-mission-tab","proposals").click();
     await btn("trigger-review").waitFor();

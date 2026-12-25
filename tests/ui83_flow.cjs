@@ -16,7 +16,8 @@ const assert = require("node:assert/strict");
   };
   const dlg=page.locator("dialog[open]");
   try{
-    await page.goto(origin);
+    const boot=process.env.MESH_BOOTSTRAP_TOKEN?"/?bootstrap="+encodeURIComponent(process.env.MESH_BOOTSTRAP_TOKEN):"";
+    await page.goto(origin+boot);
     await act("open-settings").click();
     const drawer=page.locator("#settingsDrawer");
     const observed=drawer.locator("[data-agy-observed]");

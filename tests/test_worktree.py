@@ -294,7 +294,7 @@ class WorktreeParallelDevTests(unittest.TestCase):
         srv = BridgeMCPServer(agent_id="codex", db_path=str(self.bus.db_path))
         listed = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = listed["result"]["tools"]
-        self.assertEqual(len(tools), 23)
+        self.assertEqual(len(tools), 25)
         by_name = {t["name"]: t for t in tools}
         self.assertTrue(by_name["bridge_worktree_status"]["annotations"]["readOnlyHint"])
         st_res = srv._dispatch_tool("bridge_worktree_status", {"mission_id": m["mission_id"]})

@@ -46,7 +46,7 @@ def _resolve_state_dir(app_root: Path) -> Path:
 
 ROOT = _resolve_app_root()
 STATE_DIR = _resolve_state_dir(ROOT)
-APP_VERSION = "1.8.3"
+APP_VERSION = "2.0.0"
 CODEX_MCP_NAME = "harness_bridge_v1"
 CONFIG_FILE = STATE_DIR / "config.json"
 DEFAULT_DB_PATH = STATE_DIR / "bridge.db"
@@ -98,6 +98,71 @@ def mesh_agent_token(agent_id: str) -> str:
     return hmac.new(secret, agent_id.strip().lower().encode(), hashlib.sha256).hexdigest()
 
 
+def mesh_agent_token_file(
+    agent_id: str,
+    *,
+    state_dir: Optional[Path] = None,
+    token: Optional[str] = None,
+) -> Path:
+    """Write an agent-scoped bearer token to a private 0600 file inside STATE_DIR."""
+    aid = agent_id.strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", aid):
+        raise ValueError("invalid agent_id")
+    eff_token = str(token).strip() if token is not None else mesh_agent_token(aid)
+    token_dir = (Path(state_dir) if state_dir is not None else STATE_DIR) / "tokens"
+    token_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(token_dir, 0o700)
+        except OSError:
+            pass
+    target = token_dir / f"{aid}.token"
+    if target.is_file():
+        try:
+            if target.read_text(encoding="utf-8").strip() == eff_token:
+                return target
+        except OSError:
+            pass
+    candidate = target.with_name(f".{aid}-{secrets.token_hex(6)}.tmp")
+    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(eff_token + "\n")
+        os.replace(candidate, target)
+    finally:
+        candidate.unlink(missing_ok=True)
+    return target
+
+
+def write_ui_session_token(token: str, *, state_dir: Optional[Path] = None) -> Path:
+    """Persist the local console bootstrap token in a private 0600 file inside STATE_DIR."""
+    base = Path(state_dir) if state_dir is not None else STATE_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    target = base / "ui-session.token"
+    candidate = target.with_name(f".ui-session-{secrets.token_hex(6)}.tmp")
+    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(str(token).strip() + "\n")
+        os.replace(candidate, target)
+    finally:
+        candidate.unlink(missing_ok=True)
+    return target
+
+
+def read_ui_session_token(*, state_dir: Optional[Path] = None) -> str:
+    target = (Path(state_dir) if state_dir is not None else STATE_DIR) / "ui-session.token"
+    try:
+        return target.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def clear_discovery_cache() -> None:
     _DISCOVERY_CACHE.clear()
     _WORKSPACE_CACHE.clear()
@@ -111,6 +176,41 @@ def _cached_discover(key: str, fn: Any) -> Optional[str]:
 
 def is_frozen_binary() -> bool:
     return bool(getattr(sys, "frozen", False))
+
+
+def safe_which(name: str) -> Optional[str]:
+    """Locate an executable strictly from absolute directories in PATH (never implicit Windows CWD)."""
+    if not isinstance(name, str) or not name.strip() or any(c in name for c in ("/", "\\", "\x00")):
+        return None
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+    if os.name == "nt":
+        raw_exts = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        exts = [e.lower() for e in raw_exts.split(";") if e.strip().startswith(".")]
+        if Path(name).suffix.lower() in exts:
+            candidates = [name]
+        else:
+            candidates = [name + ext for ext in exts]
+    else:
+        candidates = [name]
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", ".."):
+            continue
+        if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+            continue
+        d = Path(cleaned)
+        if not d.is_absolute() or not d.is_dir():
+            continue
+        for cname in candidates:
+            cand = d / cname
+            try:
+                if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                    return str(cand.resolve())
+            except OSError:
+                continue
+    return None
 
 
 def get_self_invocation(submode: str, extra_args: Optional[List[str]] = None) -> List[str]:
@@ -139,6 +239,23 @@ def _windows_drives() -> List[Path]:
     return drives
 
 
+def system_exe(name: str) -> Optional[str]:
+    """Locate a Windows OS system binary strictly under %SystemRoot% (never CWD or untrusted PATH)."""
+    low = (name or "").strip().lower()
+    if os.name == "nt":
+        sysroot = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        if low in ("taskkill", "taskkill.exe"):
+            cand = sysroot / "System32" / "taskkill.exe"
+            return str(cand) if cand.is_file() else None
+        if low in ("powershell", "powershell.exe"):
+            cand = sysroot / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            return str(cand) if cand.is_file() else None
+        if low in ("cmd", "cmd.exe"):
+            cand = sysroot / "System32" / "cmd.exe"
+            return str(cand) if cand.is_file() else None
+    return safe_which(name)
+
+
 def _discover_python() -> str:
     env_py = os.environ.get("AI_BRIDGE_PYTHON", "").strip()
     if env_py and Path(env_py).is_file():
@@ -154,7 +271,7 @@ def _discover_python() -> str:
         return str(exe_path)
 
     for cmd_name in ("python3", "python"):
-        found = shutil.which(cmd_name)
+        found = safe_which(cmd_name)
         if found and Path(found).is_file() and "WindowsApps" not in str(found):
             return str(Path(found).resolve())
 
@@ -173,7 +290,7 @@ def _discover_node() -> Optional[str]:
     if env_node and Path(env_node).is_file():
         return str(Path(env_node).resolve())
 
-    found = shutil.which("node")
+    found = safe_which("node")
     if found and Path(found).is_file():
         return str(Path(found).resolve())
 
@@ -248,7 +365,7 @@ def _discover_dsh_entry() -> Optional[str]:
     ]
 
     # Check PATH / local bin shims (`dsh` / `dsh.cmd`)
-    which_dsh = shutil.which("dsh")
+    which_dsh = safe_which("dsh")
     if which_dsh:
         extracted = _extract_js_target_from_shim(Path(which_dsh))
         if extracted:
@@ -260,7 +377,7 @@ def _discover_dsh_entry() -> Optional[str]:
                 return extracted
 
     # Check global npm node_modules if npm is on PATH
-    npm_cmd = shutil.which("npm")
+    npm_cmd = safe_which("npm")
     if npm_cmd:
         try:
             no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -315,7 +432,7 @@ def _discover_codex_exe() -> Optional[str]:
 
     if os.name == "nt":
         # 1. Prefer native Windows `.exe` (MSIX Codex Desktop or native binary on PATH) over `.cmd` batch shims
-        found = shutil.which("codex.exe")
+        found = safe_which("codex.exe")
         if found and Path(found).is_file():
             return str(Path(found).resolve())
 
@@ -333,10 +450,13 @@ def _discover_codex_exe() -> Optional[str]:
 
         # Fallback via PowerShell Get-AppxPackage (WindowsApps blocks root directory listing for standard users)
         try:
+            ps_exe = system_exe("powershell.exe")
+            if not ps_exe:
+                raise FileNotFoundError("powershell.exe")
             no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             r = subprocess.run(
                 [
-                    "powershell.exe",
+                    ps_exe,
                     "-NoProfile",
                     "-Command",
                     "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
@@ -367,7 +487,7 @@ def _discover_codex_exe() -> Optional[str]:
             if npm_codex.is_file():
                 return str(npm_codex.resolve())
 
-        found_any = shutil.which("codex")
+        found_any = safe_which("codex")
         if found_any:
             p = Path(found_any)
             if p.suffix.lower() in (".exe", ".cmd", ".bat") and p.is_file():
@@ -379,7 +499,7 @@ def _discover_codex_exe() -> Optional[str]:
             if p.with_suffix(".cmd").is_file():
                 return str(p.with_suffix(".cmd").resolve())
     else:
-        found = shutil.which("codex")
+        found = safe_which("codex")
         if found and Path(found).is_file():
             return str(Path(found).resolve())
         for mac_linux_cand in (
@@ -446,8 +566,8 @@ def load_overrides() -> Dict[str, Any]:
 
 def agent_auto_sync_enabled(agent_id: str, overrides: Optional[Dict[str, Any]] = None) -> bool:
     configured = load_overrides() if overrides is None else overrides
-    if agent_id == "opencode":
-        return configured.get("auto_sync_opencode") is True
+    if agent_id in ("opencode", "minimax-code", "qwen-code", "kimi-code", "gemini-cli", "codebuddy", "cursor"):
+        return configured.get(f"auto_sync_{agent_id}") is True
     return configured.get(f"auto_sync_{agent_id}") is not False
 
 
@@ -482,9 +602,14 @@ def save_overrides(data: Dict[str, Any]) -> Dict[str, Any]:
         tmp = CONFIG_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, CONFIG_FILE)
-    # Listener and desktop toggles cannot change executable locations.
+    # Listener, desktop, and update preference toggles cannot change executable locations.
     # Re-scanning WindowsApps on every such click can stall the HTTP response.
-    if any(k != "codex_open_completed" and not k.startswith("auto_sync_") for k in data):
+    if any(
+        k != "codex_open_completed"
+        and not k.startswith("auto_sync_")
+        and not k.startswith("update_")
+        for k in data
+    ):
         clear_discovery_cache()
     return current
 
@@ -505,6 +630,18 @@ def _os_documents_candidates() -> List[Path]:
         except Exception:
             pass
     out.append(Path.home() / "Documents")
+    if os.name != "nt" and sys.platform != "darwin":
+        xdg_dirs = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "user-dirs.dirs"
+        if xdg_dirs.is_file():
+            try:
+                for line in xdg_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r'^\s*XDG_DOCUMENTS_DIR\s*=\s*"([^"]+)"', line)
+                    if m:
+                        raw_dir = m.group(1).replace("$HOME", str(Path.home()))
+                        out.insert(0, Path(os.path.expandvars(raw_dir)))
+                        break
+            except OSError:
+                pass
     return out
 
 
@@ -550,6 +687,48 @@ def resolve_safe_workspace_dir(*subparts: str) -> Path:
     return fallback.resolve()
 
 
+def validate_loopback_console_url(url: str) -> str:
+    """Ensure plugin/mount consoleUrl is strictly local HTTP loopback to prevent Bearer token exfiltration."""
+    from urllib.parse import urlparse
+
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("控制台地址必须是本机回环 HTTP 地址（127.0.0.1 / localhost / [::1]）")
+    if parsed.username or parsed.password:
+        raise ValueError("控制台地址不得包含认证信息")
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("控制台端口超出有效范围")
+    return raw
+
+
+def _safe_resolved_path(raw_value: Any, fallback: Path) -> str:
+    if isinstance(raw_value, str) and raw_value.strip() and not any(ord(c) < 32 for c in raw_value):
+        cleaned = raw_value.strip()
+        if not cleaned.startswith("\\\\") and not cleaned.startswith("//"):
+            try:
+                p = Path(cleaned).expanduser()
+                if p.is_absolute() and ".." not in p.parts:
+                    return str(p.resolve())
+            except (OSError, ValueError):
+                pass
+    return str(fallback.expanduser().resolve())
+
+
+def _safe_override_exe(raw_value: Any, fallback: Optional[str]) -> Optional[str]:
+    if isinstance(raw_value, str) and raw_value.strip() and not any(ord(c) < 32 for c in raw_value):
+        cleaned = raw_value.strip()
+        if not cleaned.startswith("\\\\") and not cleaned.startswith("//"):
+            try:
+                p = Path(cleaned).expanduser()
+                if p.is_absolute() and ".." not in p.parts and not p.is_symlink():
+                    return str(p.resolve())
+            except (OSError, ValueError):
+                pass
+    return fallback
+
+
 def get_config() -> Dict[str, Any]:
     overrides = load_overrides()
     dsh_home = overrides.get("dsh_home") or os.environ.get("DSH_HOME") or str(Path.home() / ".dsh")
@@ -564,19 +743,19 @@ def get_config() -> Dict[str, Any]:
         "bridge_root": str(ROOT),
         "state_dir": str(STATE_DIR),
         "config_file": str(CONFIG_FILE),
-        "db_path": str(Path(db_path).expanduser().resolve()),
-        "receipts_dir": str(Path(receipts_dir).expanduser().resolve()),
+        "db_path": _safe_resolved_path(db_path, DEFAULT_DB_PATH),
+        "receipts_dir": _safe_resolved_path(receipts_dir, DEFAULT_RECEIPTS_DIR),
         "host": host,
         "port": port,
         "console_url": f"http://{host}:{port}",
-        "python_exe": overrides.get("python_exe") or _cached_discover("python_exe", _discover_python) or "python",
-        "node_exe": overrides.get("node_exe") or _cached_discover("node_exe", _discover_node),
-        "dsh_entry": overrides.get("dsh_entry") or _cached_discover("dsh_entry", _discover_dsh_entry),
-        "dsh_home": str(Path(dsh_home).expanduser().resolve()),
-        "codex_exe": overrides.get("codex_exe") or _cached_discover("codex_exe", _discover_codex_exe),
-        "codex_home": str(Path(codex_home).expanduser().resolve()),
+        "python_exe": _safe_override_exe(overrides.get("python_exe"), None) or _cached_discover("python_exe", _discover_python) or "python",
+        "node_exe": _safe_override_exe(overrides.get("node_exe"), None) or _cached_discover("node_exe", _discover_node),
+        "dsh_entry": _safe_override_exe(overrides.get("dsh_entry"), None) or _cached_discover("dsh_entry", _discover_dsh_entry),
+        "dsh_home": _safe_resolved_path(dsh_home, Path.home() / ".dsh"),
+        "codex_exe": _safe_override_exe(overrides.get("codex_exe"), None) or _cached_discover("codex_exe", _discover_codex_exe),
+        "codex_home": _safe_resolved_path(codex_home, Path.home() / ".codex"),
         "codex_open_completed": overrides.get("codex_open_completed") is True,
-        "agy_config_dir": str(Path(agy_config).expanduser().resolve()),
+        "agy_config_dir": _safe_resolved_path(agy_config, Path.home() / ".gemini" / "config"),
         "max_hops": int(overrides.get("max_hops", 3)),
         "max_payload_chars": int(overrides.get("max_payload_chars", 200_000)),
         "default_timeout_sec": int(overrides.get("default_timeout_sec", 600)),

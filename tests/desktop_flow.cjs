@@ -31,7 +31,8 @@ const assert = require("node:assert/strict");
     return res.json();
   };
   try {
-    await page.goto(origin);
+    const boot = process.env.MESH_BOOTSTRAP_TOKEN ? "/?bootstrap=" + encodeURIComponent(process.env.MESH_BOOTSTRAP_TOKEN) : "";
+    await page.goto(origin + boot);
     if (process.argv[3] === "--compare") {
       const [one, quick, full] = process.argv.slice(4);
       await action("select-mission",one).click();

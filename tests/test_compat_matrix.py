@@ -1,4 +1,4 @@
-"""Offline contract matrix for 18 catalog IDs. No native client is started."""
+"""Offline contract matrix for 20 catalog IDs. No native client is started."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +13,7 @@ AGENTS = (
     "antigravity", "codex", "dsh", "claude-code", "cursor", "opencode",
     "ds-bot", "vscode", "codebuddy", "codebuddy-pro", "gemini-cli", "windsurf",
     "cline", "roo-code", "trae", "zed", "kimi-code", "qwen-code",
+    "minimax-code", "devin",
 )
 
 

@@ -11,10 +11,13 @@ from pathlib import Path
 class _Proxy:
     """Bounded socket-like stream over the official CLI proxy, including on Windows."""
     def __init__(self, exe, home):
+        env = {**os.environ, "CODEX_HOME": str(home)}
+        for k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
+            env.pop(k, None)
         self.proc = subprocess.Popen([str(exe), "app-server", "proxy"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, "CODEX_HOME":str(home)}, bufsize=0)
+            env=env, bufsize=0)
         self.timeout = 4
         self.buffer = bytearray()
         self.chunks = queue.Queue()

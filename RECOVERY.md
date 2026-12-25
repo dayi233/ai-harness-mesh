@@ -29,7 +29,7 @@ if (!$restored.ok -or $restored.sha256 -ne $saved.sha256) { throw '还原校验�
 ```
 
 3. 对照 **备份时** 的 `counts`、摘要和完整性结果。如果备份期间仍有新消息，首次检查的计数可能不同。快照只作保留，演练或升级使用还原副本。
-4. `db-info`、`db-backup`、`db-restore` 不启动工作线程。首次由普通 Mesh 功能打开旧库时，程序会在事务中应用新增表并写入版本记录。未带版本记录的旧库显示修订号 0，本版为 1。不能识别的将来版本会被拒绝。
+4. `db-info`、`db-backup`、`db-restore` 不启动工作线程。首次由普通 Mesh 功能打开旧库时，程序会在事务中应用新增表并写入版本记录。未带版本记录的旧库显示修订号 0，1.8.x 为 1，2.0.0 为 2。不能识别的将来版本会被拒绝。离线导出脱敏诊断包可执行 `.\AI-Harness-Mesh.exe --cli diagnostics --out bundle.zip`（源码版 `python bridge_cli.py diagnostics --out bundle.zip`）；零计费协议与适配器自测可执行 `.\AI-Harness-Mesh.exe --cli adapter-selftest`（源码版 `python bridge_cli.py adapter-selftest`）。
 5. 确认旧实例和自动监听器均已停止，先检查原生会话是否仍在处理。还原的旧队列可能包含后来已经完成的工作。核对待处理项、目录授权和绑定后，再决定是否在专用配置中启用副本。避免两套配置同时使用同一份任务、工作树或宿主会话。
 
 ## 源码命令与回退

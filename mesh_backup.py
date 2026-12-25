@@ -12,7 +12,7 @@ import time
 from contextlib import closing
 from typing import Any
 
-SCHEMA_REVISION = 1
+SCHEMA_REVISION = 2
 _REQUIRED = {
     "messages": {"message_id", "thread_id", "sender", "recipient", "body", "delivery_status"},
     "threads": {"thread_id", "title", "status"},
@@ -47,6 +47,22 @@ def _check_mesh(conn: sqlite3.Connection) -> int:
         fields = {r[1] for r in conn.execute("PRAGMA table_info(mission_disputes)")}
         if not {"entry_id", "claim_a", "claim_b", "verification_method"} <= fields:
             raise ValueError("Invalid Mesh mission_disputes structure.")
+    if "adapter_capabilities" in tables:
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(adapter_capabilities)")}
+        if not {"agent_id", "protocol_version", "adapter_version", "capabilities_json"} <= fields:
+            raise ValueError("Invalid Mesh adapter_capabilities structure.")
+    if "mission_stages" in tables:
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(mission_stages)")}
+        if not {"stage_id", "mission_id", "stage_order", "stage_type", "status"} <= fields:
+            raise ValueError("Invalid Mesh mission_stages structure.")
+    if "subtasks" in tables:
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(subtasks)")}
+        if not {"subtask_id", "mission_id", "assignee", "status"} <= fields:
+            raise ValueError("Invalid Mesh subtasks structure.")
+    if "cancel_requests" in tables:
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(cancel_requests)")}
+        if not {"cancel_id", "thread_id", "agent_id", "status"} <= fields:
+            raise ValueError("Invalid Mesh cancel_requests structure.")
     for table, required in _REQUIRED.items():
         if table not in tables or not required <= {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
             raise ValueError(f"Not a supported Mesh database (missing {table} structure).")
@@ -93,7 +109,14 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _check_destination(target: Path) -> None:
+def _check_destination(target: Path, raw_dest: str = "") -> None:
+    if raw_dest and (any(ord(c) < 32 for c in raw_dest) or raw_dest.startswith("\\\\") or raw_dest.startswith("//")):
+        raise ValueError("Choose a local database path, not a network UNC path.")
+    if str(target).startswith("\\\\") or str(target).startswith("//"):
+        raise ValueError("Choose a local database path, not a network UNC path.")
+    for anc in (target, target.parent):
+        if anc.is_symlink() or (hasattr(anc, "is_junction") and anc.is_junction()):
+            raise ValueError("Destination must not be a symlink or junction.")
     if (not target.name or target.name.lower().endswith(_SIDECARS)
             or (os.name == "nt" and (":" in target.name or target.name.endswith((" ", "."))))):
         raise ValueError("Choose a new database filename, not a SQLite sidecar.")
@@ -104,9 +127,10 @@ def _check_destination(target: Path) -> None:
 def copy_database(source: Path | str, destination: Path | str, *, restore: bool = False,
                   expected_sha256: str | None = None) -> dict[str, Any]:
     """Copy committed rows, including WAL, using a private staged file and no-clobber publication."""
+    raw_dest = str(destination or "").strip()
     source = Path(source).expanduser().resolve(strict=True)
-    target = Path(destination).expanduser().absolute()
-    _check_destination(target)
+    target = Path(raw_dest).expanduser().absolute()
+    _check_destination(target, raw_dest)
     if expected_sha256 is not None:
         if not restore or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
             raise ValueError("Supply a 64-character SHA-256 from db-backup when restoring.")

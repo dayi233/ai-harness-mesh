@@ -111,7 +111,26 @@ def send(bus, payload):
             # One submission may create several independent inbox deliveries.
             conn.executemany("INSERT INTO directive_batches(message_id,batch_id) VALUES(?,?)",
                              [(msg["message_id"], messages[0]["message_id"]) for msg in messages])
+    from mesh_workflows_v2 import build_dispatch_packet
+    from mesh_readiness import evaluate_agent_readiness
+    mid_val = mission["mission_id"] if mission else ""
+    packets = []
+    for m in messages:
+        rcpt = m["recipient"]
+        ps = bus.get_peer_session(m["thread_id"], rcpt) if rcpt not in ("user", "broadcast") else None
+        rd = evaluate_agent_readiness(bus, rcpt) if rcpt not in ("user", "broadcast") else None
+        packets.append(build_dispatch_packet(
+            mission_id=mid_val,
+            thread_id=m["thread_id"],
+            stage="directive_followup",
+            attempt_id=m["message_id"],
+            agent_id=rcpt,
+            session_id=(ps or {}).get("native_session_id", ""),
+            attachments=files,
+            readiness=rd,
+        ))
     return {"ok": True, "message": messages[0], "count": len(messages),
+            "dispatch_packets": packets,
             "deliveries":[{"recipient":m["recipient"],"message_id":m["message_id"],
                            "input_modes":input_modes(m["recipient"], files)} for m in messages]}
 
@@ -169,9 +188,11 @@ def member_dispatch(bus, mission_id, payload):
         else:
             conn.executemany("DELETE FROM member_holds WHERE thread_id=? AND agent_id=?",
                              [(thread,a) for a in changed])
+            active_phase = {"proposing": "proposal", "reviewing": "review"}.get(mission["status"])
             for job in bus.list_jobs(mission_id):
                 agent, phase = job["agent"], job["phase"]
-                if job["mode"] != "headless" or job["status"] != "queued" or agent not in changed:
+                if (job["mode"] != "headless" or job["status"] != "queued"
+                        or agent not in changed or phase != active_phase):
                     continue
                 policy = bus.get_mission_policy(mission_id)
                 prompt = (_proposal_prompt(mission, agent, workflow_mode=policy["workflow_mode"])
@@ -282,7 +303,7 @@ def annotate(bus, detail):
 
 
 def cancel_active_turn(bus, thread_id: str, agent_id: str, codex_worker, cli_worker):
-    """Cancel an in-flight turn on hosts that expose native interrupt or local subprocess stop."""
+    """Cancel an in-flight turn on hosts that expose native interrupt, local subprocess stop, or Protocol v2 cancel."""
     if not thread_id or not bus.get_thread(thread_id):
         raise ValueError("会话不存在")
     aid = str(agent_id or "").strip().lower()
@@ -292,12 +313,47 @@ def cancel_active_turn(bus, thread_id: str, agent_id: str, codex_worker, cli_wor
             "reason": "当前无正在进行的 Codex 推理",
         }
         return res, (200 if res.get("ok") else 409)
-    if aid in ("claude-code", "opencode"):
+    from cli_stream_bridge import ALL_CLI_STREAM_AGENTS
+    if aid in ALL_CLI_STREAM_AGENTS:
         res = cli_worker.cancel_active_turn(aid, thread_id) if hasattr(cli_worker, "cancel_active_turn") else {
             "ok": False, "cancelled": False, "agent_id": aid, "host_confirmed": False,
             "reason": f"当前无正在进行的 {aid} 推理",
         }
         return res, (200 if res.get("ok") else 409)
+    # Protocol v2 HTTP adapters (including DSH Cordis v2.0 plugin and ModelAdapter v2 hosts)
+    handshakes = bus.list_adapter_handshakes() if hasattr(bus, "list_adapter_handshakes") else {}
+    hs = handshakes.get(aid) or {}
+    supports_http_cancel = aid == "dsh" or bool((hs.get("capabilities") or {}).get("mid_turn_cancel"))
+    if supports_http_cancel:
+        streams = [ls for ls in bus.list_live_streams(thread_id) if ls.get("agent_id") == aid]
+        if not streams:
+            return {
+                "ok": False, "cancelled": False, "supported": True, "agent_id": aid,
+                "host_confirmed": False, "reason": f"当前无正在进行的 {aid} 推理",
+            }, 409
+        in_reply_to = str(streams[0].get("in_reply_to") or "")
+        req = bus.queue_cancel_request(thread_id, aid, in_reply_to=in_reply_to)
+        # Wait briefly (up to 4s) for the live plugin poll to acknowledge native host abort.
+        deadline = time.monotonic() + 4.0
+        final = req
+        while time.monotonic() < deadline:
+            cur = bus.get_cancel_request(req["cancel_id"])
+            if cur and cur["status"] in ("confirmed", "unsupported", "failed"):
+                final = cur
+                break
+            time.sleep(0.15)
+        confirmed = final["status"] == "confirmed"
+        return {
+            "ok": confirmed or final["status"] in ("pending", "delivered"),
+            "cancelled": confirmed,
+            "queued": final["status"] in ("pending", "delivered"),
+            "supported": final["status"] != "unsupported",
+            "cancel_id": req["cancel_id"],
+            "agent_id": aid,
+            "host_confirmed": confirmed,
+            "detail": final.get("detail") or "",
+            "billing_warning": "已向宿主发送中止指令；上游模型已产生的计费仍以服务商为准。",
+        }, (200 if final["status"] in ("confirmed", "pending", "delivered") else 409)
     return {
         "ok": False, "cancelled": False, "supported": False, "agent_id": aid, "host_confirmed": False,
         "error": "该客户端暂不支持从 Mesh 中止正在进行的本轮推理，请在原客户端确认",

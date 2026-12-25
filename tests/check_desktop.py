@@ -55,7 +55,14 @@ def wait_ready(process, url, directory, version):
         except OSError:
             time.sleep(.25)
             continue
-        check(data["version"]==version and Path(data["install_root"])==directory, "EXE instance mismatch")
+        import hashlib as _hl
+        expected_hash = _hl.sha256(str(directory.resolve()).encode("utf-8")).hexdigest()
+        same_root = (
+            data.get("install_root_sha256") == expected_hash
+            if "install_root_sha256" in data
+            else Path(data.get("install_root", ".")).resolve() == directory.resolve()
+        )
+        check(data["version"]==version and same_root, "EXE instance mismatch")
         return
     raise TimeoutError("Isolated EXE not ready")
 
@@ -150,8 +157,10 @@ def run(temp):
                                    f"{err.decode('utf-8', errors='replace')[-900:]} {detail}")
         print("duplicate launch seconds", round(time.monotonic()-start,2), flush=True)
         wait_ready(process, url, app, version)
+        tok = (home / "state" / "ui-session.token").read_text(encoding="utf-8").strip() if (home / "state" / "ui-session.token").is_file() else ""
+        run_env = {**browser_env, "MESH_BOOTSTRAP_TOKEN": tok}
         script = str(ROOT / "tests/desktop_flow.cjs")
-        with subprocess.Popen([node, script, url], cwd=ROOT, env=browser_env) as browser_test:
+        with subprocess.Popen([node, script, url], cwd=ROOT, env=run_env) as browser_test:
             try:
                 simulate(bus, browser_test, supported)
             finally:
@@ -184,7 +193,8 @@ def run(temp):
             ids.append(draft["mission_id"])
             recovered.save_mission_policy(ids[-1], workflow_mode=mode, include_review=n==3,
                                           auto_advance=False)
-        result = subprocess.run([node, script, url, "--compare", *ids], cwd=ROOT, env=browser_env,
+        tok2 = (home / "state" / "ui-session.token").read_text(encoding="utf-8").strip() if (home / "state" / "ui-session.token").is_file() else ""
+        result = subprocess.run([node, script, url, "--compare", *ids], cwd=ROOT, env={**browser_env, "MESH_BOOTSTRAP_TOKEN": tok2},
                                 capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW)
         check(result.returncode==0 and b"PASS three-mode comparison" in result.stdout,
               "Comparison check failed. "+result.stderr.decode("utf-8",errors="replace")[-1200:])

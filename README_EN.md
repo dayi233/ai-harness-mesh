@@ -1,83 +1,175 @@
 # AI Harness Mesh
 
-**v1.8.3 · Windows x64 Release**　[中文](README.md) · [MITNC-1.0](LICENSE) · [Release notes](RELEASE-1.8.3.md) · [Test record](TEST-REPORT-1.8.3.md)
+**v2.0.0 · Cross-Platform Multi-Agent Collaboration Console**
 
-Give one brief to several local coding assistants. They submit proposals, review each other’s work and receive a charter that you approve. Check the lead’s reply and the actual result before accepting a mission. Mesh stores collaboration history locally. Each client may send the brief, attachments or context to its provider and incur charges.
+[中文](README.md) · [MITNC-1.0](LICENSE) · [Release Notes](RELEASE-2.0.0.md) · [Test Record](TEST-REPORT-2.0.0.md) · [Client Matrix](CLIENT-MATRIX.md) · [Test Guide](TESTING.md) · [Security](SECURITY.md)
 
-**Validation scope.** This release passed both live real-client checks and isolated multi-environment suites: live **Codex** completed read-only replies, native mid-turn cancellation (`turn/interrupt`, zero forged replies), same-session continuation, and multi-round live **Antigravity ↔ Codex** Mesh consultation; **DSH Web** wrote, adopted and rolled back a file, while **DSH headless** passed 3-turn isolated resume with model/effort switching; **Cursor** passed live GUI MCP (23 tools) and a 2-turn `bridge_status`/`bridge_inbox` chat, and **VS Code** passed native `MCP: List Servers` startup (`Running`, 23 tools) alongside existing MCP servers; **WSL 2 Ubuntu 22.04** validated real Linux Codex + DSH Web across all three parallel-write scenarios (independent files, conflict block, and mid-turn exit blocking partial adoption). Windows Codex native writes and Antigravity global desktop default write-back remain host-bounded. See the [client matrix](CLIENT-MATRIX.md) and [test record](TEST-REPORT-1.8.3.md).
+Give one brief to multiple local AI coding assistants so they can analyze independently, cross-review, or develop in isolated Git worktrees using their own native accounts, tools, and sessions—while you verify evidence, approve write scopes, and accept deliverables from one local console. Mesh stores orchestration state locally in SQLite WAL; connected clients may send prompts or attachments to their respective model providers and incur charges.
 
-**Connection checks.** Start DSH Web or Desktop once to initialize a profile. Mesh can then detect the saved configuration while the client is closed. Automatic pickup requires a running client. If it is already open, compare the home directory, profile, console address and heartbeat in Settings. Antigravity checks the local service separately from MCP and pauses pickup on disconnection.
+![AI Harness Mesh Core Collaboration Console](docs/screenshots/console-mission.png)
 
-## Try it
+> **Quick Navigation**
+> - [1. Interface Preview](#1-interface-preview) ([Console & Quick Switcher](#11-collaboration-console--quick-model-switcher) · [20-Client Hub](#12-20-client-discovery--one-click-onboarding) · [Workflows & Arbitration](#13-v20-workflows-per-claim-review--arbitration) · [Settings & Diagnostics](#14-settings-drawer-protocol-v2--diagnostic-bundles))
+> - [2. Quick Start](#2-quick-start) ([Launch Options](#21-launch-options) · [Four-Step Walkthrough](#22-four-step-first-mission) · [Language Switch](#23-bilingual-ui-switch))
+> - [3. Client Support & Model Controls](#3-client-support--model-controls) ([20-Client Support Tiers](#31-20-client-support-overview) · [Model & Effort Scopes](#32-model--effort-control-scopes))
+> - [4. Core Features (Categorized)](#4-core-features-categorized) ([6 Workflow Modes](#41-six-workflow-modes--background-orchestrator) · [Readiness & Mid-Turn Control](#42-unified-readiness-native-cancel--in-flight-guidance) · [Evidence & Cost Comparison](#43-evidence-arbitration--cost-comparison) · [Mounts, Attachments & Worktrees](#44-folder-mounts-attachments--git-worktree-isolation) · [Protocol v2 & MCP](#45-protocol-v2--25-tool-mcp))
+> - [5. Upgrades, Validation Scope & Roadmap](#5-upgrades-validation-scope--roadmap) ([Upgrades, Update Alerts & Rollback](#51-upgrades-optional-update-alerts--database-recovery) · [Validation Scope & Roadmap](#52-validation-scope--roadmap) · [Feedback & License](#53-feedback-acknowledgements--license))
 
-**Switch languages.** The console opens in Simplified Chinese the first time. Select **EN** in the top bar for English or **中文** to switch back. The same control appears in **Settings → Connections → Language**. The browser remembers your preference at the same console address. Changing languages keeps drafts and attachments intact. Task content, responses, model IDs and some host diagnostics stay in their original language.
+---
 
-1. Extract the entire Windows package to a stable directory. Keep the plugin folder beside `AI-Harness-Mesh.exe` and double-click the executable. The binary is unsigned. Verify its SHA-256 before running it. For the source distribution, use Python 3.10+ and run `python app_launcher.py` from the project root. Add `--browser` for browser mode. The default URL is `http://127.0.0.1:8765`.
-   For PDF previews and shared Codex sessions in the source build, run `python -m pip install pypdf==6.21.4 websocket-client==1.8.0` in the same Python environment. DOCX previews use the standard library.
-2. Install and sign into the clients you want to use. Connect only those clients in the agent hub. Registration changes host configuration. Restart the relevant clients and check the registration, heartbeat and model catalog in Settings.
-3. Choose manual progression and a disposable project. Ask two clients to verify a stock count starting at 32, adding 15 and removing 9, with a reverse calculation and a way to prevent double counting. Specify read-only work with no tools. Review both proposals, start peer review, choose a lead, leave write grants empty and approve.
-4. Expect 47 then 38, a check back to 32 and a concrete rule such as unique transaction IDs. A reply can describe a failure. Verify the outcome before clicking acceptance.
+## 1. Interface Preview
 
-## Client support
+### 1.1 Collaboration Console & Quick Model Switcher
 
-Native conversation support means actual proposals and follow-up reviews were returned from bound client sessions. Model controls have separate scopes. Discovery covers 18 client types. Registration, recent listener activity and a completed task are different checks.
+Inspect threaded replies, phase progress, and pre-dispatch readiness checks in one workspace. Selecting a recipient exposes its model/effort controls directly under the composer—including Antigravity's official public tier aliases (`pro` / `flash` / `flash_lite`) and pinned favorite model IDs—without opening the settings drawer.
 
-| Client | Conversation support | Model and effort controls |
+*(Shown in hero screenshot above)*
+
+### 1.2 20-Client Discovery & One-Click Onboarding
+
+Automatically scans 20 local AI coding clients and performs surgical MCP/plugin/skill mounting and clean uninstall without overwriting unrelated user settings.
+
+![Local Agent Hub](docs/screenshots/agent-hub.png)
+
+### 1.3 v2.0 Workflows, Per-Claim Review & Arbitration
+
+The **Evidence & Claims** tab brings together honest run metrics, cross-mission comparison, **v2.0 customizable pipeline stages / master-slave read-only subtasks**, and **side-by-side dispute comparison with independent read-only arbitration** (majority vote never replaces verification).
+
+![Metrics and v2.0 Pipeline Stages & Subtasks](docs/screenshots/evidence-workflows.png)
+
+![Per-Claim Verification and Dispute Arbitration](docs/screenshots/dispute-arbitration.png)
+
+### 1.4 Settings Drawer, Protocol v2 & Diagnostic Bundles
+
+Daily controls stay compact; expanding **Advanced settings & diagnostics** reveals probe paths, live heartbeats, **Protocol v2 capability badges**, runtime plugin version drift alerts, and one-click redacted JSON or `.zip` diagnostic bundle export.
+
+![Settings Drawer and Protocol v2 Capabilities](docs/screenshots/settings-diagnostics.png)
+
+---
+
+## 2. Quick Start
+
+### 2.1 Launch Options
+
+| Mode | Steps | Optional Dependencies |
 |---|---|---|
-| OpenAI Codex | Native app-server sessions, streaming, native mid-turn cancellation (`turn/interrupt`) with same-session continuation, and image input. The console retains the mission session through acceptance | Client defaults, loaded bound sessions and explicitly selected shared sessions. Independent unsent desktop choices remain outside this scope |
-| Google Antigravity | Sidecar with live Antigravity ↔ Codex Mesh consultation and in-window guidance sync. The CLI directory and local history are separate | Dispatch an ID or opt in to CLI default synchronization. Effort requires matching model variants. Global desktop default write-back remains host-bounded |
-| DeepSeek Harness | Native Web Cordis integration plus isolated 3-turn `headless` resume with model/effort switching. Desktop requires separate checks | Host-reported defaults and session settings. Installed and development Web clients switched models against a local test provider |
-| Claude Code | Read-only CLI, two-turn sessions, streaming, native mid-turn cancellation (subprocess termination + resume), HTTP 400 recovery, and image delivery tested on two versions with a local provider | User defaults and version-specific per-model effort. Environment overrides block edits. Active desktop selections stay separate |
-| OpenCode | Read-only CLI. Automatic pickup is off by default. Two versions resumed a conversation, passed native mid-turn cancellation, HTTP 400 recovery, and sent native images | Explicit, enabled models in user JSON or JSONC. Mesh saves a variant per model for its own requests. Client defaults only store the model |
-| DS Bot | Explicit text chat with a chosen Bot on the local API. Reconnect and HTTP 400 recovery tested on 0.4.13. Check existing host tool grants first | Does not modify model or effort. Cordis registration and dedicated chat are independent |
-| Cursor and VS Code | Live GUI MCP verified: Cursor loaded 23 tools green and completed a 2-turn `bridge_status`/`bridge_inbox` chat; VS Code started `harness_bridge` natively (`Running`, 23 tools) alongside existing MCP servers | Manual MCP pickup; model selection remains managed by each IDE |
-| Kimi Code and Qwen Code | Native CLI sessions retained context across two local model turns. Both requested MCP initialization and tools/list | Manual pickup in Mesh. Automatic delivery and live model settings remain unverified |
-| Gemini CLI | Listed the registration but disabled the server in an untrusted folder | No model call |
-| WorkBuddy, WorkBuddy AI, Windsurf, Cline, Roo Code, Trae and Zed | Tested profile edits, generated server commands and removal with temporary profiles | Host sessions remain unverified |
+| **Windows Standalone Package** | Verify `SHA256SUMS.txt`, extract `ai-harness-mesh-2.0.0-windows-x64.zip` keeping `dsh-plugin-harness-bridge/` beside the exe, and double-click `AI-Harness-Mesh.exe` | No Python required (binary is unsigned) |
+| **Cross-Platform Source** | Run `python app_launcher.py` (or `--browser`) with Python 3.10+ from the repo root; default URL `http://127.0.0.1:8765` | For PDF text preview & shared Codex sessions: `python -m pip install pypdf==6.21.4 websocket-client==1.8.0` (DOCX uses stdlib) |
 
-## Model settings
+### 2.2 Four-Step First Mission
 
-- The scope below the model and effort controls identifies which setting you are editing. A session acknowledgement, a selected option and an execution report carry different information. Missing values remain unconfirmed.
-- Open the Codex advanced settings to choose an explicitly loaded session on the same service. Reloading the same tab rechecks that ID. If it is no longer available, choose another session or explicitly return to defaults. The optional source integration uses `websocket-client==1.8.0`.
-- Check the DSH plugin in advanced settings and restart the Web host after updating. The normal card offers an update when the plugin check reports a problem.
-- Antigravity has separate switches for reply sync and active dispatch. You can specify a model ID or link the standalone CLI preference. Mesh refreshes the catalog before writing the default and verifies the saved value. Refresh after account or configuration changes. When dispatch is unavailable, confirm whether to queue a request. Verify the independent desktop selection in the host. See [adapter notes](ADAPTERS.md).
+1. **Connect only the clients you need**: Sign into each host first, toggle two assistants on in **Agent Hub**, restart the hosts, and confirm registration, heartbeats, and model catalogs in **Settings → Connections**.
+2. **Create a read-only brief**: Choose manual progression, skip folder mounts, and run a bounded verification task:
+   > A stock count starts at 32, adds 15, and removes 9. Report the intermediate and final counts, reverse-check back to 32, and propose one concrete rule to prevent double counting. Read-only, no tools.
+3. **Collect proposals & approve a read-only charter**: Verify senders, optionally run peer review, choose a lead in **Charter**, leave write grants empty, and approve.
+4. **Verify actual output before acceptance**: Confirm `47`, `38`, reverse check `32`, and a concrete idempotency rule before clicking **Accept & Resolve**.
 
-## Review code changes
+### 2.3 Bilingual UI Switch
 
-1. Use a trusted Git repository with an initial commit. Mount it as a write candidate and add a separate read-only reference directory. Keep an unrelated uncommitted file to check preservation.
-2. Approve an existing directory for each writer in the charter. Open the changes tab and create a worktree for each member. Confirm the exact directory and dispatch separately. Creating a worktree does not invoke a model. Each DSH session supports one approved directory. Other hosts without controlled dispatch require manual edits in the worktree.
-3. Review file lists, conflicts and diffs before applying a change. A change since preview requires a fresh review. Test results are linked to the reviewed content. Tests run project code locally. Run only trusted commands and projects.
-4. Apply one member’s changes at a time and test the main checkout. File verification checks for a nonempty file and compares read-only folder snapshots. Review contents yourself. Finish pending work and decide how to handle outstanding changes before accepting the mission. Rollback checks that the reverse patch can be applied. Discard removes the member checkout and temporary branch.
-   Standard `unittest` and `pytest` runs must show a real pass. Help, collection only, zero tests, a fully skipped run or a missing summary cannot satisfy this check. Inspect the host report when a sandbox fails or a writing turn produces no reviewable change.
-5. Without Git or an initial commit, only one member keeps a write grant, with preference for the lead. Windows Codex writes remain experimental. Start with read-only tasks and verify the actual files before any retry.
+The console defaults to Simplified Chinese and switches instantaneously between **EN** and **中文** via the top bar or **Settings → Connections → Language**. Translations ship offline (no external translation calls); drafts, attachments, messages, and raw model IDs stay intact.
 
-## Collaboration features
+---
 
-- Choose a single member, quick review or full team. Server-side progression continues while the local service runs, even if you close the browser tab. Write grants and final acceptance require a person. Review can pause for long replies or unavailable participants.
-- Compare independent proposals and optional anonymous reviews. Track evidence, separate findings and decisions, link two opposing claims with expandable source text and verification steps, isolate unsent drafts per mission, and guard concurrent claim updates with `expected_updated_at`. Failed or interrupted worktree dispatches cannot be adopted directly. A replacement receives the current mission’s handoff. Retries check for active work and late replies.
-- The 23 MCP tools include read-only team/effort suggestions and worktree status. The console handles creation, write dispatch, applying changes, rollback and tests.
-- Pause future pickups for one, several or all mission members, or natively cancel an in-flight turn from the live stream card (`POST /api/thread/<tid>/cancel-turn`: Codex `turn/interrupt`, Claude Code / OpenCode subprocess stop, zero forged replies, same-session continuation; upstream charges remain governed by providers). You can quote a message or brief, preview the excerpt, send to selected members and withdraw an unclaimed follow-up. Acknowledgment, a reply and explicit reports of application are separate events. Members can report application now, deferral or non-application.
-- Open **Evidence & claims → Compare missions** and choose up to two other runs of the same task. The table reads their metrics without sending answers to participants. Refresh active runs manually. Closing the dialog clears your selections.
-- Elapsed time includes waiting. Per-job durations are cumulative. A group follow-up counts as one submission and several messages. A dash indicates missing grouping information in an old record. Reported turn tokens/costs from Claude Code and OpenCode are aggregated transparently (marking partial coverage when some requests lack reports), Codex last-request tokens are listed separately, and missing telemetry stays unknown. Check for duplicate claims before interpreting counts of verified or adopted findings.
-- Up to six nonempty files may total 12 MiB. Compatible Codex, Claude Code and OpenCode models can receive images. Preview UTF-8 text, code or logs up to 32 KiB in total. Select up to 12 PDF pages or extract visible DOCX body text. When sending the confirmed text excerpt, the original document stays local. Image-only PDFs need manual transcription. Encrypted files and unsupported structures are rejected for extraction. DS Bot chat accepts text only. ZIP selection supports 500 entries and 48 MiB expanded. Pending and shared files survive cleanup. Conversation text remains in history.
-- Preview a team suggestion based on selected members, readiness and task needs. Apply it to an editable draft. Request counts cover proposals, peer review and lead handoff. Token usage and cost remain unknown without host reports.
+## 3. Client Support & Model Controls
 
-## Upgrades and feedback
+### 3.1 20-Client Support Overview
 
-Close older instances and back up host settings and `~/.ai-harness-bridge`. Update registrations after moving files. Keep local databases, original logs, private screenshots, host backups and attachments out of issues and commits.
+> Installation detection, config mounting, recent heartbeat, and completed native replies are tracked separately. Full per-capability grades appear in [CLIENT-MATRIX.md](CLIENT-MATRIX.md) and [ADAPTERS.md](ADAPTERS.md).
 
-Use `db-info` for a read-only check, `db-backup` to save committed data including WAL and `db-restore` to verify a snapshot into a new inactive file. Keep attachments, worktrees, native sessions and client settings separately. See the [recovery guide](RECOVERY.md).
+| Tier | Clients | Integration & Verified Scope | Model & Effort Controls |
+|---|---|---|---|
+| **Native Session** | **OpenAI Codex** | `app-server` pickup, streaming, native `turn/interrupt` mid-turn cancel + resume, image input, desktop focus on acceptance | Read/write/readback for defaults, loaded bound sessions, and explicitly selected shared sessions (unsent desktop drafts excluded) |
+| **Native Session** | **Google Antigravity** | Sidecar sessions, cross-client Mesh consultation, in-window guidance sync; quick switcher in both composer & settings | Official public tiers (`pro`/`flash`/`flash_lite`) + pinned IDs + observed history + opt-in `agy` CLI catalog/default sync; global desktop default write-back remains host-bounded |
+| **Native Session** | **DeepSeek Harness (DSH)** | Native Web Cordis 4 plugin (pickup/pause/review/isolated worktree write); `headless` isolated multi-turn verified; Desktop awaits real-host run | Host-reported catalog, default & per-session selection with readback |
+| **Verified Read-Only CLI** | **Claude Code / OpenCode** | Read-only CLI streaming, same-session resume, process-tree mid-turn cancel, HTTP 400 recovery, native image input, usage reporting (OpenCode auto-pickup off by default) | Reads host catalogs/configs; writes supported defaults/efforts unless overridden by env |
+| **BYOK Verified CLI** | **MiniMax Code / Qwen Code / Kimi Code** | Auto-pickup off by default; official `mcode@0.9.2`, `qwen@0.31.0`, `kimi@2.11.0` passed real two-turn streaming & resume via DeepSeek BYOK (plus live token usage on MiniMax/Qwen) & process-tree cancel | Managed in host settings; Mesh does not rewrite model config |
+| **Dedicated Text Chat** | **DS Bot** | Explicit text chat on local API (0.4.13), reconnect & HTTP 400 recovery | Does not modify Bot model/effort defaults |
+| **Simulated Read-Only CLI** | **Gemini CLI / CodeBuddy / Cursor** | Auto-pickup off by default; verified official read-only flags, simulated two-turn streaming/usage/cancel & MCP mounting; live model calls pending | Managed in host settings |
+| **Standard MCP** | **VS Code / WorkBuddy AI / Windsurf / Cline / Roo Code / Trae / Zed / Devin** | Isolated surgical config mount, 25-tool stdio MCP handshake & clean removal verified; live GUI pickup awaits real-host verification | Manual MCP pickup; model managed by IDE |
 
-Help test DSH Desktop, other Antigravity models, Codex shared sessions and clients awaiting native validation. File a compatibility report or bug in GitHub Issues with versions, steps, expected and observed results, and reproducibility. Share only reviewed and redacted diagnostics. [Test guide](TESTING.md) · [Privacy](SECURITY.md)
+### 3.2 Model & Effort Control Scopes
 
-## Roadmap
+<details>
+<summary>Expand detailed model scope notes for Codex, DSH, and Antigravity</summary>
 
-- **1.8.x** — Verify Windows Codex writes and limits. Check DSH Desktop and Antigravity catalog accuracy across profiles.
-- **1.9.x** — Collect longer runs, upgrade and rollback evidence, and more native client results.
-- **2.0** — Evaluate stability, migrations and support on other platforms.
+- **Honest provenance**: Every selector shows its exact scope (`default` / `bound session` / `shared session` / `per-dispatch`). `readback_confirmed` is set only after a real write+readback roundtrip.
+- **Codex**: Open **Advanced settings & diagnostics** to connect explicitly loaded sessions on a shared app-server; tab reloads re-verify the chosen ID.
+- **DSH**: Healthy plugin checks hide the daily update button; upgrades can be re-triggered in advanced settings followed by a Web host restart.
+- **Antigravity**: Reply sync and active dispatch have separate switches. Without `agy` CLI installed, you can switch directly from the composer or settings using official `CreateConversation` tier aliases (`pro` / `flash` / `flash_lite`), pinned favorite IDs, observed history, or manual full IDs; installing official `agy` CLI unlocks the live catalog, lossless effort variants, and optional CLI default sync.
 
-## Acknowledgements
+</details>
 
-Magpie informed the design of client discovery and onboarding. Open-source Harness architectures helped shape the requirements for task planning, collaboration and handoff.
+---
 
-[Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 License](LICENSE)
+## 4. Core Features (Categorized)
+
+### 4.1 Six Workflow Modes & Background Orchestrator
+
+| Mode | Best For | Progression |
+|---|---|---|
+| `single` | Simple fixes, solo Q&A | Single participant → human acceptance |
+| `quick_review` | Targeted hardware/math/diff checks | Parallel independent review → skips peer review |
+| `full_team` | High-stakes engineering reviews | Independent proposals → optional anonymous peer review → charter → lead execution → human acceptance |
+| `pipeline` | Ordered multi-stage relay | Customizable stages in UI/MCP → prior summaries feed next stage automatically |
+| `master_slave` | Lead-decomposed read-only checks | Lead decomposes → parallel read-only subtasks (create/complete/cancel in UI) → automatic lead synthesis |
+| `dispute_arbitration` | Conflicting findings | Linked opposing claims → independent read-only arbitrator → human final verdict |
+
+> `MissionOrchestratorWorker` continues authorized read-only stages even after closing browser tabs, automatically pausing on reply overflow, queue confirmations, or write candidates. **Final acceptance is strictly human-only.**
+
+### 4.2 Unified Readiness, Native Cancel & In-Flight Guidance
+
+- **6-State Unified Readiness**: Console, MCP, and dispatchers share one readiness engine (`ready` / `busy` / `sync_only` / `starting` / `needs_attention` / `unknown`), warning before queuing sync-only agents.
+- **3-Layer Status & Error Classification**: Inspect message, job, and artifact layers by `job_id` or `message_id`; separates queue/TTFB/idle/total timings and distinguishes quota limits, 429s, busy sessions, write denials, and network drops.
+- **Native Mid-Turn Cancellation**: One-click **Cancel Turn** (`POST /api/thread/<tid>/cancel-turn`) triggers Codex `turn/interrupt`, process-tree termination on all 8 CLI stream adapters, and DSH Cordis v2 `/cancel-ack` host `abort()` + read-only restoration (verified via Node behavior tests; real-host verification pending), with zero forged replies.
+- **Targeted Guidance & Pausing**: Pause future pickups for one, selected, or all members; send targeted follow-ups, withdraw unclaimed messages, and track explicit `applied_current` / `deferred` / `not_applied` reports separately from read receipts.
+
+### 4.3 Evidence, Arbitration & Cost Comparison
+
+- **Per-Claim Audit**: Split any reply into individual claims (`pending` / `verified` / `adopted` / `rejected` / `unreproducible`), link opposing claims side-by-side with expandable original text and minimal verification steps.
+- **Shared Ledger & Replacement**: Preserve decisions, requirement changes, and disagreements across member replacements, with per-mission draft isolation and `expected_updated_at` optimistic locking.
+- **Cross-Mission Cost Comparison**: Compare 2–3 runs of the same task in **Evidence & Claims → Compare missions** without cross-posting answers; partial telemetry is marked transparently and unreported usage stays `unknown`.
+
+### 4.4 Folder Mounts, Attachments & Git Worktree Isolation
+
+- **Mounts & Attachments**: Mount local folders (`RO` / `RW` candidates via `@`; `RW` candidates pause auto-approval). Up to 6 files / 12 MiB total; UTF-8 inline text up to 32 KiB; PDF up to 12 selected pages; DOCX visible body via stdlib; ZIP up to 500 entries / 48 MiB expanded; per-mission retention cleanup (`0/1/7/30` days) protects shared and in-flight files.
+- **Git Worktree Parallel Development**: Provision isolated member worktrees while preserving uncommitted edits in the main checkout; review per-member diffs, cross-member file conflicts, and trusted test runs (`unittest`/`pytest` reject 0-test or all-skipped false passes); selectively adopt, run unified main tests, or safely roll back via reverse patch.
+
+<details>
+<summary>Expand attachment transport boundaries</summary>
+
+- **Direct image input**: Supported for compatible models on Codex, Claude Code, OpenCode, and MiniMax Code; other hosts receive local paths with explicit notice that a path does not prove file reading.
+- **Document extraction**: Image-only PDFs have no OCR; encrypted PDFs/ZIPs, RAR, and 7Z are rejected. Confirming text-only excerpt keeps the original file local.
+- **DS Bot chat**: Text-only.
+
+</details>
+
+### 4.5 Protocol v2 & 25-Tool MCP
+
+- **Protocol v2 & Standalone Self-Test**: Settings render per-agent capability badges, 20-client preflight, and runtime plugin version drift banners; run zero-billing `python bridge_cli.py adapter-selftest` (or `AI-Harness-Mesh.exe --cli adapter-selftest`) to verify protocol negotiation, drift detection, 25-tool MCP stdio handshake, and `ModelAdapter`/`AcpSession` contracts.
+- **Concurrent 25-Tool MCP**: Non-blocking `serve_stdio` with `notifications/cancelled` cancellation support, unified structured error codes, and canonical dispatch packets.
+- **Local Scope & Privacy**: Designed for loopback use on trusted machines; review and redact diagnostics before sharing. See [SECURITY.md](SECURITY.md).
+
+---
+
+## 5. Upgrades, Validation Scope & Roadmap
+
+### 5.1 Upgrades, Optional Update Alerts & Database Recovery
+
+- **Optional Update Alerts & Restart-to-Update**: The console checks GitHub Releases and shows a local banner plus a compact top-bar quick-update button (**hidden when already up to date**). Standalone Windows builds support user-initiated background download and signature verification followed by one-click **Restart & update** (with automatic database backup and rollback on error); source runs stay manual via release page or `git pull`. Switch anytime between **Reminders on / Quick button only / Off**, snooze 30 / 90 / 365 days, or skip a version in **Settings → Version & updates**.
+- **Backup & Rollback**: Stop older instances and back up `~/.ai-harness-bridge` plus host configs before upgrading; never share one state directory across versions. First normal v2.0.0 startup transactionally migrates Schema Revision `0 / 1 → 2`. See [RECOVERY.md](RECOVERY.md) for `db-info` / `db-backup` / `db-restore`, offline `.zip` diagnostics, and rollback drills.
+
+### 5.2 Validation Scope & Roadmap
+
+- **Verified Baseline**: **382/382 Python unit tests (0 skipped)**, **4/4 Node DSH plugin tests**, real Chrome E2E on both source and compiled `AI-Harness-Mesh.exe`, 5-concurrency × 20-round stress, real `v1.8.3 → v2.0.0` upgrade/rollback rehearsal, 3-mode STM32 benchmark regression, and DeepSeek BYOK live streaming on MiniMax/Qwen/Kimi. See [TEST-REPORT-2.0.0.md](TEST-REPORT-2.0.0.md).
+- **Explicitly Bounded External Gates**: Windows Codex native write stays experimental read-only (Linux/WSL 2 passed); Antigravity global desktop default write-back stays host-bounded; DSH Desktop real-host checks, continuous 24-hour soak on one build, live GitHub Actions runs, and clean external Windows / macOS / Linux host installs remain pre-release external gates.
+
+| Next Phase | Focus | Gate |
+|---|---|---|
+| **2.0.x** | Clean external Windows / macOS / Linux installs, DSH Desktop real-host run, 24h continuous soak | Published cross-platform logs & signed builds |
+| **2.1.x** | Expand native ACP / third-party streaming adapters & workflow templates | Strict separation of native vs. simulated grades |
+
+### 5.3 Feedback, Acknowledgements & License
+
+- **Contribute & Report**: Especially welcome real-host reports for DSH Desktop, Antigravity models, Codex shared sessions, and standard MCP clients via [TESTING.md](TESTING.md) (always review & redact diagnostics; private security/privacy reports follow [SECURITY.md](SECURITY.md)).
+- **Acknowledgements**: Magpie inspired client discovery & onboarding; open-source Harness architectures informed mission planning, collaboration, and handoff workflows.
+- **Links**: [Contributing & Build Guide](CONTRIBUTING.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [MITNC-1.0 License](LICENSE)

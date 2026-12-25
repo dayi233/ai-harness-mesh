@@ -20,8 +20,12 @@ def _unique(pairs):
     return obj
 
 
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
 def _read(path):
-    if path.is_symlink() or path.parent.is_symlink():
+    if _is_link(path) or _is_link(path.parent) or _is_link(path.parent.parent):
         raise ValueError("请核对 CLI 设置文件")
     try:
         if not path.exists():

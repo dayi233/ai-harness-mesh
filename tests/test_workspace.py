@@ -67,7 +67,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_codex_only_writes_after_approval(self):
         def check(directory):
             return CodexAppServerBridge._resolve_thread_permissions(
-                None, self.bus, self.tid, {"allowed_write_paths": [str(directory)]})
+                None, self.bus, self.tid, {"sender": "user", "allowed_write_paths": [str(directory)]})
 
         with self.assertRaises(ValueError):
             check(self.inner)

@@ -9,8 +9,28 @@ import re
 
 
 def unfold_quoted(text: str) -> str:
-    # YAML double-quoted scalar continuations are emitted for long Windows paths.
-    return re.sub(r"\\\r?\n[ \t]+", "", text)
+    # YAML 1.2 double-quoted scalar continuations (escaped `\` or folded whitespace newline)
+    # are emitted by YAML serializers for long Windows paths.
+    out = re.sub(r"\\\r?\n[ \t]+", "", text)
+    lines = out.splitlines(keepends=True)
+    merged: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r'^([ \t]*[A-Za-z0-9_-]+:[ \t]+")([^"]*)$', line.rstrip("\r\n"))
+        if m and i + 1 < len(lines):
+            buf = line.rstrip("\r\n")
+            while i + 1 < len(lines) and not buf.endswith('"'):
+                nxt = lines[i + 1].strip()
+                if not nxt or nxt.startswith("#"):
+                    break
+                buf = buf + " " + nxt
+                i += 1
+            merged.append(buf + ("\r\n" if line.endswith("\r\n") else "\n"))
+        else:
+            merged.append(line)
+        i += 1
+    return "".join(merged)
 
 
 _IDS = {"mcp": "mcp-harness-bridge", "stream": "dsh-harness-bridge-stream"}
@@ -31,10 +51,14 @@ def _generated_fragment(block: str, mode: str) -> bool:
                 and "--agent" in args and "dsh" in args and "--db" in args):
             return False
     else:
-        steps = ["name", "disabled", "config", "consoleUrl", "agentToken", "stateDir",
-                 "pollIntervalMs", "permissionMode"]
+        allowed_steps = (
+            ["name", "disabled", "config", "consoleUrl", "agentToken", "stateDir", "pollIntervalMs", "permissionMode"],
+            ["name", "disabled", "config", "consoleUrl", "agentTokenFile", "stateDir", "pollIntervalMs", "permissionMode"],
+        )
         if "dsh-plugin-harness-bridge-v1" not in unfold_quoted(block):
             return False
+        keys = [line.partition(":")[0] for line in lines[2:] if not line.startswith("- ")]
+        return keys in allowed_steps and not any(line.startswith("- ") for line in lines[2:])
     keys = [line.partition(":")[0] for line in lines[2:] if not line.startswith("- ")]
     return keys == steps and not any(line.startswith("- ") and (
         mode != "mcp" or not line.startswith('- "')) for line in lines[2:])

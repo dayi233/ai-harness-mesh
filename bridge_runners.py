@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -159,6 +160,7 @@ def delegate_headless_task(
     codex_model: Optional[str] = None,
     mesh_images: Optional[List[str]] = None,
     allow_duplicate: bool = False,
+    cancel_event: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Prepare or execute a bounded headless turn against `codex` or `dsh`, recording thread messages & receipts."""
     cfg = get_config()
@@ -256,8 +258,13 @@ def delegate_headless_task(
     # Resolve session continuity and stable working directory (critical for DSH --session-id cwd invariant!)
     stored_session = bus.get_peer_session(tid, target_harness) if resume_session else None
     effective_session_id = peer_session_id or (stored_session["native_session_id"] if stored_session else None)
+    if effective_session_id is not None:
+        import re as _sid_re
+        sid_clean = str(effective_session_id).strip()
+        if not _sid_re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}", sid_clean):
+            raise ValueError("无效的原生会话 ID（禁止携带命令行选项或非法字符）")
+        effective_session_id = sid_clean
 
-    default_ws = Path(cfg["state_dir"]) / "workspaces" / tid
     default_ws = resolve_safe_workspace_dir("shared", tid)
     if target_harness == "dsh" and not workdir:
         default_ws = resolve_safe_workspace_dir("deepseek-harness-default-workspace")
@@ -292,7 +299,10 @@ def delegate_headless_task(
         in_reply_to=effective_session_id,
     )
 
-    receipts_root = Path(cfg["receipts_dir"]) / tid
+    receipts_base = Path(cfg["receipts_dir"]).resolve()
+    receipts_root = (receipts_base / tid).resolve()
+    if not receipts_root.is_relative_to(receipts_base) or receipts_root == receipts_base:
+        raise ValueError("Invalid thread_id path for receipts directory.")
     receipts_root.mkdir(parents=True, exist_ok=True)
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     marker_path = receipts_root / f"receipt-{fingerprint[:16]}.json"
@@ -369,8 +379,20 @@ def delegate_headless_task(
     if not execute:
         return receipt
 
+    if cancel_event is not None and cancel_event.is_set():
+        receipt.update(
+            status="cancelled",
+            outcome="Cancelled before execution started.",
+            elapsed_seconds=round(time.time() - started, 3),
+        )
+        marker_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+        bus.save_delegation_receipt(receipt)
+        return receipt
+
     # Build command for target harness
     env = os.environ.copy()
+    for secret_k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
+        env.pop(secret_k, None)
     env["PYTHONUTF8"] = "1"
     env["AI_BRIDGE_HOP_DEPTH"] = str(current_hop + 1)
     env["AI_BRIDGE_THREAD_ID"] = tid
@@ -392,7 +414,14 @@ def delegate_headless_task(
 
         # Only attach MCP overlay if headless profile does not already mount mcp-harness-bridge
         if dsh_patch_file:
-            cmd.extend(["--patch", str(Path(dsh_patch_file))])
+            raw_pf = str(dsh_patch_file).strip()
+            if (not raw_pf or raw_pf.startswith("-") or raw_pf.startswith("\\\\") or raw_pf.startswith("//")
+                    or any(ord(c) < 32 for c in raw_pf)):
+                raise ValueError("dsh_patch_file 必须是有效的本机配置文件路径")
+            pf_path = Path(raw_pf).expanduser()
+            if not pf_path.is_absolute() or pf_path.is_symlink() or not pf_path.is_file():
+                raise ValueError("dsh_patch_file 必须是已存在的本机绝对路径文件")
+            cmd.extend(["--patch", str(pf_path.resolve())])
         elif "mcp-harness-bridge" not in headless_patch_text:
             overlay = Path(cfg["state_dir"]) / "dsh-bridge.cordis.yml"
             if overlay.is_file():
@@ -438,51 +467,10 @@ def delegate_headless_task(
         codex_exe = cfg.get("codex_exe")
         if not codex_exe or not Path(codex_exe).is_file():
             raise RuntimeError("Cannot find Codex CLI `codex.exe`; check `setup_bridge.py doctor`.")
-        codex_mcp_overrides = [
-            "-c",
-            'mcp_servers.harness_bridge.default_tools_approval_mode="approve"',
-            "-c",
-            "mcp_servers.harness_bridge.tool_timeout_sec=600",
-        ]
-        if effective_session_id:
-            cmd = [
-                codex_exe,
-                "exec",
-                *codex_mcp_overrides,
-                "resume",
-                effective_session_id,
-                "--skip-git-repo-check",
-                "--json",
-                "-o",
-                str(last_msg_file),
-                "-",
-            ]
-            if codex_model:
-                cmd[2:2] = ["-m", codex_model]
-        else:
-            cmd = [
-                codex_exe,
-                "exec",
-                *codex_mcp_overrides,
-                "-s",
-                permission_mode,
-                "--skip-git-repo-check",
-                "-C",
-                str(effective_workdir),
-                "--json",
-                "-o",
-                str(last_msg_file),
-            ]
-            if codex_model:
-                cmd.extend(["-m", codex_model])
-            if permission_mode == "workspace-write":
-                for wp in write_paths:
-                    wp_resolved = Path(wp).resolve()
-                    if not wp_resolved.is_dir():
-                        raise ValueError("Codex CLI 此运行方式只支持已存在的授权目录，不能扩大文件级授权")
-                    target_dir = wp_resolved
-                    cmd.extend(["--add-dir", str(target_dir)])
-            cmd.append("-")
+        if permission_mode == "workspace-write":
+            for wp in write_paths:
+                if not Path(wp).resolve().is_dir():
+                    raise ValueError("Codex CLI 此运行方式只支持已存在的授权目录，不能扩大文件级授权")
 
     receipt["status"] = "running"
     marker_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -503,31 +491,62 @@ def delegate_headless_task(
             client._db_path = str(bus.db_path)
             raw_title = thread.get("title") or "协同委托"
             display_title = raw_title if raw_title.startswith("[") else f"[总控制台] {raw_title}"
+            active_codex_ref: Dict[str, str] = {"thread_id": effective_session_id or "", "turn_id": ""}
+            cancel_watch_done = threading.Event()
 
             def _on_codex_ready(c_tid: str, seeded_turns: Optional[List[str]] = None) -> None:
+                active_codex_ref["thread_id"] = c_tid
                 turn_store.ensure_thread_entry(c_tid, initialized=True)
                 if seeded_turns:
                     turn_store.seed_historical_turns(c_tid, seeded_turns, 0)
                 bus.set_peer_session(tid, "codex", c_tid, str(effective_workdir))
 
             def _on_codex_turn(c_tid: str, t_id: str) -> None:
+                active_codex_ref["thread_id"] = c_tid
+                active_codex_ref["turn_id"] = t_id
                 turn_store.register_bridge_turn(c_tid, t_id)
 
-            res = client.execute_turn(
-                images=mesh_images,
-                prompt_text=prompt,
-                title=display_title,
-                cwd=effective_workdir,
-                existing_codex_thread_id=effective_session_id,
-                permission_mode=permission_mode,
-                writable_roots=write_paths if permission_mode == "workspace-write" else None,
-                restrict_to_mounts=bool(mounts),
-                model=codex_model,
-                timeout_sec=effective_timeout,
-                release_for_desktop=cfg["codex_open_completed"],
-                on_thread_ready=_on_codex_ready,
-                on_turn_started=_on_codex_turn,
-            )
+            if cancel_event is not None:
+                def _watch_codex_cancel() -> None:
+                    while not cancel_watch_done.is_set():
+                        if cancel_event.wait(0.1):
+                            ctid = active_codex_ref.get("thread_id")
+                            if ctid and hasattr(client, "interrupt_thread"):
+                                try:
+                                    client.interrupt_thread(ctid, active_codex_ref.get("turn_id") or None)
+                                except Exception:
+                                    pass
+                            return
+                threading.Thread(target=_watch_codex_cancel, name="mesh-delegate-cancel", daemon=True).start()
+
+            try:
+                res = client.execute_turn(
+                    images=mesh_images,
+                    prompt_text=prompt,
+                    title=display_title,
+                    cwd=effective_workdir,
+                    existing_codex_thread_id=effective_session_id,
+                    permission_mode=permission_mode,
+                    writable_roots=write_paths if permission_mode == "workspace-write" else None,
+                    restrict_to_mounts=bool(mounts),
+                    model=codex_model,
+                    timeout_sec=effective_timeout,
+                    release_for_desktop=cfg["codex_open_completed"],
+                    on_thread_ready=_on_codex_ready,
+                    on_turn_started=_on_codex_turn,
+                )
+            finally:
+                cancel_watch_done.set()
+            if cancel_event is not None and cancel_event.is_set():
+                receipt.update(
+                    status="cancelled",
+                    native_session_id=res.get("codex_thread_id") or effective_session_id,
+                    outcome="Cancelled by caller (notifications/cancelled).",
+                    elapsed_seconds=round(time.time() - started, 3),
+                )
+                marker_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+                bus.save_delegation_receipt(receipt)
+                return receipt
             stdout_file.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
             stderr_file.write_text("", encoding="utf-8")
             discovered_session_id = res.get("codex_thread_id") or effective_session_id
@@ -538,6 +557,39 @@ def delegate_headless_task(
                 desktop_thread_id = discovered_session_id
             out_hash = hashlib.sha256(stdout_file.read_bytes()).hexdigest()
         else:
+            def _kill_proc_tree(p: subprocess.Popen) -> None:
+                if os.name == "nt":
+                    try:
+                        from bridge_config import system_exe
+                        tk_exe = system_exe("taskkill.exe")
+                        if tk_exe:
+                            subprocess.run(
+                                [tk_exe, "/F", "/T", "/PID", str(p.pid)],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                timeout=5,
+                            )
+                    except Exception:
+                        pass
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    try:
+                        p.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+            cancelled_mid_run = False
             with stdout_file.open("wb") as so, stderr_file.open("wb") as se:
                 proc = subprocess.Popen(
                     cmd,
@@ -546,16 +598,54 @@ def delegate_headless_task(
                     stderr=se,
                     cwd=str(effective_workdir),
                     env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 )
+                stdin_thread = None
                 try:
-                    proc.communicate(prompt.encode("utf-8"), timeout=effective_timeout)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        proc.communicate(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    def _write_stdin() -> None:
+                        if proc.stdin is None:
+                            return
+                        try:
+                            proc.stdin.write(prompt.encode("utf-8"))
+                            proc.stdin.flush()
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
+                        finally:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
+                    stdin_thread = threading.Thread(target=_write_stdin, name="mesh-delegate-stdin", daemon=True)
+                    stdin_thread.start()
+                    deadline = time.monotonic() + float(effective_timeout)
+                    while proc.poll() is None:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_mid_run = True
+                            _kill_proc_tree(proc)
+                            break
+                        if time.monotonic() >= deadline:
+                            _kill_proc_tree(proc)
+                            raise subprocess.TimeoutExpired(cmd, effective_timeout)
+                        time.sleep(0.08)
+                except BaseException:
+                    if proc.poll() is None:
+                        _kill_proc_tree(proc)
                     raise
+                finally:
+                    if stdin_thread is not None:
+                        stdin_thread.join(timeout=1.0)
+
+            if cancelled_mid_run:
+                receipt.update(
+                    status="cancelled",
+                    output_file=str(stdout_file) if stdout_file.exists() else None,
+                    diagnostic_file=str(stderr_file) if stderr_file.exists() else None,
+                    outcome="Cancelled by caller (notifications/cancelled).",
+                    elapsed_seconds=round(time.time() - started, 3),
+                )
+                marker_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+                bus.save_delegation_receipt(receipt)
+                return receipt
 
             raw_out = stdout_file.read_text(encoding="utf-8", errors="replace")
             out_hash = hashlib.sha256(stdout_file.read_bytes()).hexdigest()
@@ -594,15 +684,19 @@ def delegate_headless_task(
             receipt["reply_message_id"] = reply_msg["message_id"]
             receipt["response_text"] = answer_text
         else:
-            diag_tail = stderr_file.read_text(encoding="utf-8", errors="replace")[-2000:]
+            from mesh_recovery import classify_error, redact_diagnostic_text
+            diag_tail = redact_diagnostic_text(stderr_file.read_text(encoding="utf-8", errors="replace")[-2000:], max_len=2000)
             receipt["diagnostic_excerpt"] = diag_tail
+            receipt["error_classification"] = classify_error(error_detail or diag_tail)
 
     except (subprocess.TimeoutExpired, TimeoutError):
+        from mesh_recovery import classify_error
         receipt.update(
             status="no_response",
             output_file=str(stdout_file) if stdout_file.exists() else None,
             diagnostic_file=str(stderr_file) if stderr_file.exists() else None,
             outcome="Timed out; inspect receipt and target session before retrying.",
+            error_classification=classify_error("timeout"),
         )
 
     receipt["elapsed_seconds"] = round(time.time() - started, 3)

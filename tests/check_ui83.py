@@ -67,9 +67,11 @@ def run(temp, packaged):
             c=create_claim(bus,mission["mission_id"],source_message_id=receipt["message_id"],
                            claim_text=label,reviewed_by=aid)
             ids.append(c["claim_id"])
+        tok_file = STATE_DIR / "ui-session.token"
+        boot_tok = tok_file.read_text(encoding="utf-8").strip() if packaged else BridgeGUIHandler.browser_token
         cmd=[shutil.which("node"), ROOT/"tests/ui83_flow.cjs",f"http://127.0.0.1:{port}",
              mission["mission_id"],other["mission_id"],ids[0]]
-        subprocess.run(cmd,cwd=ROOT,env=browser_env,timeout=150,check=True)
+        subprocess.run(cmd,cwd=ROOT,env={**browser_env,"MESH_BOOTSTRAP_TOKEN":boot_tok},timeout=150,check=True)
         summary=build_disagreement_summary(bus,mission["mission_id"])
         assert len(summary["disagreements"])==1 and summary["counts"]["pending"]==2
         dispute=summary["disagreements"][0]

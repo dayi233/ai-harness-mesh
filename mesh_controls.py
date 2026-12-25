@@ -6,9 +6,11 @@ const meshId = id => document.getElementById(id);
 
 async function meshPost(path, payload) {
   const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
-  const out = await r.json();
+  let out = {};
+  try { out = await r.json(); } catch (_) { out = { ok: false, error: "HTTP " + r.status }; }
   if (r.status===409 && out.queue_confirmation && !payload.queue_if_sync_only) {
-    if (confirm(uiLabel("反重力仅同步，无法主动接单。仍要入箱等待人工领取吗？"))) {
+    const promptMsg = out.error ? (uiNotice(out.error) + "\n" + uiLabel("仍要入箱等待人工领取吗？")) : uiLabel("反重力仅同步，无法主动接单。仍要入箱等待人工领取吗？");
+    if (confirm(promptMsg)) {
       return meshPost(path,{...payload,queue_if_sync_only:true});
     }
   }
@@ -167,7 +169,21 @@ function integrationNote(agent,busy){
 
 const nativeViews=new Map();
 function nativeKey(agent,thread){return JSON.stringify([agent,thread||""]);}
-function runtimeRow(agent,title="",thread=""){
+function runtimeRow(agent,title="",thread="",includeAgy=false){
+  if(includeAgy && agent==="antigravity" && overviewData?.agy_model){
+    const agy=overviewData.agy_model;
+    const scopeLine=agy.cli_linked
+      ? uiLabel("联动 CLI 默认模型，桌面仅按次派发")
+      : (uiLabel("仅本次及后续派发指定") + " · " + uiLabel("桌面默认值未联动"));
+    const traceLine=agy.trace?.actual
+      ? '<small style="flex-basis:100%;overflow-wrap:anywhere">' + uiLabel(agy.last_origin==="desktop"?"桌面会话最近执行":"Mesh 派发最近执行") + ' · ' + esc(agy.trace.actual) + (agy.trace.actual_effort ? ' · ' + esc(agy.trace.actual_effort) : '') + '</small>'
+      : "";
+    return '<div class="runtime-row" data-agy-composer="1">' +
+      agyModelSelectHTML(agy, true) +
+      '<small style="flex-basis:100%;overflow-wrap:anywhere">' + esc(scopeLine) + '</small>' +
+      traceLine +
+    '</div>';
+  }
   const live=overviewData?.model_hosts?.includes(agent);
   if(!live && !["codex","claude-code","dsh","ds-bot","opencode"].includes(agent)) return "";
   if(!live && ["claude-code","opencode"].includes(agent)) thread="";
@@ -207,7 +223,7 @@ function runtimeRow(agent,title="",thread=""){
 function syncRuntimeComposer(){
   const slot=meshId("runtimeComposer");
   const tid=S.mode==="mission"?activeMissionDetail?.mission?.thread_id:S.threadId;
-  const html=currentDialogue()?.thread?.metadata?.ds_bot_chat?"":runtimeRow(meshId("recipientSelect").value,"",tid||"");
+  const html=currentDialogue()?.thread?.metadata?.ds_bot_chat?"":runtimeRow(meshId("recipientSelect").value,"",tid||"",true);
   if(slot._html!==html){slot.innerHTML=html;slot._html=html;}
   slot.hidden=!html;
 }

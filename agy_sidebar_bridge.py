@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
 sys.dont_write_bytecode = True
 
 from bridge_bus import BridgeBus
-from bridge_config import agy_dispatch_enabled, agy_model_id, load_overrides, STATE_DIR, agent_auto_sync_enabled, local_process_lock
+from bridge_config import agy_dispatch_enabled, agy_model_id, load_overrides, STATE_DIR, agent_auto_sync_enabled, local_process_lock, safe_which
 from bridge_missions import collect_phase_messages
 
 BRIDGE_PROMPT_PREFIX = "[来自全网状总控制台 /"
@@ -98,7 +98,10 @@ def _call_conversation_service(method: str, payload: Dict[str, Any]) -> Dict[str
         with conn.getresponse() as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Antigravity local RPC returned HTTP {resp.status}")
-            result = json.loads(resp.read().decode("utf-8"))
+            raw_resp = resp.read(8 * 1024 * 1024 + 1)
+            if len(raw_resp) > 8 * 1024 * 1024:
+                raise ValueError("Antigravity RPC response exceeded size limit")
+            result = json.loads(raw_resp.decode("utf-8"))
             if not isinstance(result, dict):
                 raise ValueError("Invalid Antigravity RPC response")
             return result
@@ -106,9 +109,16 @@ def _call_conversation_service(method: str, payload: Dict[str, Any]) -> Dict[str
         conn.close()
 
 
+def _is_safe_local_abs(raw: str) -> bool:
+    if not raw or any(ord(c) < 32 for c in raw) or raw.startswith("\\\\") or raw.startswith("//"):
+        return False
+    p = Path(raw).expanduser()
+    return p.is_absolute() and ".." not in p.parts
+
+
 def _resolve_agentapi_invocation() -> Optional[List[str]]:
     exe_env = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
-    if exe_env and Path(exe_env).is_file():
+    if exe_env and _is_safe_local_abs(exe_env) and Path(exe_env).is_file():
         return [exe_env, "agentapi"]
 
     home = Path.home()
@@ -136,7 +146,9 @@ def _resolve_agentapi_invocation() -> Optional[List[str]]:
     else:
         mac_linux = [
             Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+            Path("/opt/homebrew/bin/agentapi"),
             Path("/usr/local/bin/agentapi"),
+            home / ".local" / "bin" / "agentapi",
             home / ".gemini" / "antigravity" / "bin" / "agentapi",
             home / ".gemini" / "antigravity-ide" / "bin" / "agentapi",
         ]
@@ -144,20 +156,23 @@ def _resolve_agentapi_invocation() -> Optional[List[str]]:
             if c.is_file():
                 return [str(c), "agentapi"] if c.name.startswith("language_server") else [str(c)]
 
-    which_api = shutil.which("agentapi")
+    which_api = safe_which("agentapi")
     if which_api and Path(which_api).is_file() and not which_api.lower().endswith(".bat"):
         return [which_api]
     return None
 
 
 def _find_transcript_file(conv_id: str) -> Optional[Path]:
+    cid = str(conv_id or "").strip()
+    if not cid or ".." in cid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", cid):
+        return None
     home = Path.home()
     roots: List[Path] = []
     env_brain = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
-    if env_brain:
+    if env_brain and _is_safe_local_abs(env_brain):
         roots.append(Path(env_brain))
     agy_dir = os.environ.get("ANTIGRAVITY_DIR", "").strip()
-    if agy_dir:
+    if agy_dir and _is_safe_local_abs(agy_dir):
         roots.append(Path(agy_dir) / "brain")
     roots.extend(
         [
@@ -167,11 +182,17 @@ def _find_transcript_file(conv_id: str) -> Optional[Path]:
         ]
     )
     for r in roots:
-        logs_dir = r / conv_id / ".system_generated" / "logs"
+        if not r.is_dir():
+            continue
+        base_resolved = r.resolve()
+        logs_dir = r / cid / ".system_generated" / "logs"
         for fname in ("transcript_full.jsonl", "transcript.jsonl"):
             f = logs_dir / fname
-            if f.is_file():
-                return f
+            try:
+                if f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(base_resolved):
+                    return f
+            except OSError:
+                continue
     return None
 
 
@@ -180,9 +201,14 @@ def _read_transcript_steps(conv_id: str) -> List[Dict[str, Any]]:
     if tfile is None:
         return []
     steps: List[Dict[str, Any]] = []
+    max_bytes = 16 * 1024 * 1024
+    read_bytes = 0
     try:
         with open(tfile, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
+                read_bytes += len(line)
+                if read_bytes > max_bytes:
+                    break
                 line = line.strip()
                 if not line or not line.startswith("{"):
                     continue
@@ -293,6 +319,12 @@ def _dispatch_to_sidebar(
         agentapi_inv = _resolve_agentapi_invocation()
         if agentapi_inv:
             conv_title, prompt_text = _build_prompt_text(bus, msg, is_followup_in_same_conv=True)
+            # Windows CreateProcess enforces a 32,767-char command-line ceiling (WinError 206).
+            if os.name == "nt" and len(prompt_text) > 26000:
+                prompt_text = (
+                    prompt_text[:25800]
+                    + "\n\n[提示：原消息过长已按 Windows 命令行上限截断，请调用 `bridge_get_thread` 查看完整原文]"
+                )
             baseline = _max_step_index(existing_conv_id)
             cmd = [*agentapi_inv, "send-message", "--as-user"]
             if model:
@@ -758,8 +790,13 @@ def _poll_sidecar(bus: BridgeBus, args: argparse.Namespace) -> int:
                     bus.confirm_delivery("antigravity", mid, claim_id)
                 finally:
                     bus.release_delivery(mid, claim_id)
-        except Exception:
-            pass
+            consecutive_loop_errors = 0
+        except Exception as exc:
+            consecutive_loop_errors = locals().get("consecutive_loop_errors", 0) + 1
+            if consecutive_loop_errors in (1, 5, 20):
+                print(f"Antigravity sidebar loop error ({type(exc).__name__})", file=sys.stderr, flush=True)
+            time.sleep(min(15.0, max(1.0, args.poll_interval * min(consecutive_loop_errors, 8))))
+            continue
         time.sleep(max(0.8, args.poll_interval))
 
 

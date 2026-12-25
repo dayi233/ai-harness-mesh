@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-harness-mesh"
-version = "1.8.3"
+version = "2.0.0"
 description = "Plug-and-play N-Agent Mesh Command Center connecting Google Antigravity, OpenAI Codex, DeepSeek Harness (DSH), and any MCP/CLI coding agent."
 readme = "README.md"
 license = { text = "LicenseRef-MITNC-1.0" }
@@ -53,6 +53,12 @@ py-modules = [
   "mesh_agy_turns",
   "mesh_usage",
   "mesh_advice",
+  "mesh_capabilities",
+  "mesh_diagnostics",
+  "mesh_updates",
+  "mesh_gui_page",
+  "mesh_gui_services",
+  "mesh_workflows_v2",
   "mesh_orchestrator",
   "mesh_evidence",
   "mesh_ui_styles",

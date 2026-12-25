@@ -11,8 +11,20 @@ from bridge_config import STATE_DIR, local_process_lock
 import mesh_jsonc
 
 
+def _safe_xdg_root() -> Path:
+    raw = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if raw:
+        if any(ord(c) < 32 for c in raw) or raw.startswith("\\\\") or raw.startswith("//"):
+            raise ValueError("XDG_CONFIG_HOME 必须是本机绝对路径，不能为网络路径")
+        p = Path(raw).expanduser()
+        if not p.is_absolute() or ".." in p.parts:
+            raise ValueError("XDG_CONFIG_HOME 必须是本机绝对路径，不能包含相对或越界段")
+        return p
+    return Path.home() / ".config"
+
+
 def config_path():
-    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode/opencode.json"
+    path = _safe_xdg_root() / "opencode/opencode.json"
     other = path.with_suffix(".jsonc")
     return other if other.exists() else path
 

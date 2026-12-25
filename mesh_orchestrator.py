@@ -34,6 +34,21 @@ WORKFLOW_MODES: Dict[str, Dict[str, Any]] = {
         "include_review": True,
         "description": "独立提案 → 交叉互评 → 确认章程 → 主责执行 → 人工验收",
     },
+    "pipeline": {
+        "label": "流水线编排",
+        "include_review": False,
+        "description": "按有序阶段依次接力（分析 → 核验 → 汇总），前序阶段结果自动传入下一阶段",
+    },
+    "master_slave": {
+        "label": "主从分工",
+        "include_review": False,
+        "description": "由主责拆解只读子任务并指派给各协作方，汇总回执后提交人工验收",
+    },
+    "dispute_arbitration": {
+        "label": "争议仲裁",
+        "include_review": True,
+        "description": "针对已关联的对立分结论指派独立仲裁方复核证据与最小验证步骤",
+    },
 }
 
 MISSION_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -86,7 +101,7 @@ def suggest_team(payload, readiness, *, defaults=None):
         r = readiness[aid]
         return (r.get("state")=="busy", bool(r.get("telemetry",{}).get("last_quota_rejection")),
                 write and not r.get("write_capability",{}).get("supported"),
-                image and aid not in ("codex","claude-code","opencode"), aid!=lead)
+                image and aid not in ("codex","claude-code","opencode","minimax-code"), aid!=lead)
     choices = [a for a in selected if readiness[a].get("can_auto_accept") is True
                and readiness[a].get("state") in ("ready","busy")]
     members = sorted(choices,key=rank)[:desired]
@@ -162,115 +177,170 @@ def _tick_orchestrator_locked(bus: BridgeBus, *, mission_id: Optional[str] = Non
 
     for row in rows:
         mid = row["mission_id"]
-        mission = bus.get_mission(mid)
-        if not mission:
-            continue
-        policy = bus.get_mission_policy(mid)
-        if not policy.get("auto_advance"):
-            continue
+        try:
+            mission = bus.get_mission(mid)
+            if not mission:
+                continue
+            policy = bus.get_mission_policy(mid)
+            if not policy.get("auto_advance"):
+                continue
 
-        # 1. Reconcile any newly arrived replies / failures first
-        detail = collect_phase_messages(bus, mission)
-        mission = detail["mission"]
-        st = mission["status"]
+            # 0. Pipeline missions advance through ordered mission_stages
+            if policy.get("workflow_mode") == "pipeline":
+                from mesh_workflows_v2 import reconcile_and_advance_pipeline
+                try:
+                    res = reconcile_and_advance_pipeline(bus, mid, actor="user", queue_if_sync_only=False)
+                    if res.get("queue_confirmation"):
+                        raise ValueError(res["error"])
+                    if res.get("action") == "started_stage":
+                        events.append({"mission_id": mid, "action": "pipeline_started_stage", "stage": res.get("stage", {}).get("stage_id")})
+                        continue
+                    if res.get("action") == "stage_failed":
+                        bus.save_mission_policy(mid, auto_advance=False, paused_reason="流水线阶段执行失败，已暂停自动流转")
+                        events.append({"mission_id": mid, "action": "paused_pipeline_error"})
+                        continue
+                    if res.get("action") != "pipeline_completed":
+                        continue
+                except ValueError as exc:
+                    bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
+                    events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)})
+                    continue
 
-        if st not in ("proposals_ready", "ready_to_approve"):
-            continue
+            # 0b. Master-Slave missions reconcile subtasks and dispatch lead synthesis before charter
+            if policy.get("workflow_mode") == "master_slave":
+                from mesh_workflows_v2 import reconcile_and_advance_master_slave
+                try:
+                    res = reconcile_and_advance_master_slave(bus, mid, actor="user", queue_if_sync_only=False)
+                    if res.get("queue_confirmation"):
+                        raise ValueError(res["error"])
+                    act_ms = res.get("action")
+                    if act_ms in ("started_master_decompose", "started_master_synthesis"):
+                        events.append({"mission_id": mid, "action": act_ms, "lead": res.get("lead")})
+                        continue
+                    if act_ms in ("master_failed", "subtask_failed"):
+                        bus.save_mission_policy(mid, auto_advance=False, paused_reason="主从分工阶段或子任务执行失败，已暂停自动流转")
+                        events.append({"mission_id": mid, "action": f"paused_{act_ms}"})
+                        continue
+                    if act_ms != "master_slave_completed":
+                        continue
+                except ValueError as exc:
+                    bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
+                    events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)})
+                    continue
 
-        phase_key = "proposal" if st == "proposals_ready" else "review"
-        overflow_jobs = [j for j in (detail.get("jobs") or []) if j.get("overflow") and j.get("phase") == phase_key]
-        if overflow_jobs:
-            reason = "有回复超出字数上限，后台已暂停自动流转，请人工核对"
-            bus.save_mission_policy(mid, auto_advance=False, paused_reason=reason)
-            bus.send_message(
-                sender="user",
-                recipient="broadcast",
-                kind="status",
-                thread_id=mission["thread_id"],
-                body=reason,
-                authorization_source="Backend Mission Orchestrator",
-                allow_duplicate=True,
-            )
-            events.append({"mission_id": mid, "action": "paused_overflow", "reason": reason})
-            continue
+            # 1. Reconcile any newly arrived replies / failures first
+            detail = collect_phase_messages(bus, mission)
+            mission = detail["mission"]
+            st = mission["status"]
 
-        participants = list(mission.get("participants") or [])
-        should_review = (
-            st == "proposals_ready"
-            and policy.get("workflow_mode") == "full_team"
-            and policy.get("include_review")
-            and len(participants) > 1
-        )
-        if should_review:
-            try:
-                result = start_peer_reviews(
-                    bus,
-                    mid,
-                    dispatch_mode=policy.get("dispatch_mode") or "interactive",
-                    expected_policy=policy,
+            if st not in ("proposals_ready", "ready_to_approve"):
+                continue
+
+            phase_key = "proposal" if st == "proposals_ready" else "review"
+            overflow_jobs = [j for j in (detail.get("jobs") or []) if j.get("overflow") and j.get("phase") == phase_key]
+            if overflow_jobs:
+                reason = "有回复超出字数上限，后台已暂停自动流转，请人工核对"
+                bus.save_mission_policy(mid, auto_advance=False, paused_reason=reason)
+                bus.send_message(
+                    sender="user",
+                    recipient="broadcast",
+                    kind="status",
+                    thread_id=mission["thread_id"],
+                    body=reason,
+                    authorization_source="Backend Mission Orchestrator",
+                    allow_duplicate=True,
                 )
+                events.append({"mission_id": mid, "action": "paused_overflow", "reason": reason})
+                continue
+
+            participants = list(mission.get("participants") or [])
+            should_review = (
+                st == "proposals_ready"
+                and policy.get("workflow_mode") in ("full_team", "dispute_arbitration")
+                and policy.get("include_review")
+                and len(participants) > 1
+            )
+            if should_review:
+                try:
+                    result = start_peer_reviews(
+                        bus,
+                        mid,
+                        dispatch_mode=policy.get("dispatch_mode") or "interactive",
+                        expected_policy=policy,
+                    )
+                    if result.get("queue_confirmation"):
+                        raise ValueError(result["error"])
+                    events.append({"mission_id": mid, "action": "started_review"})
+                except ValueError as exc:
+                    latest_m = bus.get_mission(mid)
+                    if bus.get_mission_policy(mid) != policy:
+                        continue
+                    if latest_m and latest_m["status"] in ("reviewing", "executing"):
+                        continue
+                    bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
+                    events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)})
+                continue
+
+            # Ready to issue charter (either review skipped/quick_review/single, or review completed)
+            if has_write_candidates(mission):
+                reason = "存在候选写入范围或 RW 目录，后台已暂停自动签发，请人工确认章程"
+                bus.save_mission_policy(mid, auto_advance=False, paused_reason=reason)
+                bus.send_message(
+                    sender="user",
+                    recipient="broadcast",
+                    kind="status",
+                    thread_id=mission["thread_id"],
+                    body=reason,
+                    authorization_source="Backend Mission Orchestrator",
+                    allow_duplicate=True,
+                )
+                events.append({"mission_id": mid, "action": "paused_write_gate", "reason": reason})
+                continue
+
+            pref_lead = policy.get("preferred_lead") or ""
+            lead = pref_lead if pref_lead in participants else (
+                "antigravity" if "antigravity" in participants else participants[0]
+            )
+            members = [
+                {
+                    "agent": ag,
+                    "role": (mission["brief"].get("roles") or {}).get(ag) or ("主导编排与验收" if ag == lead else "协作子智能体"),
+                    "allowed_write_paths": [],
+                }
+                for ag in participants
+            ]
+            wf = policy.get("workflow_mode") or "full_team"
+            note = (
+                "后台自动签发（快速复核模式，只读）"
+                if wf == "quick_review"
+                else "后台自动签发（单智能体模式，只读）"
+                if wf == "single"
+                else "后台自动签发（流水线阶段完成，只读）"
+                if wf == "pipeline"
+                else "后台自动签发（主从分工汇总完成，只读）"
+                if wf == "master_slave"
+                else "后台自动签发（提案与互评完成，只读）"
+            )
+            try:
+                result = approve_charter(bus, mid, lead=lead, members=members, notes=note, expected_policy=policy)
                 if result.get("queue_confirmation"):
                     raise ValueError(result["error"])
-                events.append({"mission_id": mid, "action": "started_review"})
+                events.append({"mission_id": mid, "action": "approved_charter", "lead": lead})
             except ValueError as exc:
                 latest_m = bus.get_mission(mid)
                 if bus.get_mission_policy(mid) != policy:
                     continue
-                if latest_m and latest_m["status"] in ("reviewing", "executing"):
+                if latest_m and latest_m["status"] == "executing":
                     continue
                 bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
                 events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)})
-            continue
-
-        # Ready to issue charter (either review skipped/quick_review/single, or review completed)
-        if has_write_candidates(mission):
-            reason = "存在候选写入范围或 RW 目录，后台已暂停自动签发，请人工确认章程"
-            bus.save_mission_policy(mid, auto_advance=False, paused_reason=reason)
-            bus.send_message(
-                sender="user",
-                recipient="broadcast",
-                kind="status",
-                thread_id=mission["thread_id"],
-                body=reason,
-                authorization_source="Backend Mission Orchestrator",
-                allow_duplicate=True,
-            )
-            events.append({"mission_id": mid, "action": "paused_write_gate", "reason": reason})
-            continue
-
-        pref_lead = policy.get("preferred_lead") or ""
-        lead = pref_lead if pref_lead in participants else (
-            "antigravity" if "antigravity" in participants else participants[0]
-        )
-        members = [
-            {
-                "agent": ag,
-                "role": (mission["brief"].get("roles") or {}).get(ag) or ("主导编排与验收" if ag == lead else "协作子智能体"),
-                "allowed_write_paths": [],
-            }
-            for ag in participants
-        ]
-        wf = policy.get("workflow_mode") or "full_team"
-        note = (
-            "后台自动签发（快速复核模式，只读）"
-            if wf == "quick_review"
-            else "后台自动签发（单智能体模式，只读）"
-            if wf == "single"
-            else "后台自动签发（提案与互评完成，只读）"
-        )
-        try:
-            result = approve_charter(bus, mid, lead=lead, members=members, notes=note, expected_policy=policy)
-            if result.get("queue_confirmation"):
-                raise ValueError(result["error"])
-            events.append({"mission_id": mid, "action": "approved_charter", "lead": lead})
-        except ValueError as exc:
-            latest_m = bus.get_mission(mid)
-            if bus.get_mission_policy(mid) != policy:
-                continue
-            if latest_m and latest_m["status"] == "executing":
-                continue
-            bus.save_mission_policy(mid, auto_advance=False, paused_reason=str(exc)[:200])
-            events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)})
+        except Exception as exc:
+            # Isolate unexpected per-mission errors so one unhealthy mission never starves other missions!
+            try:
+                bus.save_mission_policy(mid, auto_advance=False, paused_reason=f"后台编排异常已暂停：{str(exc)[:160]}")
+            except Exception:
+                pass
+            events.append({"mission_id": mid, "action": "paused_error", "reason": str(exc)[:200]})
 
     return events
 
@@ -313,9 +383,13 @@ class MissionOrchestratorWorker:
 
     def _run(self) -> None:
         bus = BridgeBus(db_path=self.db_path)
+        ticks = 0
         while not self._stop.is_set():
             try:
                 tick_orchestrator(bus)
+                ticks += 1
+                if ticks % 20 == 0:
+                    bus.prune_stale_live_streams()
                 self.last_tick_at = time.time()
                 self.consecutive_errors = 0
                 self.last_error = ""

@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
         python: ["3.10", "3.11", "3.12", "3.13"]
     env:
       PYTHONUTF8: "1"
@@ -24,6 +24,7 @@ jobs:
           node-version: "22"
       - run: python -m pip install pypdf==6.21.4 pytest==9.2.0 websocket-client==1.8.0
       - run: node --check dsh-plugin-harness-bridge/lib/index.js
+      - run: node --test tests/test_dsh_plugin.mjs
       - run: python -m unittest discover -s tests -v
       - run: python tests/verify_bridge.py
       - run: python tests/verify_release.py

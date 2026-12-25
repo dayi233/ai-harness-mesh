@@ -34,6 +34,11 @@ _SECRET_PATTERNS = [
     (re.compile(r"\bdsb_live_[A-Za-z0-9_-]{20,}"), "DS Bot API credential"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"), "OpenAI/DeepSeek-style secret key (sk-...)"),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"), "Google API key (AIza...)"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "GitHub personal access token"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "GitHub fine-grained token"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key ID"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "JWT credential"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "PEM private key"),
     (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{24,}=*\b", re.IGNORECASE), "Bearer token"),
     (re.compile(r"ANTIGRAVITY_CSRF_TOKEN\s*[:=]\s*\S+", re.IGNORECASE), "Antigravity internal CSRF token"),
     (re.compile(r"x-(?:antigravity|codeium)-csrf-token\s*[:=]\s*\S+", re.IGNORECASE), "Internal CSRF header"),
@@ -41,13 +46,31 @@ _SECRET_PATTERNS = [
 
 _FORBIDDEN_FILE_NAMES = {
     "auth.json",
+    "credentials.json",
     ".credentials.yaml",
     ".credentials.yml",
     ".env",
     ".env.local",
+    ".npmrc",
+    ".netrc",
     "id_rsa",
     "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "agent-auth.key",
+    "ui-session.token",
 }
+_FORBIDDEN_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".token")
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+
+
+def is_forbidden_credential_path(raw_path: str) -> bool:
+    name = Path(str(raw_path or "")).name.lower()
+    if not name:
+        return False
+    if name in _FORBIDDEN_FILE_NAMES or name.startswith(".env."):
+        return True
+    return any(name.endswith(sfx) for sfx in _FORBIDDEN_FILE_SUFFIXES)
 
 
 def check_compliance_and_secrets(
@@ -79,8 +102,7 @@ def check_compliance_and_secrets(
         ("allowed_write_paths", allowed_write_paths or []),
     ):
         for p in path_list:
-            name = Path(p).name.lower()
-            if name in _FORBIDDEN_FILE_NAMES:
+            if is_forbidden_credential_path(p):
                 raise ValueError(f"Compliance guard blocked {path_list_name}: '{p}' is a protected credential/secret file.")
 
 
@@ -418,8 +440,74 @@ CREATE TABLE IF NOT EXISTS worktree_checks (
     patch_sha256 TEXT NOT NULL DEFAULT '',
     dispatch_message_id TEXT NOT NULL DEFAULT ''
 );
-
 """
+
+V2_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS adapter_capabilities (
+    agent_id TEXT PRIMARY KEY,
+    protocol_version TEXT NOT NULL DEFAULT '2.0',
+    adapter_version TEXT NOT NULL DEFAULT '',
+    runtime_plugin_version TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    handshake_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cancel_requests (
+    cancel_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    in_reply_to TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','confirmed','unsupported','failed')),
+    detail TEXT NOT NULL DEFAULT '',
+    requested_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cancel_requests_agent ON cancel_requests(agent_id, status, requested_at);
+
+CREATE TABLE IF NOT EXISTS mission_stages (
+    stage_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    stage_order INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    stage_type TEXT NOT NULL CHECK(stage_type IN ('proposal','review','verify','synthesis','arbitration','custom')),
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    prompt_template TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','completed','failed','skipped')),
+    output_summary TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(mission_id, stage_order)
+);
+CREATE INDEX IF NOT EXISTS idx_mission_stages_mission ON mission_stages(mission_id, stage_order);
+
+CREATE TABLE IF NOT EXISTS subtasks (
+    subtask_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id) ON DELETE CASCADE,
+    parent_subtask_id TEXT REFERENCES subtasks(subtask_id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    assignee TEXT NOT NULL,
+    created_by TEXT NOT NULL DEFAULT 'user',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','dispatched','completed','failed','cancelled')),
+    request_message_id TEXT,
+    reply_message_id TEXT,
+    result_summary TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subtasks_mission ON subtasks(mission_id, created_at);
+"""
+
+_V2_REQUIRED_TABLES = frozenset({
+    "mesh_schema_history", "threads", "messages", "usage_reports", "broadcast_reads",
+    "peer_sessions", "delegation_receipts", "missions", "mission_jobs", "job_dispatch",
+    "mcp_activity", "member_holds", "directive_batches", "directive_effects",
+    "agent_presence", "delivery_claims", "agents", "live_streams", "model_traces",
+    "model_turns", "mission_policies", "mission_ledger", "mission_claims",
+    "mission_disputes", "mission_worktrees", "mission_applied_files", "worktree_checks",
+    "adapter_capabilities", "cancel_requests", "mission_stages", "subtasks",
+})
 
 BUILTIN_AGENTS = [
     ("antigravity", "Antigravity", "#4f8cff", "mcp_watch", "全局规划、跨端编排与可视化验收"),
@@ -495,16 +583,16 @@ class BridgeBus:
             raise ValueError("每名参与成员的建议分工须为 1 至 120 字的单行文字")
         check_compliance_and_secrets(payload_text=title + "\n" + json.dumps(brief, ensure_ascii=False))
         mid = f"msn_{uuid.uuid4().hex[:10]}"
-        thread = self.ensure_thread(
-            thread_id=f"thr_{mid}",
-            title=f"[任务] {title}",
-            created_by="user",
-            authorization_source=authorization_source,
-            production_writer="user",
-            metadata={"mission_id": mid},
-        )
         now = time.time()
-        with self._connect() as conn:
+        with self.transaction() as conn:
+            thread = self.ensure_thread(
+                thread_id=f"thr_{mid}",
+                title=f"[任务] {title}",
+                created_by="user",
+                authorization_source=authorization_source,
+                production_writer="user",
+                metadata={"mission_id": mid},
+            )
             conn.execute(
                 """
                 INSERT INTO missions (mission_id, thread_id, title, brief_json, participants_json,
@@ -595,8 +683,8 @@ class BridgeBus:
                 raise ValueError("任务策略开关必须是布尔值")
             if workflow_mode is not None:
                 wm = str(workflow_mode).strip().lower()
-                if wm not in ("single", "quick_review", "full_team"):
-                    raise ValueError("workflow_mode 必须为 single、quick_review 或 full_team")
+                if wm not in ("single", "quick_review", "full_team", "pipeline", "master_slave", "dispute_arbitration"):
+                    raise ValueError("workflow_mode 必须为 single、quick_review、full_team、pipeline、master_slave 或 dispute_arbitration")
                 if wm == "single" and len(m["participants"]) != 1:
                     raise ValueError("单智能体模式只能选择一名成员")
                 cur["workflow_mode"] = wm
@@ -714,7 +802,7 @@ class BridgeBus:
             conn.execute("INSERT INTO job_dispatch VALUES (?, ?, ?)", (job_id, mode, timeout_sec))
         return job_id
 
-    def update_job(self, job_id: str, **fields: Any) -> None:
+    def update_job(self, job_id: str, *, expected_statuses: Optional[Tuple[str, ...]] = None, **fields: Any) -> bool:
         allowed = {"status", "request_message_id", "reply_message_id", "error"}
         sets, params = [], []
         for k, v in fields.items():
@@ -725,8 +813,14 @@ class BridgeBus:
         sets.append("updated_at = ?")
         params.append(time.time())
         params.append(job_id)
+        where = "WHERE job_id = ?"
+        if expected_statuses:
+            placeholders = ",".join("?" for _ in expected_statuses)
+            where += f" AND status IN ({placeholders})"
+            params.extend(expected_statuses)
         with self._connect() as conn:
-            conn.execute(f"UPDATE mission_jobs SET {', '.join(sets)} WHERE job_id = ?", params)
+            cur = conn.execute(f"UPDATE mission_jobs SET {', '.join(sets)} {where}", params)
+            return cur.rowcount == 1
 
     def list_jobs(self, mission_id: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -830,6 +924,7 @@ class BridgeBus:
         conn.row_factory = sqlite3.Row
         conn.create_function("mesh_can_read", 4, _mission_visible_to)
         conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         try:
             yield conn
@@ -840,10 +935,26 @@ class BridgeBus:
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:
         with self._connect() as conn:
             if conn.in_transaction:
-                yield conn
+                depth = getattr(self._transaction_state, "savepoint_depth", 0) + 1
+                self._transaction_state.savepoint_depth = depth
+                sp = f"mesh_sp_{depth}"
+                conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    yield conn
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except BaseException:
+                    try:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                        conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    self._transaction_state.savepoint_depth = depth - 1
                 return
             conn.execute("BEGIN IMMEDIATE")
             self._transaction_state.connection = conn
+            self._transaction_state.savepoint_depth = 0
             try:
                 yield conn
                 conn.commit()
@@ -852,17 +963,31 @@ class BridgeBus:
                 raise
             finally:
                 del self._transaction_state.connection
+                if hasattr(self._transaction_state, "savepoint_depth"):
+                    del self._transaction_state.savepoint_depth
 
     def _init_db(self) -> None:
         with self._connect() as conn:
             # Reject future formats before changing journal mode or adding tables.
-            schema_revision(conn)
-            had_messages = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
-            ).fetchone()
+            current_rev = schema_revision(conn)
+            existing_tables = {
+                r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            # Fast read-only path: avoid write-lock churn when DB is already at current revision.
+            # Ensure restored standalone snapshots (journal_mode=DELETE) are restored to WAL mode.
+            if current_rev == SCHEMA_REVISION and _V2_REQUIRED_TABLES <= existing_tables:
+                cr_cols = {r[1] for r in conn.execute("PRAGMA table_info(cancel_requests)").fetchall()}
+                if "in_reply_to" not in cr_cols:
+                    conn.execute("ALTER TABLE cancel_requests ADD COLUMN in_reply_to TEXT NOT NULL DEFAULT ''")
+                jmode = conn.execute("PRAGMA journal_mode").fetchone()
+                if not jmode or str(jmode[0]).lower() != "wal":
+                    conn.execute("PRAGMA journal_mode = WAL;")
+                return
+            had_messages = "messages" in existing_tables
+            origin = "upgrade" if current_rev > 0 else ("legacy" if had_messages else "new")
             # executescript commits any transaction opened by the caller on older
             # Python versions. Put BEGIN inside the same script as all the DDL.
-            conn.executescript(CONNECTION_SQL + "BEGIN IMMEDIATE;\n" + SCHEMA_SQL + MISSION_SCHEMA_SQL)
+            conn.executescript(CONNECTION_SQL + "BEGIN IMMEDIATE;\n" + SCHEMA_SQL + MISSION_SCHEMA_SQL + V2_SCHEMA_SQL)
             schema_revision(conn)
             now = time.time()
             for aid, dname, color, transport, role in BUILTIN_AGENTS:
@@ -875,7 +1000,7 @@ class BridgeBus:
                 )
             conn.execute(
                 "INSERT OR IGNORE INTO mesh_schema_history(revision,app_version,applied_at,origin) "
-                "VALUES(?,?,?,?)", (SCHEMA_REVISION, APP_VERSION, now, "legacy" if had_messages else "new")
+                "VALUES(?,?,?,?)", (SCHEMA_REVISION, APP_VERSION, now, origin)
             )
             conn.commit()
 
@@ -927,19 +1052,43 @@ class BridgeBus:
             conn.execute("UPDATE agents SET enabled = ? WHERE agent_id = ?", (1 if enabled else 0, aid))
 
     def sync_catalog_roster(self, catalog_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Synchronize active Mesh `agents` (`enabled=1/0`) with Switchboard `connected` toggles."""
-        now = time.time()
+        """Synchronize active Mesh `agents` (`enabled=1/0`) with Switchboard `connected` toggles.
+
+        Performs a read-only dirty check first so frequent `/api/overview` polls do not acquire write locks.
+        """
         with self._connect() as conn:
             existing_rows = {
                 r["agent_id"]: dict(r)
-                for r in conn.execute("SELECT agent_id, enabled FROM agents").fetchall()
+                for r in conn.execute(
+                    "SELECT agent_id, display_name, color, transport, default_role, enabled FROM agents"
+                ).fetchall()
             }
-            for item in catalog_entries:
-                aid = str(item.get("agent_id") or "").lower().strip()
-                if not aid:
-                    continue
-                is_conn = bool(item.get("connected"))
-                if is_conn:
+        to_upsert: List[tuple] = []
+        to_disable: List[str] = []
+        now = time.time()
+        for item in catalog_entries:
+            aid = str(item.get("agent_id") or "").lower().strip()
+            if not aid:
+                continue
+            is_conn = bool(item.get("connected"))
+            cur = existing_rows.get(aid)
+            if is_conn:
+                dname = item.get("display_name") or aid
+                color = item.get("color") or "#38bdf8"
+                transport = item.get("transport") or "mcp_stdio"
+                drole = item.get("default_role") or "协作智能体"
+                cur_role = (cur.get("default_role") or "") if cur else ""
+                eff_role = drole if (not cur or cur_role in ("", "协作智能体")) else cur_role
+                if (not cur or not cur.get("enabled") or cur.get("display_name") != dname
+                        or cur.get("color") != color or cur.get("transport") != transport
+                        or cur.get("default_role") != eff_role):
+                    to_upsert.append((aid, dname, color, transport, drole, now))
+            elif cur and cur.get("enabled"):
+                to_disable.append(aid)
+
+        if to_upsert or to_disable:
+            with self.transaction() as conn:
+                for row in to_upsert:
                     conn.execute(
                         """
                         INSERT INTO agents (agent_id, display_name, color, transport, default_role, enabled, created_at)
@@ -955,16 +1104,9 @@ class BridgeBus:
                             END,
                             enabled = 1
                         """,
-                        (
-                            aid,
-                            item.get("display_name") or aid,
-                            item.get("color") or "#38bdf8",
-                            item.get("transport") or "mcp_stdio",
-                            item.get("default_role") or "协作智能体",
-                            now,
-                        ),
+                        row,
                     )
-                elif aid in existing_rows and existing_rows[aid].get("enabled"):
+                for aid in to_disable:
                     conn.execute("UPDATE agents SET enabled = 0 WHERE agent_id = ?", (aid,))
         return self.list_agents(include_disabled=False)
 
@@ -990,14 +1132,13 @@ class BridgeBus:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         tid = thread_id or f"thr_{uuid.uuid4().hex[:12]}"
+        if not isinstance(tid, str) or not _THREAD_ID_RE.fullmatch(tid):
+            raise ValueError("Invalid thread_id: must be 1-80 alphanumeric, underscore, or hyphen characters.")
         now = time.time()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM threads WHERE thread_id = ?", (tid,)).fetchone()
-            if row:
-                return dict(row)
             conn.execute(
                 """
-                INSERT INTO threads (
+                INSERT OR IGNORE INTO threads (
                     thread_id, title, created_by, authorization_source,
                     production_writer, status, created_at, updated_at, metadata_json
                 ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)
@@ -1037,11 +1178,37 @@ class BridgeBus:
         sender = sender.lower().strip()
         recipient = recipient.lower().strip()
         kind = kind.lower().strip()
+
+        # Resolve parent thread_id BEFORE checking bot-chat / mission boundaries so omitting thread_id cannot bypass guards
+        parent_msg = None
+        if in_reply_to:
+            parent_msg = self.get_message(in_reply_to)
+            if not parent_msg:
+                raise ValueError(f"in_reply_to message '{in_reply_to}' does not exist.")
+            if thread_id and thread_id != parent_msg["thread_id"]:
+                raise ValueError("A reply must stay in the original message thread.")
+            thread_id = thread_id or parent_msg["thread_id"]
+
         known_agents = set(self.registered_agent_ids())
         if thread_id and self.is_bot_chat(thread_id):
             if (sender,recipient) not in (("user","ds-bot"),("ds-bot","user")):
                 raise ValueError("DS Bot 专用对话不可转投其他成员")
             known_agents.add("ds-bot")
+        if thread_id and sender != "user":
+            mission = self.get_mission_by_thread(thread_id)
+            if mission:
+                # Allow a previously-skipped/replaced member to deliver a late reply to its OWN
+                # previously-addressed request (so Mesh can quarantine it in superseded_late_replies),
+                # while strictly blocking excluded agents from injecting into other members' messages (SEC-3).
+                is_own_late_reply = bool(parent_msg is not None and parent_msg.get("recipient") == sender)
+                if not is_own_late_reply:
+                    from mesh_evidence import require_mission_actor
+                    require_mission_actor(mission, sender, "read_mission")
+            else:
+                with self._connect() as conn:
+                    exists = conn.execute("SELECT 1 FROM threads WHERE thread_id = ?", (thread_id,)).fetchone()
+                if exists and not self.can_actor_access_thread(thread_id, sender):
+                    raise ValueError(f"无权向非参与线程 '{thread_id}' 发送消息")
         valid_senders = known_agents | {"user"}
         valid_recipients = known_agents | {"user", "broadcast"}
         if sender not in valid_senders:
@@ -1064,27 +1231,17 @@ class BridgeBus:
             allowed_write_paths=allowed_write_paths,
         )
 
-        # If replying to an existing message and thread_id wasn't specified, inherit it
-        parent_msg = None
-        if in_reply_to:
-            parent_msg = self.get_message(in_reply_to)
-            if not parent_msg:
-                raise ValueError(f"in_reply_to message '{in_reply_to}' does not exist.")
-            if thread_id and thread_id != parent_msg["thread_id"]:
-                raise ValueError("A reply must stay in the original message thread.")
-            thread_id = thread_id or parent_msg["thread_id"]
-
         env_hop = int(os.environ.get("AI_BRIDGE_HOP_DEPTH", "0"))
         effective_hop = hop_depth if hop_depth is not None else (
             (parent_msg["hop_depth"] + 1) if parent_msg else env_hop
         )
-        if sender != "user" and kind in ("question", "task_request"):
+        if sender != "user" and kind not in ("reply", "status", "guidance"):
             depth = parent_msg["hop_depth"] + 1 if parent_msg else 0
             if thread_id and not parent_msg:
                 with self._connect() as conn:
                     upstream = conn.execute(
                         "SELECT MAX(hop_depth) FROM messages WHERE thread_id=? AND recipient=? "
-                        "AND kind IN ('question','task_request')", (thread_id, sender),
+                        "AND kind NOT IN ('reply','status','guidance')", (thread_id, sender),
                     ).fetchone()[0]
                 if upstream is not None:
                     depth = int(upstream) + 1
@@ -1288,7 +1445,7 @@ class BridgeBus:
     def claim_delivery(self, agent_id: str, message_id: str, timeout_sec: int = 420) -> Optional[str]:
         now = time.time()
         claim_id = uuid.uuid4().hex
-        with self._connect() as conn:
+        with self.transaction() as conn:
             result = conn.execute(
                 """INSERT INTO delivery_claims (message_id, agent_id, claim_id, expires_at)
                    SELECT m.message_id, m.recipient, ?, ? FROM messages m
@@ -1302,6 +1459,13 @@ class BridgeBus:
             )
             if result.rowcount != 1:
                 return None
+            # Expire any stale cancel_requests for this (thread, agent) before starting a new turn.
+            conn.execute(
+                """UPDATE cancel_requests SET status = 'failed', detail = 'Expired by new turn', updated_at = ?
+                   WHERE agent_id = ? AND status IN ('pending','delivered')
+                     AND thread_id = (SELECT thread_id FROM messages WHERE message_id = ?)""",
+                (now, agent_id, message_id),
+            )
             if agent_id in ("codex", "dsh", "antigravity"):
                 # Freeze the requested settings now, not when a delayed reply arrives.
                 conn.execute("""
@@ -1320,8 +1484,13 @@ class BridgeBus:
                 """, (now,message_id))
             return claim_id
 
-    def has_delivery_claim(self, agent_id: str, message_id: str, claim_id: str) -> bool:
+    def has_delivery_claim(self, agent_id: str, message_id: str, claim_id: str, *, allow_expired: bool = False) -> bool:
         with self._connect() as conn:
+            if allow_expired:
+                return conn.execute(
+                    "SELECT 1 FROM delivery_claims WHERE agent_id=? AND message_id=? AND claim_id=?",
+                    (agent_id, message_id, claim_id),
+                ).fetchone() is not None
             return conn.execute(
                 "SELECT 1 FROM delivery_claims WHERE agent_id=? AND message_id=? AND claim_id=? AND expires_at>?",
                 (agent_id, message_id, claim_id, time.time()),
@@ -1346,7 +1515,9 @@ class BridgeBus:
             return False
         if self.find_delivery_failure(message_id, agent_id):
             return True
-        if not self.has_delivery_claim(agent_id, message_id, claim_id):
+        if self.find_reply(message_id):
+            return False
+        if not self.has_delivery_claim(agent_id, message_id, claim_id, allow_expired=True):
             return False
         safe_error = str(error)[:1000]
         for secret_pattern, _ in _SECRET_PATTERNS:
@@ -1358,7 +1529,7 @@ class BridgeBus:
             subject = "[Codex 未确认接单 · 受额度限制执行失败]"
         self.send_message(sender=agent_id, recipient=original["sender"], kind="status", thread_id=original["thread_id"],
                           in_reply_to=message_id, subject=subject, body=safe_error or "投递失败")
-        self.confirm_delivery(agent_id, message_id, claim_id)
+        self.confirm_delivery(agent_id, message_id, claim_id, allow_expired=True)
         self.release_delivery(message_id, claim_id)
         return True
 
@@ -1451,7 +1622,7 @@ class BridgeBus:
             check_compliance_and_secrets(payload_text=body)
         now = time.time()
         norm_mode = (mode or "replace").lower().strip()
-        with self._connect() as conn:
+        with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM live_streams WHERE thread_id = ? AND agent_id = ?",
                 (tid, aid),
@@ -1498,20 +1669,258 @@ class BridgeBus:
                 ((thread_id or "").strip(), (agent_id or "").lower().strip()),
             )
 
+    def prune_stale_live_streams(self, max_stale_sec: float = 120.0) -> int:
+        cutoff = time.time() - max(15.0, float(max_stale_sec))
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM live_streams WHERE updated_at < ?", (cutoff,))
+            return cur.rowcount
+
     def list_live_streams(self, thread_id: Optional[str] = None, max_stale_sec: float = 120.0) -> List[Dict[str, Any]]:
         cutoff = time.time() - max(15.0, float(max_stale_sec))
         with self._connect() as conn:
-            conn.execute("DELETE FROM live_streams WHERE updated_at < ?", (cutoff,))
             if thread_id:
                 rows = conn.execute(
-                    "SELECT * FROM live_streams WHERE thread_id = ? ORDER BY started_at ASC",
-                    (thread_id,),
+                    "SELECT * FROM live_streams WHERE thread_id = ? AND updated_at >= ? ORDER BY started_at ASC",
+                    (thread_id, cutoff),
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM live_streams ORDER BY updated_at DESC").fetchall()
+                rows = conn.execute(
+                    "SELECT * FROM live_streams WHERE updated_at >= ? ORDER BY updated_at DESC",
+                    (cutoff,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
+    # ------------------------------------------------------------------ v2 adapter capabilities & cancel queue
+    def record_adapter_handshake(
+        self,
+        agent_id: str,
+        *,
+        protocol_version: str = "2.0",
+        adapter_version: str = "",
+        runtime_plugin_version: str = "",
+        transport: str = "",
+        capabilities: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        aid = (agent_id or "").lower().strip()
+        if not aid or not _AGENT_ID_RE.match(aid):
+            raise ValueError("Invalid agent_id for adapter handshake.")
+        def _clean_meta(raw: Any, *, max_len: int = 48) -> str:
+            s = "".join(ch for ch in str(raw or "").strip() if 32 <= ord(ch) < 127)
+            return s[:max_len]
+        clean_proto = _clean_meta(protocol_version or "2.0", max_len=16) or "2.0"
+        clean_ver = _clean_meta(adapter_version, max_len=48)
+        clean_rt = _clean_meta(runtime_plugin_version, max_len=48)
+        clean_tr = re.sub(r"[^A-Za-z0-9_.-]", "", _clean_meta(transport, max_len=48))
+        now = time.time()
+        caps_json = json.dumps(capabilities or {}, ensure_ascii=False)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO adapter_capabilities (
+                    agent_id, protocol_version, adapter_version, runtime_plugin_version,
+                    transport, capabilities_json, handshake_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    protocol_version = excluded.protocol_version,
+                    adapter_version = excluded.adapter_version,
+                    runtime_plugin_version = excluded.runtime_plugin_version,
+                    transport = CASE WHEN excluded.transport != '' THEN excluded.transport ELSE adapter_capabilities.transport END,
+                    capabilities_json = excluded.capabilities_json,
+                    handshake_at = excluded.handshake_at
+                """,
+                (aid, clean_proto, clean_ver, clean_rt, clean_tr, caps_json, now),
+            )
+            row = conn.execute("SELECT * FROM adapter_capabilities WHERE agent_id = ?", (aid,)).fetchone()
+        d = dict(row)
+        d["capabilities"] = json.loads(d.pop("capabilities_json") or "{}")
+        return d
+
+    def list_adapter_handshakes(self) -> Dict[str, Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM adapter_capabilities").fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["capabilities"] = json.loads(d.pop("capabilities_json") or "{}")
+            out[d["agent_id"]] = d
+        return out
+
+    def queue_cancel_request(self, thread_id: str, agent_id: str, *, in_reply_to: str = "") -> Dict[str, Any]:
+        tid = (thread_id or "").strip()
+        aid = (agent_id or "").lower().strip()
+        if not tid or not aid:
+            raise ValueError("thread_id and agent_id are required.")
+        now = time.time()
+        with self.transaction() as conn:
+            # Deduplicate any fresh active cancel request on the same (thread, agent)
+            existing = conn.execute(
+                """SELECT * FROM cancel_requests
+                   WHERE thread_id = ? AND agent_id = ? AND status IN ('pending','delivered')
+                     AND requested_at >= ? ORDER BY requested_at DESC LIMIT 1""",
+                (tid, aid, now - 30.0),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+            cid = f"cnl_{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO cancel_requests (cancel_id, thread_id, agent_id, in_reply_to, status, detail, requested_at, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', '', ?, ?)
+                """,
+                (cid, tid, aid, str(in_reply_to or ""), now, now),
+            )
+            row = conn.execute("SELECT * FROM cancel_requests WHERE cancel_id = ?", (cid,)).fetchone()
+        return dict(row)
+
+    def poll_cancel_requests(self, agent_id: str) -> List[Dict[str, Any]]:
+        aid = (agent_id or "").lower().strip()
+        now = time.time()
+        cutoff = now - 30.0
+        # Read-first: avoid taking BEGIN IMMEDIATE write lock on every idle 1.5s poll
+        with self._connect() as conn:
+            probe = conn.execute(
+                "SELECT 1 FROM cancel_requests WHERE agent_id = ? AND status = 'pending' AND requested_at >= ? LIMIT 1",
+                (aid, cutoff),
+            ).fetchone()
+        if not probe:
+            return []
+        with self.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM cancel_requests
+                WHERE agent_id = ? AND status = 'pending' AND requested_at >= ?
+                ORDER BY requested_at ASC
+                """,
+                (aid, cutoff),
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "UPDATE cancel_requests SET status = 'delivered', updated_at = ? WHERE cancel_id = ?",
+                    [(now, r["cancel_id"]) for r in rows],
+                )
+        return [dict(r) for r in rows]
+
+    def expire_cancel_requests(self, thread_id: str, agent_id: str) -> int:
+        now = time.time()
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """UPDATE cancel_requests SET status = 'failed', detail = 'Turn already finished', updated_at = ?
+                   WHERE thread_id = ? AND agent_id = ? AND status IN ('pending','delivered')""",
+                (now, (thread_id or "").strip(), (agent_id or "").lower().strip()),
+            )
+            return cur.rowcount
+
+    def ack_cancel_request(
+        self, agent_id: str, cancel_id: str, *, status: str = "confirmed", detail: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        aid = (agent_id or "").lower().strip()
+        st = status if status in ("confirmed", "unsupported", "failed") else "failed"
+        now = time.time()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM cancel_requests WHERE cancel_id = ? AND agent_id = ?",
+                (cancel_id, aid),
+            ).fetchone()
+            if not existing:
+                return None
+            # Idempotent guard: never overwrite a terminal cancel request or wipe a newer turn!
+            if existing["status"] not in ("pending", "delivered"):
+                return dict(existing)
+            cur = conn.execute(
+                """
+                UPDATE cancel_requests SET status = ?, detail = ?, updated_at = ?
+                WHERE cancel_id = ? AND agent_id = ? AND status IN ('pending', 'delivered')
+                """,
+                (st, str(detail or "")[:400], now, cancel_id, aid),
+            )
+            if cur.rowcount == 0:
+                latest = conn.execute("SELECT * FROM cancel_requests WHERE cancel_id = ?", (cancel_id,)).fetchone()
+                return dict(latest) if latest else None
+            row = conn.execute("SELECT * FROM cancel_requests WHERE cancel_id = ?", (cancel_id,)).fetchone()
+            if row and st == "confirmed":
+                tid = row["thread_id"]
+                req_mid = row["in_reply_to"] or ""
+                if req_mid:
+                    conn.execute(
+                        "DELETE FROM live_streams WHERE thread_id = ? AND agent_id = ? AND COALESCE(in_reply_to, '') IN ('', ?)",
+                        (tid, aid, req_mid),
+                    )
+                    conn.execute(
+                        "DELETE FROM delivery_claims WHERE agent_id = ? AND message_id = ?",
+                        (aid, req_mid),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM live_streams WHERE thread_id = ? AND agent_id = ?",
+                        (tid, aid),
+                    )
+                    conn.execute(
+                        """DELETE FROM delivery_claims
+                           WHERE agent_id = ? AND message_id IN (SELECT message_id FROM messages WHERE thread_id = ?)""",
+                        (aid, tid),
+                    )
+                if req_mid:
+                    parent = self.get_message(req_mid)
+                    if parent and parent["recipient"] == aid:
+                        conn.execute(
+                            "UPDATE messages SET delivery_status = 'read', read_at = COALESCE(read_at, ?) WHERE message_id = ? AND delivery_status = 'unread'",
+                            (now, req_mid),
+                        )
+                        if not self.find_reply(req_mid) and not self.find_delivery_failure(req_mid, aid):
+                            self.send_message(
+                                sender=aid,
+                                recipient=parent["sender"],
+                                kind="status",
+                                thread_id=tid,
+                                in_reply_to=req_mid,
+                                subject=f"[{aid} 本轮推理已中止失败]",
+                                body=str(detail or "用户已中止本轮推理"),
+                                authorization_source="User mid-turn cancel confirmation",
+                                allow_duplicate=True,
+                            )
+        return dict(row) if row else None
+
+    def get_cancel_request(self, cancel_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM cancel_requests WHERE cancel_id = ?", (cancel_id,)).fetchone()
+        return dict(row) if row else None
+
+    def can_actor_access_thread(self, thread_id: str, actor: str) -> bool:
+        who = (actor or "").strip().lower()
+        if who == "user":
+            return True
+        if not who or not thread_id:
+            return False
+        mission = self.get_mission_by_thread(thread_id)
+        if mission:
+            from mesh_evidence import require_mission_actor
+            try:
+                require_mission_actor(mission, who, "read_mission")
+                return True
+            except ValueError:
+                return False
+        if self.is_bot_chat(thread_id):
+            return who == "ds-bot"
+        with self._connect() as conn:
+            trow = conn.execute("SELECT created_by FROM threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if not trow:
+                return False
+            if (trow["created_by"] or "").strip().lower() == who:
+                return True
+            if conn.execute(
+                "SELECT 1 FROM peer_sessions WHERE thread_id = ? AND harness = ? LIMIT 1",
+                (thread_id, who),
+            ).fetchone():
+                return True
+            if conn.execute(
+                "SELECT 1 FROM messages WHERE thread_id = ? AND (sender = ? OR recipient IN (?, 'broadcast')) LIMIT 1",
+                (thread_id, who, who),
+            ).fetchone():
+                return True
+        return False
+
     def list_threads(self, status: Optional[str] = None, limit: int = 20, *, actor: str = "user") -> List[Dict[str, Any]]:
+        who = (actor or "user").strip().lower()
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1522,15 +1931,19 @@ class BridgeBus:
                     mesh_can_read(ms.participants_json, ms.lead, ms.brief_json, ?)
                 )
                 GROUP BY t.thread_id
-                ORDER BY t.updated_at DESC LIMIT ?
+                ORDER BY t.updated_at DESC
                 """,
-                (status or None, status, actor, limit),
+                (status or None, status, who),
             ).fetchall()
             result = []
             for r in rows:
                 d = dict(r)
                 d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
+                if who != "user" and not self.can_actor_access_thread(d["thread_id"], who):
+                    continue
                 result.append(d)
+                if len(result) >= limit:
+                    break
             return result
 
     def set_thread_status(self, thread_id: str, status: str) -> Dict[str, Any]:
@@ -1560,9 +1973,17 @@ class BridgeBus:
             )
             return int(cur.rowcount or 0)
 
-    def wait_for_reply(self, message_id: str, timeout_sec: float = 120.0, poll_interval: float = 0.4) -> Optional[Dict[str, Any]]:
+    def wait_for_reply(
+        self,
+        message_id: str,
+        timeout_sec: float = 120.0,
+        poll_interval: float = 0.4,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[Dict[str, Any]]:
         deadline = time.monotonic() + max(0.5, timeout_sec)
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             with self._connect() as conn:
                 row = conn.execute(
                     "SELECT * FROM messages WHERE in_reply_to = ? ORDER BY created_at ASC LIMIT 1",
@@ -1572,7 +1993,11 @@ class BridgeBus:
                     return self._format_message(row)
             if time.monotonic() >= deadline:
                 return None
-            time.sleep(poll_interval)
+            if cancel_event is not None:
+                if cancel_event.wait(poll_interval):
+                    return None
+            else:
+                time.sleep(poll_interval)
 
     def wait_for_inbox(
         self,
@@ -1583,11 +2008,14 @@ class BridgeBus:
         poll_interval: float = 0.5,
         mark_read: bool = False,
         direct_only: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict[str, Any]]:
         ag = agent_id.lower().strip()
         deadline = time.monotonic() + max(0.5, timeout_sec)
         last_beat = -10.0
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
             now_mono = time.monotonic()
             if now_mono - last_beat >= 5.0:
                 self.touch_presence(ag, status="listening", active_thread_id=thread_id, note="waiting on inbox")
@@ -1621,7 +2049,11 @@ class BridgeBus:
             if now_mono >= deadline:
                 self.touch_presence(ag, status="online", active_thread_id=thread_id, note="poll window ended")
                 return []
-            time.sleep(poll_interval)
+            if cancel_event is not None:
+                if cancel_event.wait(poll_interval):
+                    return []
+            else:
+                time.sleep(poll_interval)
 
     def update_review_status(self, message_id: str, review_status: str) -> Dict[str, Any]:
         if review_status not in VALID_REVIEW_STATUSES:

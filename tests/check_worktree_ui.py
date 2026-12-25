@@ -116,8 +116,10 @@ def run(temp: Path, packaged=False) -> None:
         from document_samples import sample_docx
         doc = f.tmp_path / "review.docx"
         doc.write_bytes(sample_docx("DOCX-OK"))
+        tok_file = (home / "state" / "ui-session.token")
+        boot_tok = tok_file.read_text(encoding="utf-8").strip() if tok_file.is_file() else gui.BridgeGUIHandler.browser_token
         subprocess.run(["node", "tests/worktree_flow.cjs", str(port), str(f.repo), sys.executable, paused_mid, mid, str(doc)],
-                       cwd=ROOT, env=browser_env, check=True, timeout=240)
+                       cwd=ROOT, env={**browser_env, "MESH_BOOTSTRAP_TOKEN": boot_tok}, check=True, timeout=240)
         assert f.bus.get_mission(paused_mid)["status"] == "proposals_ready"
         assert len(f.bus.list_jobs(paused_mid)) == 2
         assert worker.result(timeout=5) == set(members)

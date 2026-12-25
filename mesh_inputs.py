@@ -16,7 +16,7 @@ from mesh_workspace import _expand_short_path
 
 ROOT = STATE_DIR / "attachments"
 LIMIT = 12 * 1024 * 1024
-IMAGE_ADAPTERS = ("codex", "claude-code", "opencode")
+IMAGE_ADAPTERS = ("codex", "claude-code", "opencode", "minimax-code")
 
 
 def input_modes(agent, files):
@@ -298,7 +298,7 @@ def stream_request(agent, text, files):
     images = image_paths(files)
     if not images:
         return [], text.encode("utf-8")
-    if agent == "opencode":
+    if agent in ("opencode", "minimax-code"):
         return [arg for path in images for arg in ("--file", path)], text.encode("utf-8")
     if agent != "claude-code":
         raise ValueError("此客户端不支持直接传图")

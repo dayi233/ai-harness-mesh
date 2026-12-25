@@ -45,6 +45,41 @@ VERIFICATION_LABELS: Dict[str, str] = {
     "unconfirmed": "未确认",
 }
 
+OFFICIAL_AGY_ALIASES: Tuple[Dict[str, str], ...] = (
+    {"raw_id": "pro", "name": "pro (高阶档位)"},
+    {"raw_id": "flash", "name": "flash (默认档位)"},
+    {"raw_id": "flash_lite", "name": "flash_lite (轻量档位)"},
+)
+_MAX_AGY_FAVORITES = 12
+_SECRET_MODEL_RE = re.compile(
+    r"^(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})$"
+)
+
+
+def _checked_agy_model_id(raw: Any) -> str:
+    mid = agy_model_id(raw)
+    if mid and _SECRET_MODEL_RE.match(mid):
+        raise ValueError("模型 ID 疑似密钥或令牌，已拒绝保存")
+    return mid
+
+
+def _clean_agy_favorites(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw:
+        try:
+            mid = _checked_agy_model_id(item)
+        except ValueError:
+            continue
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+            if len(out) >= _MAX_AGY_FAVORITES:
+                break
+    return out
+
 
 def normalize_catalog_entry(raw: Dict[str, Any], *, source: str = "host_live") -> Dict[str, Any]:
     """Preserve raw host model ID and only expose effort levels when host provides lossless tiers."""
@@ -136,8 +171,10 @@ def _trusted_agy_cli_path(overrides: Optional[Dict[str, Any]] = None) -> Optiona
     ov = load_overrides() if overrides is None else overrides
     explicit = str(ov.get("agy_cli_exe") or os.environ.get("ANTIGRAVITY_CLI_EXE") or "").strip()
     if explicit:
+        if explicit.startswith("\\\\") or explicit.startswith("//") or any(ord(c) < 32 for c in explicit):
+            return None
         cand = Path(explicit).expanduser()
-        if not cand.is_absolute() or (os.name == "nt" and cand.suffix.lower() != ".exe"):
+        if not cand.is_absolute() or ".." in cand.parts or (os.name == "nt" and cand.suffix.lower() != ".exe"):
             return None
         return str(cand.resolve()) if cand.is_file() and not cand.is_symlink() else None
 
@@ -472,9 +509,12 @@ def agy_model_status_v2(
         compare_next=False,  # manual selection is for the next dispatch
     )
 
+    favorites = _clean_agy_favorites(ov.get("agy_favorite_models"))
     return {
         "model": selected,
         "history": history,
+        "favorites": favorites,
+        "official_aliases": [dict(a) for a in OFFICIAL_AGY_ALIASES],
         "last_origin": last_origin,
         "desktop_observations": [
             {"raw_id": mid, "effort": model_effort(mid),
@@ -536,6 +576,24 @@ _AGY_WRITE_LOCK = threading.Lock()
 def save_agy_selection(payload):
     """Changing dispatch never edits the host unless CLI linking was explicitly enabled."""
     with _AGY_WRITE_LOCK:
+        if "pin_favorite" in payload or "unpin_favorite" in payload:
+            ov = load_overrides()
+            favs = _clean_agy_favorites(ov.get("agy_favorite_models"))
+            if "pin_favorite" in payload:
+                mid = _checked_agy_model_id(payload.get("pin_favorite"))
+                if not mid:
+                    raise ValueError("请输入要收藏的有效模型 ID")
+                if mid not in favs:
+                    if len(favs) >= _MAX_AGY_FAVORITES:
+                        raise ValueError(f"最多收藏 {_MAX_AGY_FAVORITES} 个常用模型 ID")
+                    favs.append(mid)
+            if "unpin_favorite" in payload:
+                rem = agy_model_id(payload.get("unpin_favorite"))
+                favs = [x for x in favs if x != rem]
+            save_overrides({"agy_favorite_models": favs or None})
+            result = agy_model_status_v2()
+            result["cli_setting_written"] = False
+            return result
         changes_host = payload.get("linked") is True and "follow_cli" not in payload
         current = agy_model_status_v2(force_catalog=changes_host or payload.get("follow_cli") is True)
         linked = current["cli_linked"]
@@ -556,7 +614,7 @@ def save_agy_selection(payload):
                 # Restore the independent dispatch choice from before linking.
                 save_overrides({"agy_follow_cli": None})
         else:
-            model = agy_model_id(payload.get("model"))
+            model = _checked_agy_model_id(payload.get("model"))
             if linked:
                 if current["dispatch_blocked"]:
                     raise ValueError("CLI 默认模型暂不可核对，请刷新目录或关闭联动")

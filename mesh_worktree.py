@@ -9,6 +9,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,14 +18,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, _FORBIDDEN_FILE_NAMES, _SECRET_PATTERNS
-from bridge_config import STATE_DIR, local_process_lock
+from bridge_config import STATE_DIR, local_process_lock, safe_which
 from mesh_recovery import redact_diagnostic_text, write_failure_kind
 from mesh_workspace import validate_write_paths
 
 WORKTREE_ROOT = STATE_DIR / "worktrees"
 _MISSION_ID_RE = re.compile(r"^msn_[a-f0-9]{6,32}$")
 _AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_SHELL_METACHARS = re.compile(r"[;&|`$<>\r\n]")
+_SHELL_METACHARS = re.compile(r"[;&|`$<>\r\n%^!()]")
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _WORKTREE_LOCK = threading.Lock()
 
@@ -56,11 +57,30 @@ def _git(
     timeout: int = 30,
     env_extra: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    git_exe = safe_which("git")
+    if not git_exe:
+        raise FileNotFoundError("git executable not found in trusted PATH")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN")
+    }
+    env.update(
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_LFS_SKIP_SMUDGE="1",
+        GIT_ALLOW_PROTOCOL="file",
+    )
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        [
+            git_exe,
+            "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=.git/mesh-no-hooks",
+            "-c", "protocol.ext.allow=never",
+            "-C", str(cwd),
+            *args,
+        ],
         input=input_bytes,
         capture_output=True,
         creationflags=_NO_WIN,
@@ -148,7 +168,7 @@ def inspect_mission_git_isolation(
     if not mission:
         raise ValueError(f"Mission '{mission_id}' not found.")
     cand = _mission_repo_candidate(mission)
-    if not cand or not shutil.which("git"):
+    if not cand or not safe_which("git"):
         return {
             "ok": True,
             "mission_id": mission_id,
@@ -616,8 +636,23 @@ def dispatch_member_worktree(bus: BridgeBus, mission_id: str, agent_id: str, *, 
             conn.execute("""INSERT INTO worktree_checks(worktree_id,dispatch_message_id) VALUES (?,?)
                          ON CONFLICT(worktree_id) DO UPDATE SET dispatch_message_id=excluded.dispatch_message_id""",
                          (worktree_id,msg["message_id"]))
+            from mesh_workflows_v2 import build_dispatch_packet
+            from mesh_readiness import evaluate_agent_readiness
+            ps = bus.get_peer_session(mission["thread_id"], aid)
+            wt_packet = build_dispatch_packet(
+                mission_id=mission_id,
+                thread_id=mission["thread_id"],
+                stage=f"worktree:{worktree_id}",
+                attempt_id=msg["message_id"],
+                agent_id=aid,
+                session_id=(ps or {}).get("native_session_id", ""),
+                attachments=brief.get("attachments", []),
+                write_scope=roots,
+                readiness=evaluate_agent_readiness(bus, aid, requires_write=True),
+            )
             return {"ok": True, "message_id": msg["message_id"], "worktree_id": worktree_id,
-                    "agent_id": aid, "cwd": roots[0], "roots": roots, "state": "queued"}
+                    "agent_id": aid, "cwd": roots[0], "roots": roots, "state": "queued",
+                    "dispatch_packet": wt_packet}
 
 
 def _file_digest(path: Path) -> str:
@@ -1136,17 +1171,43 @@ def discard_worktree(
 
 
 def _validate_test_argv(argv: List[str]) -> None:
-    """Strictly allow only recognized test runner invocations; reject arbitrary executables or inline code eval."""
+    """Strictly allow only recognized test runner invocations; reject arbitrary path-prefixed binaries, batch metachars, or inline eval flags."""
     if not argv:
         raise ValueError("无法解析测试命令")
-    exe_name = Path(argv[0]).name.lower()
-    for suffix in (".exe", ".cmd", ".bat"):
-        if exe_name.endswith(suffix):
-            exe_name = exe_name[: -len(suffix)]
+    raw_exe = str(argv[0])
+    exe_lower = raw_exe.lower()
+    if exe_lower.endswith((".cmd", ".bat")):
+        raise ValueError("出于安全限制，测试命令不支持直接调用 .cmd / .bat 批处理包装脚本")
+    if "/" in raw_exe or "\\" in raw_exe or ":" in raw_exe or ".." in raw_exe:
+        # Only allow exact absolute paths to the trusted local Python / Node runtime (e.g. sys.executable on Windows)
+        from bridge_config import get_config
+        cfg = get_config()
+        trusted_paths = set()
+        for cand in (sys.executable, cfg.get("python_exe"), cfg.get("node_exe")):
+            if cand:
+                try:
+                    cp = Path(str(cand)).resolve()
+                    if cp.is_file():
+                        trusted_paths.add(cp)
+                except OSError:
+                    pass
+        try:
+            resolved_exe = Path(raw_exe).resolve()
+        except OSError:
+            resolved_exe = None
+        if not resolved_exe or resolved_exe not in trusted_paths:
+            raise ValueError("出于安全限制，测试命令首个参数不可包含非受信任的路径分隔符或驱动器号，请直接使用运行器名称（如 pytest / python / node）")
+        exe_name = resolved_exe.name.lower()
+    else:
+        exe_name = exe_lower
+    exe_name = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
     if exe_name not in _ALLOWED_TEST_RUNNERS:
         raise ValueError(
             f"出于安全限制，测试命令仅允许受支持的测试运行器（{', '.join(sorted(_ALLOWED_TEST_RUNNERS))}），已拒绝 '{argv[0]}'"
         )
+    for arg in argv[1:]:
+        if _SHELL_METACHARS.search(str(arg)):
+            raise ValueError("测试命令参数包含受限元字符")
     req_sub = _ALLOWED_TEST_RUNNERS[exe_name]
     if req_sub is not None:
         if len(argv) < 2 or argv[1].lower() not in req_sub:
@@ -1157,6 +1218,53 @@ def _validate_test_argv(argv: List[str]) -> None:
         elif exe_name in ("npm", "pnpm") and argv[1].lower() == "run":
             if len(argv) < 3 or "test" not in argv[2].lower():
                 raise ValueError("npm/pnpm run 仅允许执行名称包含 test 的测试脚本")
+        elif exe_name == "node":
+            forbidden_node = {
+                "-e", "--eval", "-p", "--print", "-r", "--require", "--import",
+                "--loader", "--experimental-loader", "--test-reporter",
+                "--test-global-setup", "--env-file",
+            }
+            for a in argv[2:]:
+                flag = a.lower().split("=", 1)[0]
+                if flag in forbidden_node or flag.startswith("--inspect"):
+                    raise ValueError(f"出于安全限制，node --test 禁止参数 '{a}'")
+        elif exe_name == "go":
+            for a in argv[2:]:
+                flag = a.lower().split("=", 1)[0]
+                if flag in ("-exec", "--exec", "-toolexec", "--toolexec"):
+                    raise ValueError(f"出于安全限制，go test 禁止参数 '{a}'")
+    # Block arbitrary command/config override flags across remaining test runners
+    extra_args = argv[1:] if req_sub is None else argv[2:]
+    if exe_name == "ctest":
+        for a in extra_args:
+            flag = a.lower().split("=", 1)[0]
+            if flag in ("--launch", "--build-and-test", "--test-command", "-s", "--script", "-sp", "-d"):
+                raise ValueError(f"出于安全限制，ctest 禁止参数 '{a}'")
+    elif exe_name == "cargo":
+        for a in extra_args:
+            flag = a.lower().split("=", 1)[0]
+            if flag in ("--config", "--manifest-path"):
+                raise ValueError(f"出于安全限制，cargo test 禁止参数 '{a}'")
+    elif exe_name in ("npm", "pnpm", "yarn"):
+        for a in extra_args:
+            flag = a.lower().split("=", 1)[0]
+            if flag in ("--script-shell", "--userconfig", "--globalconfig", "--prefix", "-c", "--cwd"):
+                raise ValueError(f"出于安全限制，{exe_name} 禁止参数 '{a}'")
+    elif exe_name == "dotnet":
+        for a in extra_args:
+            al = a.lower()
+            if al.startswith(("/p:", "-p:", "--property", "/property")):
+                raise ValueError(f"出于安全限制，dotnet test 禁止属性覆盖参数 '{a}'")
+    elif exe_name == "gradle":
+        for a in extra_args:
+            flag = a.lower().split("=", 1)[0]
+            if flag in ("--init-script", "-i", "-b", "--build-file"):
+                raise ValueError(f"出于安全限制，gradle test 禁止参数 '{a}'")
+    elif exe_name == "mvn":
+        for a in extra_args:
+            flag = a.lower().split("=", 1)[0]
+            if flag in ("-f", "--file", "-s", "--settings", "-gs", "--global-settings"):
+                raise ValueError(f"出于安全限制，mvn test 禁止参数 '{a}'")
 
 
 def _unittest_issue(stderr: str) -> str:
@@ -1245,13 +1353,32 @@ def run_worktree_tests(
             raise ValueError("工作树范围或文件类型不符合章程，请先核对差异")
     t0 = time.monotonic()
     bounded_timeout = max(5, min(int(timeout_sec or 120), 180))
+    # Resolve runner binary strictly from PATH / sys.executable — NEVER allow Windows CWD hijacking from an AI-edited worktree!
+    exe_stem = Path(argv[0]).stem.lower()
+    if exe_stem in ("python", "python3", "py"):
+        resolved_exe = sys.executable
+    elif ("/" in argv[0] or "\\" in argv[0]) and Path(argv[0]).is_file():
+        # Already allowlisted as trusted node_exe in _validate_test_argv
+        resolved_exe = str(Path(argv[0]).resolve())
+    else:
+        resolved_exe = safe_which(argv[0])
+        if not resolved_exe:
+            raise ValueError(f"无法在系统 PATH 中定位测试可执行文件 '{argv[0]}'")
+    if os.name == "nt" and resolved_exe.lower().endswith((".cmd", ".bat")):
+        for a in argv[1:]:
+            if any(ch in str(a) for ch in ('"', "'", "%", "!", "^", "\r", "\n")):
+                raise ValueError("Windows 批处理测试运行器参数包含受限字符")
+    run_argv = [resolved_exe, *argv[1:]]
+    test_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
+        test_env.pop(k, None)
     try:
         proc = subprocess.run(
-            argv,
+            run_argv,
             cwd=str(run_dir),
             capture_output=True,
             creationflags=_NO_WIN,
-            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+            env=test_env,
             timeout=bounded_timeout,
         )
         rc = proc.returncode

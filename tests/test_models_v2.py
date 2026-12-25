@@ -346,6 +346,50 @@ class ModelV2Tests(unittest.TestCase):
             self.assertEqual(tr["verification"], "host_reported")
             self.assertTrue(tr["trace"]["execution_mismatch"])
 
+    def test_agy_official_aliases_and_favorite_model_pins_keep_honesty_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            ov_path = state_dir / "ov.json"
+
+            def _load() -> dict:
+                return json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
+
+            def _save(d: dict) -> dict:
+                cur = _load()
+                for k, v in d.items():
+                    if v is None:
+                        cur.pop(k, None)
+                    else:
+                        cur[k] = v
+                ov_path.write_text(json.dumps(cur), encoding="utf-8")
+                return cur
+
+            with patch.object(mv2, "STATE_DIR", state_dir), \
+                 patch.object(mv2, "load_overrides", side_effect=_load), \
+                 patch.object(mv2, "save_overrides", side_effect=_save), \
+                 patch.object(mv2, "discover_agy_cli_models", return_value={"available": False, "status": "not_installed", "models": [], "fetched_at": None}):
+                st = mv2.agy_model_status_v2(state_dir=state_dir)
+                alias_ids = [a["raw_id"] for a in st["official_aliases"]]
+                self.assertEqual(alias_ids, ["pro", "flash", "flash_lite"])
+                self.assertFalse(st["desktop_catalog_verified"])
+                self.assertFalse(st["desktop_default_sync"])
+
+                # Selecting official alias 'pro' works cleanly
+                sel = mv2.save_agy_selection({"previous": "", "linked": False, "model": "pro"})
+                self.assertEqual(sel["model"], "pro")
+
+                # Pin and unpin custom favorite model ID
+                pinned = mv2.save_agy_selection({"pin_favorite": "gemini-4-neon-high"})
+                self.assertIn("gemini-4-neon-high", pinned["favorites"])
+                with self.assertRaises(ValueError):
+                    mv2.save_agy_selection({"pin_favorite": "bad model id with spaces"})
+                with self.assertRaises(ValueError):
+                    mv2.save_agy_selection({"pin_favorite": "sk-1234567890abcdefghijklmnop"})
+                with self.assertRaises(ValueError):
+                    mv2.save_agy_selection({"previous": "pro", "linked": False, "model": "ghp_1234567890abcdefghijkl"})
+                unpinned = mv2.save_agy_selection({"unpin_favorite": "gemini-4-neon-high"})
+                self.assertNotIn("gemini-4-neon-high", unpinned["favorites"])
+
 
 if __name__ == "__main__":
     unittest.main()

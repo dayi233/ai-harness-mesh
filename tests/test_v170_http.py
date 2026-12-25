@@ -184,7 +184,7 @@ class V170HttpAndMcpTests(unittest.TestCase):
         srv = BridgeMCPServer(agent_id="antigravity", db_path=str(self.bus.db_path))
         listed = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = listed["result"]["tools"]
-        self.assertEqual(len(tools), 23)
+        self.assertEqual(len(tools), 25)
         by_name = {t["name"]: t for t in tools}
         self.assertTrue(by_name["bridge_mission_progress"]["annotations"]["readOnlyHint"])
         self.assertTrue(by_name["bridge_suggest_team"]["annotations"]["readOnlyHint"])
