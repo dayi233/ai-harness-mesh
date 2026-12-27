@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import secrets
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -46,7 +47,7 @@ def _resolve_state_dir(app_root: Path) -> Path:
 
 ROOT = _resolve_app_root()
 STATE_DIR = _resolve_state_dir(ROOT)
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 CODEX_MCP_NAME = "harness_bridge_v1"
 CONFIG_FILE = STATE_DIR / "config.json"
 DEFAULT_DB_PATH = STATE_DIR / "bridge.db"
@@ -77,12 +78,45 @@ def local_process_lock(path: Path):
         yield True
 
 
-def mesh_agent_token(agent_id: str) -> str:
-    """Derive an agent-scoped credential from the local Mesh installation secret."""
-    secret_path = STATE_DIR / "agent-auth.key"
+def _token_epochs_path(state_dir: Optional[Path] = None) -> Path:
+    return (Path(state_dir) if state_dir is not None else STATE_DIR) / "token-epochs.json"
+
+
+def _load_token_epochs(state_dir: Optional[Path] = None) -> Dict[str, int]:
+    path = _token_epochs_path(state_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).strip().lower(): int(v) for k, v in raw.items() if isinstance(v, int) and v >= 0}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_token_epochs(epochs: Dict[str, int], *, state_dir: Optional[Path] = None) -> None:
+    base = Path(state_dir) if state_dir is not None else STATE_DIR
+    base.mkdir(parents=True, exist_ok=True)
+    target = _token_epochs_path(base)
+    candidate = target.with_name(f".token-epochs-{secrets.token_hex(6)}.tmp")
+    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(epochs, ensure_ascii=False, sort_keys=True) + "\n")
+        os.replace(candidate, target)
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def mesh_agent_token(agent_id: str, *, state_dir: Optional[Path] = None) -> str:
+    """Derive an agent-scoped credential from the local Mesh installation secret and epoch."""
+    base = Path(state_dir) if state_dir is not None else STATE_DIR
+    secret_path = base / "agent-auth.key"
     try:
         secret = secret_path.read_bytes()
     except FileNotFoundError:
+        base.mkdir(parents=True, exist_ok=True)
         candidate = secret_path.with_name(f".agent-auth-{secrets.token_hex(8)}")
         fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
@@ -95,7 +129,42 @@ def mesh_agent_token(agent_id: str) -> str:
         finally:
             candidate.unlink(missing_ok=True)
         secret = secret_path.read_bytes()
-    return hmac.new(secret, agent_id.strip().lower().encode(), hashlib.sha256).hexdigest()
+    aid = agent_id.strip().lower()
+    epoch = _load_token_epochs(base).get(aid, 0)
+    msg = f"{aid}:v{epoch}".encode() if epoch > 0 else aid.encode()
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+def rotate_agent_token(agent_id: str, *, state_dir: Optional[Path] = None) -> int:
+    """Rotate an agent's token epoch and remove any persisted token file (B3 revocation)."""
+    aid = agent_id.strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", aid):
+        raise ValueError("invalid agent_id")
+    base = Path(state_dir) if state_dir is not None else STATE_DIR
+    with local_process_lock(base / "token-epochs.lock"):
+        epochs = _load_token_epochs(base)
+        new_epoch = epochs.get(aid, 0) + 1
+        epochs[aid] = new_epoch
+        _save_token_epochs(epochs, state_dir=base)
+    token_file = base / "tokens" / f"{aid}.token"
+    try:
+        token_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return new_epoch
+
+
+def revoke_agent_token_file(agent_id: str, *, state_dir: Optional[Path] = None) -> int:
+    """Alias for persistent credential revocation on final unbind."""
+    return rotate_agent_token(agent_id, state_dir=state_dir)
+
+
+def clear_ui_session_token(*, state_dir: Optional[Path] = None) -> None:
+    target = (Path(state_dir) if state_dir is not None else STATE_DIR) / "ui-session.token"
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def mesh_agent_token_file(
@@ -240,16 +309,280 @@ def _windows_drives() -> List[Path]:
 
 
 def is_symlink_or_junction(path: Path) -> bool:
-    """Return True if path is a symlink or Windows NTFS junction/reparse point (Python 3.10+ compatible)."""
+    """Return True if path is a symlink or Windows path-redirecting reparse point (Name Surrogate).
+
+    Uses Microsoft's `IsReparseTagNameSurrogate` bit (`0x20000000`) on Windows `st_reparse_tag`
+    so path-redirecting tags (`IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT`, `IO_REPARSE_TAG_LX_SYMLINK`,
+    etc.) are rejected while benign non-redirecting tags like OneDrive Files On-Demand (`0x9000*` /
+    `0x80000021`) and NTFS dedup (`0x80000013`) keep working.
+    """
     try:
         if path.is_symlink():
             return True
         if hasattr(path, "is_junction") and path.is_junction():
             return True
         st = os.lstat(path)
-        return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+        if os.name == "nt":
+            reparse_tag = getattr(st, "st_reparse_tag", 0)
+            if reparse_tag:
+                return bool(int(reparse_tag) & 0x20000000)
+            return False
+        return False
     except OSError:
         return False
+
+
+def reject_reparse_ancestors(
+    path: Path,
+    *,
+    depth: int = 3,
+    message: str = "路径包含符号链接或目录联接，已拒绝操作",
+) -> None:
+    """Unified link/junction traversal check across config, backup, and diagnostic writers (C3)."""
+    cur = path
+    for _ in range(max(1, depth)):
+        if os.name != "nt" and str(cur) in ("/var", "/tmp", "/etc"):
+            break
+        if is_symlink_or_junction(cur):
+            raise ValueError(message)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+_BASE_CHILD_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TZ",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "PYTHONDONTWRITEBYTECODE",
+        # Windows system essentials
+        "SystemRoot",
+        "WINDIR",
+        "ComSpec",
+        "PATHEXT",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SystemDrive",
+    }
+)
+
+_PURPOSE_ENV_KEYS: Dict[str, frozenset[str]] = {
+    "document": frozenset(),
+    "tool": frozenset(
+        {
+            "NPM_CONFIG_PREFIX",
+            "NPM_CONFIG_CACHE",
+            "PNPM_HOME",
+            "VOLTA_HOME",
+            "NVM_HOME",
+            "NVM_SYMLINK",
+            "NODE_PATH",
+            "PSModulePath",
+        }
+    ),
+    "git": frozenset({"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"}),
+    "test": frozenset(
+        {
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "CONDA_DEFAULT_ENV",
+            "CONDA_EXE",
+            "CONDA_SHLVL",
+            "UV_CACHE_DIR",
+            "PIP_CACHE_DIR",
+            "NODE_PATH",
+            "NPM_CONFIG_CACHE",
+            "PNPM_HOME",
+            "VOLTA_HOME",
+            "NVM_HOME",
+            "NVM_SYMLINK",
+            "PW_MODULE",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+            "PYTEST_ADDOPTS",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "DOTNET_ROOT",
+            "JAVA_HOME",
+            "MAVEN_OPTS",
+            "GRADLE_USER_HOME",
+            "CMAKE_PREFIX_PATH",
+            "CC",
+            "CXX",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        }
+    ),
+    "client": frozenset(
+        {
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "all_proxy",
+            # Mesh isolation & test-harness routing vars (never admin/UI tokens)
+            "AI_BRIDGE_STATE_DIR",
+            "AI_BRIDGE_DB",
+            "AI_BRIDGE_WORKSPACE_DIR",
+            "AI_BRIDGE_PYTHON",
+            "AI_BRIDGE_DISABLE_UPDATE_CHECK",
+            "AI_BRIDGE_HOP_DEPTH",
+            "AI_BRIDGE_THREAD_ID",
+            "AI_BRIDGE_AGENT",
+        }
+    ),
+}
+
+_CLIENT_ADAPTER_ENV_KEYS: Dict[str, frozenset[str]] = {
+    "codex": frozenset(
+        {
+            "CODEX_HOME",
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+        }
+    ),
+    "dsh": frozenset({"DSH_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"}),
+    "ds-bot": frozenset({"DSH_HOME", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"}),
+    "claude-code": frozenset(
+        {
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "AWS_REGION",
+            "CLOUD_ML_REGION",
+        }
+    ),
+    "opencode": frozenset(
+        {
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_BASE_URL",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+        }
+    ),
+    "gemini-cli": frozenset(
+        {
+            "GEMINI_CLI_HOME",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+        }
+    ),
+    "qwen-code": frozenset({"QWEN_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"}),
+    "kimi-code": frozenset({"KIMI_CODE_HOME", "KIMI_API_KEY", "MOONSHOT_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"}),
+    "minimax-code": frozenset({"MINIMAX_DATA_DIR", "MINIMAX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"}),
+    "codebuddy": frozenset({"CODEBUDDY_API_KEY", "DEEPSEEK_API_KEY"}),
+    "cursor": frozenset({"CURSOR_API_KEY"}),
+    "antigravity": frozenset(
+        {
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_AGENTAPI_EXE",
+            "ANTIGRAVITY_BRAIN_DIR",
+            "ANTIGRAVITY_DIR",
+        }
+    ),
+}
+
+
+def build_minimal_child_env(
+    purpose: str,
+    *,
+    agent_id: str = "",
+    extra: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Build a minimal allowlisted environment for child processes by purpose (B4).
+
+    Only explicitly allowlisted OS/system paths and adapter-scoped variables are inherited;
+    unrelated cloud, repository, or Mesh UI credentials never leak into git, tests, or peers.
+    """
+    allowed: set[str] = set(_BASE_CHILD_ENV_KEYS) | set(_PURPOSE_ENV_KEYS.get(purpose, ()))
+    aid = (agent_id or "").strip().lower()
+    if purpose == "client" and aid:
+        allowed |= _CLIENT_ADAPTER_ENV_KEYS.get(aid, frozenset())
+
+    if os.name == "nt":
+        allowed_lower = {k.lower() for k in allowed}
+        env = {k: v for k, v in os.environ.items() if k.lower() in allowed_lower}
+    else:
+        env = {k: v for k, v in os.environ.items() if k in allowed}
+
+    # Never carry internal Mesh admin/UI tokens or nested-session markers unless explicitly requested
+    for forbidden in (
+        "AI_BRIDGE_UI_TOKEN",
+        "AI_BRIDGE_BROWSER_TOKEN",
+        "AI_BRIDGE_ADMIN_TOKEN",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ):
+        env.pop(forbidden, None)
+    if not (purpose == "client" and aid == "antigravity"):
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+    env.pop("_MEIPASS2", None)
+
+    env.setdefault("PYTHONUTF8", "1")
+    if extra:
+        env.update(extra)
+    return env
 
 
 def system_exe(name: str) -> Optional[str]:
@@ -402,6 +735,7 @@ def _discover_dsh_entry() -> Optional[str]:
                 errors="replace",
                 creationflags=no_win,
                 timeout=5,
+                env=build_minimal_child_env("tool"),
             )
             if r.returncode == 0 and r.stdout.strip():
                 candidates.append(Path(r.stdout.strip()) / "@deepseek-ai" / "dsh" / "lib" / "bin.js")
@@ -480,6 +814,7 @@ def _discover_codex_exe() -> Optional[str]:
                 errors="replace",
                 creationflags=no_win,
                 timeout=8,
+                env=build_minimal_child_env("tool"),
             )
             loc = r.stdout.strip()
             if loc:

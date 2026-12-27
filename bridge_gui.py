@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import hmac
 import os
@@ -99,6 +100,7 @@ from bridge_config import (
     APP_VERSION,
     agy_dispatch_enabled, agy_model_id, load_overrides,
     agent_auto_sync_enabled,
+    clear_ui_session_token,
     discover_dsh_profiles,
     get_config,
     get_self_invocation,
@@ -143,25 +145,66 @@ def agy_model_status():
     return agy_model_status_v2(state_dir=STATE_DIR, background=True)
 
 
-def diagnostic_snapshot(bus):
+def diagnostic_snapshot(bus, *, include_logs: bool = False):
     """Export only fixed labels, numeric counts, redacted preflight/capabilities, and runtime versions."""
     orch = (
         BridgeGUIHandler.orchestrator_worker.health_snapshot()
         if getattr(BridgeGUIHandler, "orchestrator_worker", None)
         else None
     )
-    return build_redacted_diagnostics(bus, orchestrator_health=orch)
+    return build_redacted_diagnostics(bus, orchestrator_health=orch, include_logs=include_logs)
 
 
 class MeshHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    max_concurrent_requests = 48
+
     if os.name == "nt":
         allow_reuse_address = False
         allow_reuse_port = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._conn_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
+        super().__init__(*args, **kwargs)
 
     def server_bind(self) -> None:
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            body = b'{"ok":false,"error":"too_many_requests"}'
+            try:
+                request.settimeout(0.5)
+                try:
+                    request.recv(4096)
+                except OSError:
+                    pass
+                request.sendall(
+                    (
+                        f"HTTP/1.1 503 Service Unavailable\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    + body
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_semaphore.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
 
 
 class BridgeGUIHandler(BaseHTTPRequestHandler):
@@ -171,6 +214,120 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
     last_ui_heartbeat: float = 0.0
     browser_token = secrets.token_urlsafe(32)
     restart_requested = threading.Event()
+    _session_lock = threading.Lock()
+    _bootstrap_codes: Dict[str, Dict[str, Any]] = {}
+    _sessions: Dict[str, Dict[str, Any]] = {}
+    SESSION_IDLE_TIMEOUT_SEC = 14400.0
+    SESSION_MAX_LIFETIME_SEC = 86400.0
+
+    @classmethod
+    def issue_bootstrap_code(cls, *, ttl_sec: float = 120.0, from_disk: bool = False) -> str:
+        """Issue a short-lived, single-use bootstrap code distinct from long-lived credentials (B1)."""
+        code = f"boot_{secrets.token_urlsafe(24)}"
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        now = time.time()
+        with cls._session_lock:
+            expired = [k for k, v in cls._bootstrap_codes.items() if v["expires_at"] <= now]
+            for k in expired:
+                cls._bootstrap_codes.pop(k, None)
+            while len(cls._bootstrap_codes) >= 64:
+                oldest = next(iter(cls._bootstrap_codes))
+                cls._bootstrap_codes.pop(oldest, None)
+            cls._bootstrap_codes[code_hash] = {
+                "expires_at": now + max(5.0, float(ttl_sec)),
+                "from_disk": bool(from_disk),
+            }
+        return code
+
+    @classmethod
+    def reset_sessions(cls) -> None:
+        """Invalidate all bootstrap codes and active per-window sessions (B1)."""
+        with cls._session_lock:
+            cls._bootstrap_codes.clear()
+            cls._sessions.clear()
+
+    @classmethod
+    def _redeem_bootstrap_code(
+        cls,
+        code: str,
+        *,
+        state_dir: Optional[Path] = None,
+    ) -> Optional[Tuple[str, str]]:
+        if not code:
+            return None
+        now = time.time()
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        matched = False
+        from_disk = False
+        with cls._session_lock:
+            entry = cls._bootstrap_codes.pop(code_hash, None)
+            if entry is not None:
+                if entry["expires_at"] >= now:
+                    matched = True
+                    from_disk = bool(entry.get("from_disk"))
+        if from_disk:
+            clear_ui_session_token(state_dir=state_dir)
+        if not matched and not hmac.compare_digest(code.encode("utf-8"), cls.browser_token.encode("utf-8")):
+            return None
+        cookie_id = secrets.token_urlsafe(32)
+        page_csrf = secrets.token_urlsafe(32)
+        cookie_hash = hashlib.sha256(cookie_id.encode("utf-8")).hexdigest()
+        with cls._session_lock:
+            cls._prune_sessions_locked(now)
+            while len(cls._sessions) >= 64:
+                oldest = min(cls._sessions.items(), key=lambda kv: kv[1]["last_seen"])[0]
+                cls._sessions.pop(oldest, None)
+            cls._sessions[cookie_hash] = {
+                "csrf": page_csrf,
+                "created_at": now,
+                "last_seen": now,
+            }
+        return cookie_id, page_csrf
+
+    @classmethod
+    def _prune_sessions_locked(cls, now: float) -> None:
+        dead = [
+            k
+            for k, v in cls._sessions.items()
+            if (now - v["created_at"]) > cls.SESSION_MAX_LIFETIME_SEC
+            or (now - v["last_seen"]) > cls.SESSION_IDLE_TIMEOUT_SEC
+        ]
+        for k in dead:
+            cls._sessions.pop(k, None)
+
+    def _cookie_session_id(self) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return ""
+        morsel = jar.get("mesh_ui_session")
+        return str(morsel.value or "") if morsel else ""
+
+    def _get_valid_window_session(self) -> Optional[Tuple[str, Dict[str, Any]]]:
+        cookie_id = self._cookie_session_id()
+        if not cookie_id:
+            return None
+        cookie_hash = hashlib.sha256(cookie_id.encode("utf-8")).hexdigest()
+        now = time.time()
+        with self._session_lock:
+            self._prune_sessions_locked(now)
+            sess = self._sessions.get(cookie_hash)
+            if not sess:
+                return None
+            sess["last_seen"] = now
+            return cookie_hash, dict(sess)
+
+    def _revoke_current_session(self) -> None:
+        cookie_id = self._cookie_session_id()
+        if not cookie_id:
+            return
+        cookie_hash = hashlib.sha256(cookie_id.encode("utf-8")).hexdigest()
+        with self._session_lock:
+            self._sessions.pop(cookie_hash, None)
 
     def _agent_sync_states(self, discovered: list[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         states = {}
@@ -210,22 +367,14 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
-    def _has_valid_ui_session(self) -> bool:
-        expected = self.browser_token.encode("utf-8")
+    def _has_valid_ui_session(self) -> Optional[Dict[str, Any]]:
+        sess = self._get_valid_window_session()
+        if sess is not None:
+            return sess[1]
         hdr = self.headers.get("X-Mesh-Session", "")
-        if hdr and hmac.compare_digest(hdr.encode("utf-8"), expected):
-            return True
-        raw_cookie = self.headers.get("Cookie", "")
-        if raw_cookie:
-            jar = SimpleCookie()
-            try:
-                jar.load(raw_cookie)
-            except Exception:
-                return False
-            morsel = jar.get("mesh_ui_session")
-            if morsel and hmac.compare_digest(morsel.value.encode("utf-8"), expected):
-                return True
-        return False
+        if hdr and hmac.compare_digest(hdr.encode("utf-8"), self.browser_token.encode("utf-8")):
+            return {"csrf": self.browser_token}
+        return None
 
     def _authorize(self, path: str) -> bool:
         host = self.headers.get("Host", "").lower()
@@ -244,10 +393,21 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
         if agent_id:
             expected = f"Bearer {mesh_agent_token(agent_id)}"
             supplied = self.headers.get("Authorization", "")
-        else:
-            expected = self.browser_token
-            supplied = self.headers.get("X-Mesh-Session", "")
-        if hmac.compare_digest(supplied.encode(), expected.encode()):
+            if not hmac.compare_digest(supplied.encode(), expected.encode()):
+                self._send_json({"ok": False, "error": "Mesh authentication required"}, status=401)
+                return False
+            if not self.bus.is_agent_enabled(agent_id):
+                self._send_json({"ok": False, "error": "Agent is disabled or revoked"}, status=403)
+                return False
+            return True
+        supplied = self.headers.get("X-Mesh-Session", "")
+        if not supplied:
+            self._send_json({"ok": False, "error": "Mesh authentication required"}, status=401)
+            return False
+        sess = self._get_valid_window_session()
+        if sess is not None and hmac.compare_digest(supplied.encode(), sess[1]["csrf"].encode()):
+            return True
+        if hmac.compare_digest(supplied.encode(), self.browser_token.encode()):
             return True
         self._send_json({"ok": False, "error": "Mesh authentication required"}, status=401)
         return False
@@ -551,13 +711,16 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             BridgeGUIHandler.last_ui_heartbeat = time.time()
             qs = parse_qs(parsed.query)
             boot = (qs.get("bootstrap", [""])[0] or "").strip()
-            if boot and hmac.compare_digest(boot.encode("utf-8"), self.browser_token.encode("utf-8")):
+            if boot:
+                redeemed = self._redeem_bootstrap_code(boot, state_dir=STATE_DIR)
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", "/")
-                self.send_header(
-                    "Set-Cookie",
-                    f"mesh_ui_session={self.browser_token}; HttpOnly; SameSite=Strict; Path=/",
-                )
+                if redeemed:
+                    cookie_id, _page_csrf = redeemed
+                    self.send_header(
+                        "Set-Cookie",
+                        f"mesh_ui_session={cookie_id}; HttpOnly; SameSite=Strict; Path=/",
+                    )
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -566,16 +729,17 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             nonce = secrets.token_urlsafe(16)
-            if self._has_valid_ui_session():
+            valid_sess = self._has_valid_ui_session()
+            if valid_sess:
                 auth_script = (
                     f'<script nonce="{nonce}">const meshFetch = window.fetch.bind(window); window.fetch = (url, options = {{}}) => {{'
                     "if (new URL(url, location.href).origin !== location.origin) return meshFetch(url, options);"
                     "const headers = new Headers(options.headers); headers.set('X-Mesh-Session', "
-                    + json.dumps(self.browser_token) + "); return meshFetch(url, {...options, headers}); };</script>"
+                    + json.dumps(valid_sess["csrf"]) + "); return meshFetch(url, {...options, headers}); };</script>"
                 )
                 page = HTML_PAGE.replace("<script>", f'<script nonce="{nonce}">').replace("</head>", auth_script + "</head>", 1)
             else:
-                # Never expose browser_token to unauthenticated loopback HTTP clients!
+                # Never expose session credentials to unauthenticated loopback HTTP clients!
                 page = (
                     "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
                     "<title>AI Harness Mesh · 本地会话解锁</title>"
@@ -584,8 +748,8 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
                     "input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;margin:12px 0}"
                     "button{padding:10px 16px;border-radius:8px;border:0;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer}</style></head>"
                     "<body><div class=\"card\"><h3>AI Harness Mesh 本地安全认证</h3>"
-                    "<p>请通过 <code>AI-Harness-Mesh</code> 启动器打开控制台，或粘贴本机 <code>~/.ai-harness-bridge/ui-session.token</code> 中的会话令牌解锁。</p>"
-                    "<form id=\"unlockForm\"><input id=\"tok\" type=\"password\" placeholder=\"粘贴 ui-session.token\" required>"
+                    "<p>请通过 <code>AI-Harness-Mesh</code> 启动器打开控制台，或粘贴本机 <code>~/.ai-harness-bridge/ui-session.token</code> 中的一次性解锁码。</p>"
+                    "<form id=\"unlockForm\"><input id=\"tok\" type=\"password\" placeholder=\"粘贴一次性解锁码 (ui-session.token)\" required>"
                     "<button type=\"submit\">解锁控制台</button></form></div>"
                     f"<script nonce=\"{nonce}\">document.getElementById('unlockForm').addEventListener('submit',function(e){{"
                     "e.preventDefault();var t=document.getElementById('tok').value.trim();"
@@ -694,16 +858,22 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/diagnostics":
-            self._send_json(diagnostic_snapshot(self.bus))
+            qs = parse_qs(parsed.query)
+            inc_logs = qs.get("include_logs", ["0"])[0] == "1"
+            self._send_json(diagnostic_snapshot(self.bus, include_logs=inc_logs))
             return
 
         if path == "/api/diagnostics/bundle":
+            qs = parse_qs(parsed.query)
+            inc_logs = qs.get("include_logs", ["0"])[0] == "1"
             orch = (
                 self.orchestrator_worker.health_snapshot()
                 if getattr(self, "orchestrator_worker", None)
                 else None
             )
-            raw_zip, _meta = build_diagnostic_bundle_bytes(self.bus, orchestrator_health=orch)
+            raw_zip, _meta = build_diagnostic_bundle_bytes(
+                self.bus, orchestrator_health=orch, include_logs=inc_logs
+            )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/zip")
             self.send_header("Content-Disposition", f'attachment; filename="mesh-diagnostics-v{APP_VERSION}.zip"')
@@ -912,6 +1082,28 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
             if path == "/api/agents/delete":
                 res = self.bus.unregister_agent(payload.get("agent_id", ""))
                 self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/agents/enable":
+                aid = str(payload.get("agent_id") or "").strip().lower()
+                if not aid or not self.bus.get_agent(aid):
+                    raise ValueError("未知智能体标识")
+                if type(payload.get("enabled")) is not bool:
+                    raise ValueError("enabled 必须是布尔值")
+                self.bus.set_agent_enabled(aid, payload["enabled"], manual=True)
+                self._send_json({"ok": True, "agent_id": aid, "enabled": payload["enabled"], "agents": self.bus.list_agents()})
+                return
+
+            if path == "/api/session/revoke":
+                self._revoke_current_session()
+                body = json.dumps({"ok": True, "revoked": True}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", "mesh_ui_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if path == "/api/reference/preview":
@@ -1488,7 +1680,21 @@ class BridgeGUIHandler(BaseHTTPRequestHandler):
 
                 self.codex_worker.cfg = get_config()
                 refreshed_disc = discover_all_agents(self.codex_worker.cfg)
-                active_agents = self.bus.sync_catalog_roster(refreshed_disc)
+                if not connect:
+                    for aid in target_list:
+                        r_item = res.get(aid) or {}
+                        if not r_item.get("error") and not r_item.get("connected"):
+                            self.bus.set_agent_enabled(aid, False, manual=False)
+                connected_targets = {
+                    a
+                    for a in target_list
+                    if not (res.get(a) or {}).get("error") and (res.get(a) or {}).get("connected")
+                }
+                active_agents = self.bus.sync_catalog_roster(
+                    refreshed_disc,
+                    enable_connected=bool(connect and connected_targets),
+                    enable_agents=connected_targets if connect else (),
+                )
                 updated_status = get_integrations_status(self.codex_worker.cfg)
 
                 if errors:
@@ -1689,16 +1895,20 @@ def main() -> int:
         BridgeGUIHandler.cli_worker = UniversalCliStreamBridge(db_path=str(bus.db_path))
         BridgeGUIHandler.orchestrator_worker = MissionOrchestratorWorker(db_path=str(bus.db_path))
         BridgeGUIHandler.orchestrator_worker.start()
-        write_ui_session_token(BridgeGUIHandler.browser_token, state_dir=STATE_DIR)
+        disk_code = BridgeGUIHandler.issue_bootstrap_code(ttl_sec=600.0, from_disk=True)
+        write_ui_session_token(disk_code, state_dir=STATE_DIR)
         if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
-            print(f"AI Harness Mesh Command Center listening on http://{args.host}:{args.port}/?bootstrap={BridgeGUIHandler.browser_token}", flush=True)
+            tty_code = BridgeGUIHandler.issue_bootstrap_code(ttl_sec=300.0)
+            print(f"AI Harness Mesh Command Center listening on http://{args.host}:{args.port}/?bootstrap={tty_code}", flush=True)
         else:
-            print(f"AI Harness Mesh Command Center listening on http://{args.host}:{args.port} (unlock token written to ~/.ai-harness-bridge/ui-session.token)", flush=True)
+            print(f"AI Harness Mesh Command Center listening on http://{args.host}:{args.port} (one-time unlock code written to ~/.ai-harness-bridge/ui-session.token)", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            BridgeGUIHandler.reset_sessions()
+            clear_ui_session_token(state_dir=STATE_DIR)
             BridgeGUIHandler.orchestrator_worker.shutdown()
             BridgeGUIHandler.codex_worker.shutdown()
             BridgeGUIHandler.cli_worker.shutdown()

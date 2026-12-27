@@ -18,7 +18,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, _FORBIDDEN_FILE_NAMES, _SECRET_PATTERNS
-from bridge_config import STATE_DIR, local_process_lock, safe_which
+from bridge_config import (
+    STATE_DIR,
+    build_minimal_child_env,
+    is_frozen_binary,
+    is_symlink_or_junction,
+    local_process_lock,
+    safe_which,
+    system_exe,
+)
 from mesh_recovery import redact_diagnostic_text, write_failure_kind
 from mesh_workspace import validate_write_paths
 
@@ -60,18 +68,16 @@ def _git(
     git_exe = safe_which("git")
     if not git_exe:
         raise FileNotFoundError("git executable not found in trusted PATH")
-    env = {
-        k: v for k, v in os.environ.items()
-        if k not in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN")
-    }
-    env.update(
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-        GIT_LFS_SKIP_SMUDGE="1",
-        GIT_ALLOW_PROTOCOL="file",
+    env = build_minimal_child_env(
+        "git",
+        extra={
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LFS_SKIP_SMUDGE": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            **(env_extra or {}),
+        },
     )
-    if env_extra:
-        env.update(env_extra)
     return subprocess.run(
         [
             git_exe,
@@ -1170,6 +1176,156 @@ def discard_worktree(
         return {"ok": True, "mission_id": mission_id, "agent_id": wt["agent_id"], "status": final_status}
 
 
+_VERIFIED_PYTHON_CACHE: Dict[Tuple[str, int], bool] = {}
+_MAX_TEST_STREAM_BYTES = 512 * 1024
+
+
+def _verify_independent_python(candidate: Path, *, repo_root: Optional[Path] = None) -> bool:
+    """Confirm candidate is a standalone Python 3 interpreter, never frozen Mesh itself or inside repo_root.
+
+    System/Homebrew/pyenv/venv symlinks outside `repo_root` are permitted so Linux/macOS/pyenv
+    interpreters continue to work, while any path or symlink target inside `repo_root` is rejected.
+    """
+    try:
+        if not candidate.is_file():
+            return False
+        raw_abs = Path(os.path.abspath(str(candidate)))
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if "WindowsApps" in str(raw_abs) or "WindowsApps" in str(resolved):
+        return False
+    if is_frozen_binary():
+        try:
+            if resolved == Path(sys.executable).resolve():
+                return False
+        except OSError:
+            return False
+    if repo_root is not None:
+        try:
+            rr = Path(repo_root).resolve()
+            if raw_abs.is_relative_to(rr) or resolved.is_relative_to(rr):
+                return False
+        except OSError:
+            return False
+    stem = resolved.stem.lower()
+    if stem not in ("python", "python3", "py") and not re.fullmatch(r"python\d+(?:\.\d+)?", stem):
+        return False
+    try:
+        mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        return False
+    cache_key = (str(resolved), mtime_ns)
+    if cache_key in _VERIFIED_PYTHON_CACHE:
+        return _VERIFIED_PYTHON_CACHE[cache_key]
+    ok = False
+    try:
+        probe = subprocess.run(
+            [str(resolved), "-I", "-c", "import sys; print(sys.version_info[0])"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_NO_WIN,
+            env=build_minimal_child_env("test"),
+            timeout=5,
+        )
+        ok = probe.returncode == 0 and probe.stdout.strip() == "3"
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _VERIFIED_PYTHON_CACHE[cache_key] = ok
+    return ok
+
+
+def resolve_trusted_test_python(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    repo_root: Optional[Path] = None,
+) -> str:
+    """Resolve a verified standalone Python 3 interpreter for worktree tests (Q1)."""
+    from bridge_config import get_config
+
+    eff_cfg = cfg or get_config()
+    candidates: List[str] = []
+    if not is_frozen_binary() and sys.executable:
+        exe_p = Path(sys.executable).resolve()
+        if exe_p.name.lower() == "pythonw.exe" and exe_p.with_name("python.exe").is_file():
+            candidates.append(str(exe_p.with_name("python.exe")))
+        candidates.append(str(exe_p))
+    if eff_cfg.get("python_exe"):
+        candidates.append(str(eff_cfg["python_exe"]))
+    for cmd_name in ("python3", "python"):
+        found = safe_which(cmd_name)
+        if found and "WindowsApps" not in str(found):
+            candidates.append(found)
+    seen: set[str] = set()
+    for raw in candidates:
+        if not raw or raw in seen:
+            continue
+        seen.add(raw)
+        p = Path(raw)
+        if _verify_independent_python(p, repo_root=repo_root):
+            return str(p.resolve())
+    raise ValueError(
+        "未找到受信任的独立 Python 3 解释器。请安装 Python 3.10+ 或在设置中指定 python_exe 绝对路径（不可使用打包程序自身）。"
+    )
+
+
+def _terminate_test_process_tree(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        tk = system_exe("taskkill.exe")
+        if tk:
+            try:
+                subprocess.run(
+                    [tk, "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=_NO_WIN,
+                    timeout=5,
+                )
+                return
+            except Exception:
+                pass
+    else:
+        try:
+            import signal
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _read_bounded_stream(stream: Any, limit: int = _MAX_TEST_STREAM_BYTES) -> Tuple[bytes, bool]:
+    chunks: List[bytes] = []
+    total = 0
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if total < limit:
+                keep = chunk[: limit - total]
+                chunks.append(keep)
+                total += len(keep)
+                if len(keep) < len(chunk):
+                    truncated = True
+            else:
+                truncated = True
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    return b"".join(chunks), truncated
+
+
 def _validate_test_argv(argv: List[str]) -> None:
     """Strictly allow only recognized test runner invocations; reject arbitrary path-prefixed binaries, batch metachars, or inline eval flags."""
     if not argv:
@@ -1179,15 +1335,20 @@ def _validate_test_argv(argv: List[str]) -> None:
     if exe_lower.endswith((".cmd", ".bat")):
         raise ValueError("出于安全限制，测试命令不支持直接调用 .cmd / .bat 批处理包装脚本")
     if "/" in raw_exe or "\\" in raw_exe or ":" in raw_exe or ".." in raw_exe:
-        # Only allow exact absolute paths to the trusted local Python / Node runtime (e.g. sys.executable on Windows)
+        # Only allow exact absolute paths to the trusted local Python / Node runtime (never frozen Mesh EXE!)
         from bridge_config import get_config
         cfg = get_config()
         trusted_paths = set()
-        for cand in (sys.executable, cfg.get("python_exe"), cfg.get("node_exe")):
+        if not is_frozen_binary() and sys.executable:
+            try:
+                trusted_paths.add(Path(sys.executable).resolve())
+            except OSError:
+                pass
+        for cand in (cfg.get("python_exe"), cfg.get("node_exe")):
             if cand:
                 try:
                     cp = Path(str(cand)).resolve()
-                    if cp.is_file():
+                    if cp.is_file() and (not is_frozen_binary() or cp != Path(sys.executable).resolve()):
                         trusted_paths.add(cp)
                 except OSError:
                     pass
@@ -1355,10 +1516,17 @@ def run_worktree_tests(
             raise ValueError("工作树范围或文件类型不符合章程，请先核对差异")
     t0 = time.monotonic()
     bounded_timeout = max(5, min(int(timeout_sec or 120), 180))
-    # Resolve runner binary strictly from PATH / sys.executable — NEVER allow Windows CWD hijacking from an AI-edited worktree!
+    # Resolve runner binary strictly from verified independent Python / trusted PATH (Q1).
     exe_stem = Path(argv[0]).stem.lower()
     if exe_stem in ("python", "python3", "py") or re.fullmatch(r"python\d+(?:\.\d+)?", exe_stem):
-        resolved_exe = sys.executable
+        from bridge_config import get_config
+        cfg = get_config()
+        if ("/" in argv[0] or "\\" in argv[0]) and Path(argv[0]).is_file():
+            if not _verify_independent_python(Path(argv[0]), repo_root=run_dir):
+                raise ValueError("指定的 Python 解释器无效或位于待测仓库内")
+            resolved_exe = str(Path(argv[0]).resolve())
+        else:
+            resolved_exe = resolve_trusted_test_python(cfg, repo_root=run_dir)
     elif ("/" in argv[0] or "\\" in argv[0]) and Path(argv[0]).is_file():
         # Already allowlisted as trusted node_exe in _validate_test_argv
         resolved_exe = str(Path(argv[0]).resolve())
@@ -1371,23 +1539,47 @@ def run_worktree_tests(
             if any(ch in str(a) for ch in ('"', "'", "%", "!", "^", "\r", "\n")):
                 raise ValueError("Windows 批处理测试运行器参数包含受限字符")
     run_argv = [resolved_exe, *argv[1:]]
-    test_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    for k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
-        test_env.pop(k, None)
+    test_env = build_minimal_child_env("test", extra={"PYTHONDONTWRITEBYTECODE": "1"})
+    popen_kw: Dict[str, Any] = {
+        "cwd": str(run_dir),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": test_env,
+    }
+    if os.name == "nt":
+        popen_kw["creationflags"] = _NO_WIN | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kw["start_new_session"] = True
+    stdout_bytes = b""
+    stderr_bytes = b""
     try:
-        proc = subprocess.run(
-            run_argv,
-            cwd=str(run_dir),
-            capture_output=True,
-            creationflags=_NO_WIN,
-            env=test_env,
-            timeout=bounded_timeout,
-        )
-        rc = proc.returncode
-        combined = (_decode(proc.stdout) + ("\n" + _decode(proc.stderr) if proc.stderr else "")).strip()
-    except subprocess.TimeoutExpired:
-        rc = -1
-        combined = f"测试执行超过 {bounded_timeout} 秒已终止"
+        proc = subprocess.Popen(run_argv, **popen_kw)
+        out_res: List[Tuple[bytes, bool]] = []
+        err_res: List[Tuple[bytes, bool]] = []
+        t_out = threading.Thread(target=lambda: out_res.append(_read_bounded_stream(proc.stdout)), daemon=True)
+        t_err = threading.Thread(target=lambda: err_res.append(_read_bounded_stream(proc.stderr)), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait(timeout=bounded_timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_test_process_tree(proc)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            rc = -1
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        stdout_bytes, out_trunc = out_res[0] if out_res else (b"", False)
+        stderr_bytes, err_trunc = err_res[0] if err_res else (b"", False)
+        if rc == -1:
+            combined = f"测试执行超过 {bounded_timeout} 秒已终止"
+        else:
+            combined = (_decode(stdout_bytes) + ("\n" + _decode(stderr_bytes) if stderr_bytes else "")).strip()
+            if out_trunc or err_trunc:
+                combined = (combined + "\n... [测试输出流超过 512 KiB 已按上限截断]").strip()
     except OSError as exc:
         raise ValueError(f"无法启动测试可执行文件 '{argv[0]}'：{exc}") from exc
 
@@ -1395,10 +1587,10 @@ def run_worktree_tests(
     summary_text, _ = _scrub(combined, max_len=4000)
     issue = ""
     if argv[1:3] == ["-m", "unittest"] and rc in (0, 5):
-        issue = _unittest_issue(_decode(proc.stderr))
+        issue = _unittest_issue(_decode(stderr_bytes))
     elif rc in (0, 5) and (Path(argv[0]).stem.lower() == "pytest" or argv[1:3] == ["-m", "pytest"]):
         options = argv[1:] if Path(argv[0]).stem.lower() == "pytest" else argv[3:]
-        issue = _pytest_issue(options, _decode(proc.stdout))
+        issue = _pytest_issue(options, _decode(stdout_bytes))
     if issue:
         summary_text = f"未通过：{issue}。\n{summary_text}"
     passed = rc == 0 and not issue

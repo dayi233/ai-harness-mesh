@@ -2161,6 +2161,7 @@ function renderSettingsDrawer() {
   return '<div class="drawer-hdr">' +
       '<div><div style="font-size:15px;font-weight:650">' + uiLabel("设置与运行态遥测") + '</div>' +
       '<div style="font-size:11.5px;color:var(--text-3)">' + uiLabel("插件监听开关、拓扑图与审计回执集中管理") + '</div></div>' +
+      '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text-3);cursor:pointer"><input type="checkbox" id="diagIncludeLogs"><span>' + uiLabel("包含脱敏日志") + '</span></label>' +
       '<button class="micro-act" data-act="export-diagnostics">' + uiLabel("导出脱敏诊断") + '</button>' +
       '<button class="micro-act" data-act="export-diagnostics-bundle">' + uiLabel("导出脱敏诊断包 (.zip)") + '</button>' +
       '<button class="icon-btn" data-act="close-settings" aria-label="' + uiLabel("关闭") + '">' + IC.close + '</button>' +
@@ -2804,7 +2805,9 @@ document.addEventListener("click", async function(e) {
       break;
     }
     case "export-diagnostics": {
-      var report = await fetch("/api/diagnostics");
+      var incLogs = !!document.getElementById("diagIncludeLogs")?.checked;
+      if (incLogs && !confirm(uiLabel("已勾选包含脱敏日志尾部，分享前请人工复核内容。继续导出？"))) break;
+      var report = await fetch("/api/diagnostics" + (incLogs ? "?include_logs=1" : ""));
       if (!report.ok) { toast(uiLabel("诊断导出失败"), true); break; }
       var link = document.createElement("a");
       link.href = URL.createObjectURL(new Blob([JSON.stringify(await report.json(), null, 2)], {type:"application/json"}));
@@ -2814,7 +2817,9 @@ document.addEventListener("click", async function(e) {
       break;
     }
     case "export-diagnostics-bundle": {
-      var zipResp = await fetch("/api/diagnostics/bundle");
+      var incLogsZip = !!document.getElementById("diagIncludeLogs")?.checked;
+      if (incLogsZip && !confirm(uiLabel("已勾选包含脱敏日志尾部，分享前请人工复核内容。继续导出？"))) break;
+      var zipResp = await fetch("/api/diagnostics/bundle" + (incLogsZip ? "?include_logs=1" : ""));
       if (!zipResp.ok) { toast(uiLabel("诊断导出失败"), true); break; }
       var zipLink = document.createElement("a");
       zipLink.href = URL.createObjectURL(await zipResp.blob());

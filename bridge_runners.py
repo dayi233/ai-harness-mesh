@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, check_compliance_and_secrets, compute_fingerprint
-from bridge_config import get_config, resolve_safe_workspace_dir
+from bridge_config import build_minimal_child_env, get_config, resolve_safe_workspace_dir
 from mesh_workspace import validate_write_paths
 
 ALLOWED_PERMISSION_MODES = ("read-only", "workspace-write")
@@ -389,14 +389,17 @@ def delegate_headless_task(
         bus.save_delegation_receipt(receipt)
         return receipt
 
-    # Build command for target harness
-    env = os.environ.copy()
-    for secret_k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
-        env.pop(secret_k, None)
-    env["PYTHONUTF8"] = "1"
-    env["AI_BRIDGE_HOP_DEPTH"] = str(current_hop + 1)
-    env["AI_BRIDGE_THREAD_ID"] = tid
-    env["AI_BRIDGE_DB"] = str(bus.db_path)
+    # Build minimal allowlisted environment for target harness (B4)
+    env = build_minimal_child_env(
+        "client",
+        agent_id=target_harness,
+        extra={
+            "PYTHONUTF8": "1",
+            "AI_BRIDGE_HOP_DEPTH": str(current_hop + 1),
+            "AI_BRIDGE_THREAD_ID": tid,
+            "AI_BRIDGE_DB": str(bus.db_path),
+        },
+    )
 
     if target_harness == "dsh":
         node_exe = cfg.get("node_exe")

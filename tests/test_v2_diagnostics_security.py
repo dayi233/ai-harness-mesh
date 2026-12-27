@@ -59,15 +59,29 @@ class V2DiagnosticsAndSecurityTests(unittest.TestCase):
             capabilities={"streaming": True},
         )
         cfg = {**bridge_config.get_config(), "state_dir": str(fake_state)}
-        snap = build_redacted_diagnostics(self.bus, cfg=cfg)
-        self.assertTrue(snap["ok"])
-        self.assertEqual(snap["db"]["integrity"], "ok")
-        self.assertEqual(snap["db"]["schema_revision"], 2)
+        snap_default = build_redacted_diagnostics(self.bus, cfg=cfg)
+        self.assertTrue(snap_default["ok"])
+        self.assertFalse(snap_default["logs_included"])
+        self.assertEqual(snap_default["log_tail"], [])
+        self.assertEqual(snap_default["db"]["integrity"], "ok")
+        self.assertEqual(snap_default["db"]["schema_revision"], 2)
 
+        # C1: Default bundle exports only structured metadata (no free-text log_tail)
+        bundle_default = self.root / "support_default.zip"
+        meta_default = export_diagnostic_bundle(self.bus, bundle_default, cfg=cfg)
+        self.assertFalse(meta_default["logs_included"])
+        with ZipFile(bundle_default) as zf:
+            self.assertFalse(any(n.endswith("redacted_log_tail.txt") for n in zf.namelist()))
+            combined_def = "\n".join(zf.read(name).decode("utf-8") for name in zf.namelist())
+        self.assertNotIn("secret-project", combined_def)
+        self.assertNotIn("Jane Doe", combined_def)
+
+        # Explicit opt-in include_logs=True includes redacted log tail with secrets & home paths scrubbed
         bundle_path = self.root / "support.zip"
-        meta = export_diagnostic_bundle(self.bus, bundle_path, cfg=cfg)
-        self.assertTrue(meta["ok"] and meta["redacted"])
+        meta = export_diagnostic_bundle(self.bus, bundle_path, cfg=cfg, include_logs=True)
+        self.assertTrue(meta["ok"] and meta["redacted"] and meta["logs_included"])
         with ZipFile(bundle_path) as zf:
+            self.assertTrue(any(n.endswith("redacted_log_tail.txt") for n in zf.namelist()))
             combined = "\n".join(zf.read(name).decode("utf-8") for name in zf.namelist())
         self.assertNotIn(secret_body, combined)
         self.assertNotIn("sk-abcdef1234567890", combined)
@@ -202,6 +216,13 @@ class V2DiagnosticsAndSecurityTests(unittest.TestCase):
         self.assertEqual(bad_id["error"]["code"], -32600)
         bad_cancel = srv.handle_rpc({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": {"k": "v"}}})
         self.assertIsNone(bad_cancel)
+
+        # C2: Oversized MCP batch rejected with -32600
+        big_batch = json.dumps([{"jsonrpc": "2.0", "id": i, "method": "ping", "params": {}} for i in range(60)]) + "\n"
+        out_batch = io.BytesIO()
+        srv.serve_stdio(io.BytesIO(big_batch.encode("utf-8")), out_batch)
+        batch_resp = json.loads(out_batch.getvalue().decode("utf-8").splitlines()[0])
+        self.assertEqual(batch_resp["error"]["code"], -32600)
 
     def test_cross_platform_frozen_binary_ownership_without_exe_suffix(self) -> None:
         posix_bin = (setup_bridge.ROOT / "AI-Harness-Mesh").as_posix()

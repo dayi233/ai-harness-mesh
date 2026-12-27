@@ -173,9 +173,14 @@ def run_checks(directory, home, version, packaged):
     print(f"PASS {directory.name}  SQLite, install x2, preflight x3, MCP initialize, uninstall",flush=True)
 
 
-def main():
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist-dir", default="", help="Directory containing built archives and SHA256SUMS.txt")
+    args = parser.parse_args(argv)
     version, packages = inventory()
-    folder = ROOT / "dist"
+    folder = Path(args.dist_dir).resolve() if args.dist_dir.strip() else (ROOT / "dist")
     sums = {line.split()[1]:line.split()[0] for line in (folder/"SHA256SUMS.txt").read_text().splitlines()}
     with tempfile.TemporaryDirectory(prefix="mesh-check-") as tmp:
         root = Path(tmp).resolve() / "测试 release"

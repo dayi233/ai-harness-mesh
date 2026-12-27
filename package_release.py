@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parent
 EXE = "AI-Harness-Mesh.exe"
 PLUGIN = ("dsh-plugin-harness-bridge/package.json", "dsh-plugin-harness-bridge/lib/index.js")
 NOTICES = ("licenses/Python.txt", "licenses/PyInstaller.txt", "licenses/websocket-client.txt",
-           "licenses/Tcl-Tk.txt", "licenses/pypdf.txt")
+           "licenses/Tcl-Tk.txt", "licenses/pypdf.txt", "licenses/cryptography.txt",
+           "licenses/cffi.txt", "licenses/pycparser.txt")
 SCREENSHOTS = (
     "docs/screenshots/console-mission.png",
     "docs/screenshots/agent-hub.png",
@@ -55,11 +56,12 @@ def inventory():
     return version, {"source": sorted(source), "windows-x64": sorted([*shared, EXE])}
 
 
-def inputs(files):
+def inputs(files, dist_dir: Path | None = None):
     if len(set(f.casefold() for f in files)) != len(files):
         raise ValueError("Repeated file in package")
+    eff_dist = dist_dir if dist_dir is not None else (ROOT / "dist")
     for relative in files:
-        base = ROOT / "dist" if relative == EXE else ROOT
+        base = eff_dist if relative == EXE else ROOT
         path = base / relative
         if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(base.resolve())
                 or not path.stat().st_size):
@@ -72,9 +74,9 @@ def inputs(files):
         yield relative, data
 
 
-def build_archive(destination, files):
+def build_archive(destination, files, dist_dir: Path | None = None):
     prefix = destination.stem + "/"
-    contents = dict(inputs(files))
+    contents = dict(inputs(files, dist_dir=dist_dir))
     with ZipFile(destination, "w") as archive:
         for name, data in contents.items():
             item = ZipInfo(prefix + name, (2026, 1, 1, 0, 0, 0))
@@ -94,6 +96,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-only", action="store_true")
     parser.add_argument(
+        "--dist-dir",
+        default="",
+        help="Optional output directory for generated archives and SHA256SUMS.txt (defaults to dist/)",
+    )
+    parser.add_argument(
         "--sign",
         action="store_true",
         help="Sign SHA256SUMS.txt into SHA256SUMS.txt.sig using ~/.ai-harness-mesh-release-keys/release-ed25519.key or AI_MESH_RELEASE_KEY",
@@ -108,8 +115,8 @@ def main():
     tag = os.environ.get("GITHUB_REF", "")
     if tag.startswith("refs/tags/") and tag != "refs/tags/v" + version:
         raise ValueError("Tag does not match package version")
-    destination = ROOT / "dist"
-    destination.mkdir(exist_ok=True)
+    destination = Path(options.dist_dir).resolve() if options.dist_dir.strip() else (ROOT / "dist")
+    destination.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination) as staging:
         staged = Path(staging)
         sums = []
@@ -117,7 +124,7 @@ def main():
             if options.source_only and label != "source":
                 continue
             name = f"ai-harness-mesh-{version}-{label}.zip"
-            digest = build_archive(staged / name, files)
+            digest = build_archive(staged / name, files, dist_dir=destination)
             sums.append(f"{digest}  {name}")
             print(name, len(files), digest)
         sums_bytes = ("\n".join(sums) + "\n").encode("ascii")

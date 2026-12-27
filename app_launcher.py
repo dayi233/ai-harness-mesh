@@ -321,7 +321,15 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
 
     _set_windows_app_id()
 
-    from bridge_config import APP_VERSION, STATE_DIR, get_config, local_process_lock, read_ui_session_token, write_ui_session_token
+    from bridge_config import (
+        APP_VERSION,
+        STATE_DIR,
+        clear_ui_session_token,
+        get_config,
+        local_process_lock,
+        read_ui_session_token,
+        write_ui_session_token,
+    )
 
     cfg = get_config()
     parser = argparse.ArgumentParser(description="AI Harness Mesh Standalone Desktop Launcher")
@@ -393,7 +401,8 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
     orchestrator = MissionOrchestratorWorker(db_path=str(bus.db_path))
     BridgeGUIHandler.orchestrator_worker = orchestrator
     orchestrator.start()
-    write_ui_session_token(BridgeGUIHandler.browser_token, state_dir=STATE_DIR)
+    disk_code = BridgeGUIHandler.issue_bootstrap_code(ttl_sec=600.0, from_disk=True)
+    write_ui_session_token(disk_code, state_dir=STATE_DIR)
 
     if hasattr(signal, "SIGTERM"):
         def _handle_sigterm(_signum, _frame):
@@ -405,14 +414,17 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
 
     if args.no_window:
         if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
-            print(f"AI Harness Mesh Command Center listening on {url}/?bootstrap={BridgeGUIHandler.browser_token}", flush=True)
+            tty_code = BridgeGUIHandler.issue_bootstrap_code(ttl_sec=300.0)
+            print(f"AI Harness Mesh Command Center listening on {url}/?bootstrap={tty_code}", flush=True)
         else:
-            print(f"AI Harness Mesh Command Center listening on {url} (unlock token written to ~/.ai-harness-bridge/ui-session.token)", flush=True)
+            print(f"AI Harness Mesh Command Center listening on {url} (one-time unlock code written to ~/.ai-harness-bridge/ui-session.token)", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            BridgeGUIHandler.reset_sessions()
+            clear_ui_session_token(state_dir=STATE_DIR)
             orchestrator.shutdown()
             BridgeGUIHandler.codex_worker.shutdown()
             BridgeGUIHandler.cli_worker.shutdown()
@@ -429,8 +441,9 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
 
     try:
         BridgeGUIHandler.restart_requested.clear()
+        launch_code = BridgeGUIHandler.issue_bootstrap_code(ttl_sec=120.0)
         _launch_desktop_window(
-            f"{url}/?bootstrap={BridgeGUIHandler.browser_token}",
+            f"{url}/?bootstrap={launch_code}",
             STATE_DIR,
             prefer_browser=args.browser,
             wait_for_close=not args.keep_alive,
@@ -444,6 +457,8 @@ def _run(argv: Optional[List[str]], resources: ExitStack) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        BridgeGUIHandler.reset_sessions()
+        clear_ui_session_token(state_dir=STATE_DIR)
         orchestrator.shutdown()
         BridgeGUIHandler.codex_worker.shutdown()
         BridgeGUIHandler.cli_worker.shutdown()

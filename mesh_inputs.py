@@ -111,10 +111,8 @@ TEXT_LIMIT = 32 * 1024
 
 def attachment_name(name):
     name = safe_name(name)
-    from bridge_bus import _FORBIDDEN_FILE_NAMES
-    low = name.casefold()
-    if (low in _FORBIDDEN_FILE_NAMES or low.startswith(".env.") or low.endswith((".key", ".pfx", ".p12", ".pem"))
-            or low in (".npmrc", ".netrc", "credentials.json", "id_dsa", "id_ecdsa")):
+    from bridge_bus import is_forbidden_credential_path
+    if is_forbidden_credential_path(name):
         raise ValueError("不能添加凭据文件，请先提供已脱敏的材料")
     return name
 

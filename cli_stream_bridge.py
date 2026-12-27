@@ -31,7 +31,14 @@ sys.dont_write_bytecode = True
 
 from bridge_bus import BridgeBus
 from mesh_usage import HostUsage, store_usage
-from bridge_config import agent_auto_sync_enabled, get_config, resolve_safe_workspace_dir, safe_which, system_exe
+from bridge_config import (
+    agent_auto_sync_enabled,
+    build_minimal_child_env,
+    get_config,
+    resolve_safe_workspace_dir,
+    safe_which,
+    system_exe,
+)
 
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$")
 _MAX_STREAM_CHARS = 200_000
@@ -627,16 +634,15 @@ def execute_cli_streaming_turn(
         writable_roots=writable_roots or [],
     )
 
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["AI_BRIDGE_HOP_DEPTH"] = str(hop_depth)
+    extra_env = {
+        "PYTHONUTF8": "1",
+        "AI_BRIDGE_HOP_DEPTH": str(hop_depth),
+    }
     if thread_id:
-        env["AI_BRIDGE_THREAD_ID"] = thread_id
+        extra_env["AI_BRIDGE_THREAD_ID"] = thread_id
     if db_path:
-        env["AI_BRIDGE_DB"] = db_path
-    # Prevent nested-session rejection and strip sensitive Mesh/host tokens from third-party CLI child env
-    for secret_key in _SCRUBBED_CHILD_ENV_KEYS:
-        env.pop(secret_key, None)
+        extra_env["AI_BRIDGE_DB"] = db_path
+    env = build_minimal_child_env("client", agent_id=agent_id, extra=extra_env)
     if agent_id == "opencode":
         import mesh_opencode
         if permission_mode != "read-only":

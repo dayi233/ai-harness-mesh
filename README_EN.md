@@ -1,8 +1,8 @@
 # AI Harness Mesh
 
-**v2.0.0 · Cross-Platform Multi-Agent Collaboration Console**
+**v2.0.1 · Cross-Platform Multi-Agent Collaboration Console**
 
-[中文](README.md) · [MIT](LICENSE) · [Release Notes](RELEASE-2.0.0.md) · [Test Record](TEST-REPORT-2.0.0.md) · [Client Matrix](CLIENT-MATRIX.md) · [Test Guide](TESTING.md) · [Security](SECURITY.md)
+[中文](README.md) · [MIT](LICENSE) · [Release Notes](RELEASE-2.0.1.md) · [Test Record](TEST-REPORT-2.0.1.md) · [Client Matrix](CLIENT-MATRIX.md) · [Test Guide](TESTING.md) · [Security](SECURITY.md)
 
 Give one brief to multiple local AI coding assistants so they can analyze independently, cross-review, or develop in isolated Git worktrees using their own native accounts, tools, and sessions—while you verify evidence, approve write scopes, and accept deliverables from one local console. Mesh stores orchestration state locally in SQLite WAL; connected clients may send prompts or attachments to their respective model providers and incur charges.
 
@@ -53,8 +53,8 @@ Daily controls stay compact; expanding **Advanced settings & diagnostics** revea
 
 | Mode | Steps | Optional Dependencies |
 |---|---|---|
-| **Windows Standalone Package** | Verify `SHA256SUMS.txt`, extract `ai-harness-mesh-2.0.0-windows-x64.zip` keeping `dsh-plugin-harness-bridge/` beside the exe, and double-click `AI-Harness-Mesh.exe` | No Python required (binary is unsigned) |
-| **Cross-Platform Source** | Run `python app_launcher.py` (or `--browser`) with Python 3.10+ from the repo root; default URL `http://127.0.0.1:8765` | For PDF text preview & shared Codex sessions: `python -m pip install pypdf==6.21.4 websocket-client==1.8.0` (DOCX uses stdlib) |
+| **Windows Standalone Package** | Verify `SHA256SUMS.txt` & `SHA256SUMS.txt.sig`, extract `ai-harness-mesh-2.0.1-windows-x64.zip` keeping `dsh-plugin-harness-bridge/` beside the exe, and double-click `AI-Harness-Mesh.exe` | No Python required (no Authenticode binary signature; verified via Ed25519 manifest signature) |
+| **Cross-Platform Source** | Run `python app_launcher.py` (or `--browser`) with Python 3.10+ from the repo root; default URL `http://127.0.0.1:8765` | For PDF text preview, accelerated Ed25519 verification & shared Codex sessions: `python -m pip install pypdf==7.4.2 cryptography==51.0.1 websocket-client==1.8.0` (DOCX uses stdlib) |
 
 ### 2.2 Four-Step First Mission
 
@@ -155,12 +155,12 @@ The console defaults to Simplified Chinese and switches instantaneously between 
 
 ### 5.1 Upgrades, Optional Update Alerts & Database Recovery
 
-- **Optional Update Alerts & Restart-to-Update**: The console checks GitHub Releases and shows a local banner plus a compact top-bar quick-update button (**hidden when already up to date**). Standalone Windows builds support user-initiated background download and signature verification followed by one-click **Restart & update** (with automatic database backup and rollback on error); source runs stay manual via release page or `git pull`. Switch anytime between **Reminders on / Quick button only / Off**, snooze 30 / 90 / 365 days, or skip a version in **Settings → Version & updates**.
+- **Optional Update Alerts & Restart-to-Update**: The console checks GitHub Releases and shows a local banner plus a compact top-bar quick-update button (**hidden when already up to date**). Starting with `v2.0.1` (which fixes an async staging deadlock and a Windows detached swap-helper launch failure present in `v2.0.0`), standalone Windows builds support user-initiated background download and signature verification followed by one-click **Restart & update** (with automatic database backup and rollback on error); source runs stay manual via release page or `git pull`. **Upgrading from `v2.0.0`**: the original `v2.0.0` updater cannot complete self-update due to those two bugs—stop `v2.0.0`, back up `~/.ai-harness-bridge` and host configs, and extract the verified `v2.0.1` archive into a **new separate directory** to perform a clean manual upgrade once. Switch anytime between **Reminders on / Quick button only / Off**, snooze 30 / 90 / 365 days, or skip a version in **Settings → Version & updates**.
 - **Backup & Rollback**: Stop older instances and back up `~/.ai-harness-bridge` plus host configs before upgrading; never share one state directory across versions. First normal v2.0.0 startup transactionally migrates Schema Revision `0 / 1 → 2`. See [RECOVERY.md](RECOVERY.md) for `db-info` / `db-backup` / `db-restore`, offline `.zip` diagnostics, and rollback drills.
 
 ### 5.2 Validation Scope & Roadmap
 
-- **Verified Baseline**: **382/382 Python unit tests (0 skipped)**, **4/4 Node DSH plugin tests**, real Chrome E2E on both source and compiled `AI-Harness-Mesh.exe`, 5-concurrency × 20-round stress, real `v1.8.3 → v2.0.0` upgrade/rollback rehearsal, 3-mode STM32 benchmark regression, and DeepSeek BYOK live streaming on MiniMax/Qwen/Kimi. See [TEST-REPORT-2.0.0.md](TEST-REPORT-2.0.0.md).
+- **Verified Baseline**: Full Python offline unit suite (0 skipped), Node DSH plugin tests, Chrome E2E on both source and packaged `AI-Harness-Mesh.exe` (including packaged worktree test execution), 5-concurrency × 20-round stress, and `v1.8.3 → v2.0.x` upgrade/rollback rehearsal. See [TEST-REPORT-2.0.1.md](TEST-REPORT-2.0.1.md).
 - **Explicitly Bounded External Gates**: Windows Codex native write stays experimental read-only (Linux/WSL 2 passed); Antigravity global desktop default write-back stays host-bounded; DSH Desktop real-host checks, continuous 24-hour soak on one build, live GitHub Actions runs, and clean external Windows / macOS / Linux host installs remain pre-release external gates.
 
 | Next Phase | Focus | Gate |

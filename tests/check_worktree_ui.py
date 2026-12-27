@@ -21,7 +21,7 @@ def start_package(stack, temp, home):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    os.environ.update(AI_BRIDGE_PORT=str(port), TEMP=str(home), TMP=str(home))
+    os.environ.update(AI_BRIDGE_PORT=str(port), TEMP=str(home), TMP=str(home), AI_BRIDGE_PYTHON=sys.executable)
     exe = str(app / EXE)
     with isolated_process([exe, "--setup", "install", "--targets", "all"], app) as installer:
         if installer.wait(timeout=60) != 0:

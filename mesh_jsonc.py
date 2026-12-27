@@ -104,11 +104,8 @@ def _is_link(p: Path) -> bool:
 
 
 def _reject_links(path: Path) -> None:
-    for cand in (path, path.parent, path.parent.parent):
-        if os.name != "nt" and str(cand) in ("/var", "/tmp", "/etc"):
-            continue
-        if _is_link(cand):
-            raise ValueError("不自动改写链接配置")
+    from bridge_config import reject_reparse_ancestors
+    reject_reparse_ancestors(path, depth=4, message="不自动改写链接配置")
 
 
 def read_bytes(path):

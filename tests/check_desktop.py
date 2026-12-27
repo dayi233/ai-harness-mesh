@@ -38,7 +38,8 @@ def isolated_process(command, directory, *, capture_errors=False):
 
 def fixture_release(temp):
     version, packages = inventory()
-    folder = ROOT / "dist"
+    override = os.environ.get("MESH_TEST_DIST_DIR", "").strip()
+    folder = Path(override).resolve() if override else (ROOT / "dist")
     sums = {line.split()[1]:line.split()[0] for line in (folder/"SHA256SUMS.txt").read_text().splitlines()}
     label = "windows-x64"
     return unpack(folder, temp, f"ai-harness-mesh-{version}-{label}", packages[label], sums), version

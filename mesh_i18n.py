@@ -1312,6 +1312,8 @@ ENGLISH = {
     "单智能体执行": "Single-agent execution",
     "仍要入箱等待人工领取吗？": "Queue in inbox for manual pickup anyway?",
     "导出脱敏诊断包 (.zip)": "Export Redacted Diagnostic Bundle (.zip)",
+    "包含脱敏日志": "Include redacted logs",
+    "已勾选包含脱敏日志尾部，分享前请人工复核内容。继续导出？": "Redacted log tail is included; please review before sharing. Continue export?",
     "未投递": "Not delivered",
     "隔离环境启动失败": "Sandbox startup failed",
     "未发现本轮可核对的变更": "No verifiable edits found in this turn",

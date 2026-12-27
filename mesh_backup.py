@@ -114,10 +114,8 @@ def _check_destination(target: Path, raw_dest: str = "") -> None:
         raise ValueError("Choose a local database path, not a network UNC path.")
     if str(target).startswith("\\\\") or str(target).startswith("//"):
         raise ValueError("Choose a local database path, not a network UNC path.")
-    from bridge_config import is_symlink_or_junction
-    for anc in (target, target.parent):
-        if is_symlink_or_junction(anc):
-            raise ValueError("Destination must not be a symlink or junction.")
+    from bridge_config import reject_reparse_ancestors
+    reject_reparse_ancestors(target, depth=4, message="Destination must not be a symlink or junction.")
     if (not target.name or target.name.lower().endswith(_SIDECARS)
             or (os.name == "nt" and (":" in target.name or target.name.endswith((" ", "."))))):
         raise ValueError("Choose a new database filename, not a SQLite sidecar.")

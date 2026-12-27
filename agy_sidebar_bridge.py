@@ -35,7 +35,16 @@ if str(ROOT) not in sys.path:
 sys.dont_write_bytecode = True
 
 from bridge_bus import BridgeBus
-from bridge_config import agy_dispatch_enabled, agy_model_id, load_overrides, STATE_DIR, agent_auto_sync_enabled, local_process_lock, safe_which
+from bridge_config import (
+    agy_dispatch_enabled,
+    agy_model_id,
+    build_minimal_child_env,
+    load_overrides,
+    STATE_DIR,
+    agent_auto_sync_enabled,
+    local_process_lock,
+    safe_which,
+)
 from bridge_missions import collect_phase_messages
 
 BRIDGE_PROMPT_PREFIX = "[来自全网状总控制台 /"
@@ -337,7 +346,7 @@ def _dispatch_to_sidebar(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=os.environ.copy(),
+                env=build_minimal_child_env("client", agent_id="antigravity"),
                 creationflags=no_win,
                 timeout=20,
             )

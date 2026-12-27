@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from bridge_config import local_process_lock
+from bridge_config import build_minimal_child_env, local_process_lock
 from mesh_inputs import codex_models
 
 _locks = {a: threading.Lock() for a in ("codex","claude-code","dsh","ds-bot")}
@@ -35,8 +35,10 @@ def _claude_models():
     exe = find_agent_cli("claude-code")
     if not exe or not str(exe).lower().endswith(".exe") and os.name == "nt":
         raise ValueError("未找到可直接调用的 Claude Code CLI")
+    claude_env = build_minimal_child_env("client", agent_id="claude-code")
     info = subprocess.run([str(exe),"--version"], stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=6, cwd=str(Path.home()), creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+                            timeout=6, cwd=str(Path.home()), creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
+                            env=claude_env)
     match = re.search(rb"(\d+)\.(\d+)\.(\d+)", info.stdout)
     per_model = bool(match and tuple(map(int,match.groups())) >= (2,1,251))
     request = {"type":"control_request","request_id":"mesh-init","request":{"subtype":"initialize"}}
@@ -44,7 +46,7 @@ def _claude_models():
         "--verbose","--strict-mcp-config","--tools","","--no-session-persistence"],
         input=json.dumps(request)+"\n", capture_output=True, text=True, encoding="utf8", timeout=12,
         cwd=str(Path.home()), creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
-        env={**os.environ,"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"})
+        env=build_minimal_child_env("client", agent_id="claude-code", extra={"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1"}))
     for line in result.stdout.splitlines():
         if not line.startswith("{"):
             continue

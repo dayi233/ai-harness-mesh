@@ -44,6 +44,8 @@ from bridge_config import (
     local_process_lock,
     mesh_agent_token,
     mesh_agent_token_file,
+    reject_reparse_ancestors,
+    revoke_agent_token_file,
     validate_loopback_console_url,
 )
 
@@ -54,15 +56,7 @@ def _is_link_path(p: Path) -> bool:
 
 
 def _reject_path_links(path: Path, depth: int = 3) -> None:
-    cur = path
-    for _ in range(depth):
-        if os.name != "nt" and str(cur) in ("/var", "/tmp", "/etc"):
-            break
-        if _is_link_path(cur):
-            raise ValueError("不自动改写或删除链接配置路径")
-        if cur.parent == cur:
-            break
-        cur = cur.parent
+    reject_reparse_ancestors(path, depth=max(depth, 4), message="不自动改写或删除链接配置路径")
 
 
 def _cli_display_cmd(cfg: Dict[str, Any]) -> str:
@@ -308,13 +302,14 @@ def installed_helper_pids() -> List[int] | None:
         "-and $_.CommandLine -match '(^|\\s)--(mcp|agy-sidebar)(\\s|$)' } | ForEach-Object { $_.ProcessId }"
     )
     try:
-        from bridge_config import system_exe
+        from bridge_config import build_minimal_child_env, system_exe
         ps_exe = system_exe("powershell.exe")
         if not ps_exe:
             return None
         found = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-Command", command],
                                capture_output=True, text=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
-                               env={**os.environ, "AI_MESH_HELPER_PATH": str(Path(sys.executable).resolve())}, check=True)
+                               env=build_minimal_child_env("tool", extra={"AI_MESH_HELPER_PATH": str(Path(sys.executable).resolve())}),
+                               check=True)
     except (OSError, subprocess.SubprocessError):
         return None
     return [int(line) for line in found.stdout.splitlines() if line.strip().isdigit()]
@@ -956,7 +951,8 @@ def uninstall_dsh_integration() -> Dict[str, Any]:
         skill_file.unlink(missing_ok=True)
     if skipped:
         return {"connected": True, "skipped_profiles": sorted(set(skipped)), "error": "部分 DSH 配置属于其他安装目录，或插件文件尚未释放"}
-    return {"connected": False, "restart_hint": "退出或重载 DSH，让它释放旧 MCP 辅助进程"}
+    revoke_agent_token_file("dsh", state_dir=Path(cfg.get("state_dir") or STATE_DIR))
+    return {"connected": False, "token_revoked": True, "restart_hint": "退出或重载 DSH，让它释放旧 MCP 辅助进程"}
 
 
 def get_integrations_status(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -1032,9 +1028,11 @@ def doctor() -> Dict[str, Any]:
     with TemporaryDirectory(prefix="mesh-doctor-", dir=STATE_DIR) as scratch:
         try:
             request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+            from bridge_config import build_minimal_child_env as _min_env
             probe = subprocess.run(get_self_invocation("mcp", ["--agent", "codex", "--db", str(Path(scratch) / "probe.db")]),
                                    input=json.dumps(request) + "\n", capture_output=True, text=True, encoding="utf-8",
-                                   timeout=12, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+                                   timeout=12, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                                   env=_min_env("tool"))
             response = json.loads(probe.stdout.splitlines()[0])
             mcp_ok = probe.returncode == 0 and response.get("id") == 1 and "result" in response
             checks.append({"check": "mcp_stdio_handshake", "status": "passed" if mcp_ok else "failed"})

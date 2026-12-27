@@ -42,7 +42,7 @@ class AgentContract(unittest.TestCase):
         self.assertNotIn(self.agent, self.bus.registered_agent_ids())
         with self.assertRaises(ValueError):
             self.bus.create_mission(title="disabled", brief={}, participants=[self.agent])
-        self.bus.sync_catalog_roster([{**record, "connected": True}])
+        self.bus.sync_catalog_roster([{**record, "connected": True}], enable_connected=True)
         active = [row for row in BridgeBus(self.path).list_agents() if row["agent_id"] == self.agent]
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0]["display_name"], record["display_name"])

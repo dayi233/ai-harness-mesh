@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bridge_bus import BridgeBus, check_compliance_and_secrets
 from mesh_usage import codex_usage, store_usage
-from bridge_config import APP_VERSION, CODEX_MCP_NAME, get_config, load_overrides, resolve_safe_workspace_dir
+from bridge_config import APP_VERSION, CODEX_MCP_NAME, build_minimal_child_env, get_config, load_overrides, resolve_safe_workspace_dir
 from bridge_missions import collect_phase_messages
 from mesh_workspace import validate_write_paths
 from mesh_limits import is_quota_error, codex_notice, exhausted_window
@@ -272,12 +272,15 @@ class CodexAppServerClient:
         if not codex_exe or not Path(codex_exe).is_file():
             raise RuntimeError("Cannot find Codex executable (`codex.exe`); check `setup_bridge.py doctor`.")
 
-        env = os.environ.copy()
-        for secret_k in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN"):
-            env.pop(secret_k, None)
-        env["PYTHONUTF8"] = "1"
-        env["CODEX_HOME"] = cfg["codex_home"]
-        env["AI_BRIDGE_DB"] = self._db_path or cfg["db_path"]
+        env = build_minimal_child_env(
+            "client",
+            agent_id="codex",
+            extra={
+                "PYTHONUTF8": "1",
+                "CODEX_HOME": cfg["codex_home"],
+                "AI_BRIDGE_DB": self._db_path or cfg["db_path"],
+            },
+        )
 
         # Dynamically disable unrelated third-party MCP servers during headless bridge turns
         # so slow external MCP startups (e.g. desktop-only REPLs or offline tools) never stall turns.

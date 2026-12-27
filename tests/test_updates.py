@@ -276,6 +276,7 @@ class UpdateSigningAndHotSwapTests(unittest.TestCase):
         self.state_dir = Path(self.tmp.name) / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.prev_disable_env = os.environ.pop("AI_BRIDGE_DISABLE_UPDATE_CHECK", None)
+        mesh_updates._LAST_FORCED_CHECK_MONOTONIC = 0.0
         mesh_updates._set_stage_progress(state="idle", version="", percent=0, bytes_downloaded=0, bytes_total=0, message="", error="")
 
     def tearDown(self):
@@ -380,6 +381,7 @@ class UpdateSigningAndHotSwapTests(unittest.TestCase):
             spawn_helper=False,
             relaunch=False,
             allow_non_frozen=True,
+            public_key_b64=pub_b64,
         )
         self.assertTrue(apply_res["ok"])
         self.assertEqual(restart_called, [True])
@@ -402,6 +404,133 @@ class UpdateSigningAndHotSwapTests(unittest.TestCase):
             self.assertEqual(json.loads((app_root / "dsh-plugin-harness-bridge" / "package.json").read_text(encoding="utf-8"))["version"], "2.1.0")
             self.assertEqual((Path(plan["backup_dir"]) / "AI-Harness-Mesh.exe").read_bytes(), old_exe)
             self.assertFalse(Path(plan["staged_manifest"]).exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell swap helper test")
+    def test_windows_real_spawn_helper_executes_swap_after_child_exit(self):
+        seed = hashlib.sha256(b"mesh-test-key-seed-real-spawn").digest()
+        new_exe = b"MZ-SIMULATED-NEW-BINARY-v2.1.0-REAL-SPAWN" * 8
+        zip_bytes = _build_fake_release_zip("2.1.0", new_exe)
+        zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+        sums_bytes = f"{zip_sha}  ai-harness-mesh-2.1.0-windows-x64.zip\n".encode("ascii")
+        sig_text, pub_b64 = _pure_ed25519_sign(seed, sums_bytes)
+        sig_bytes = sig_text.encode("ascii")
+
+        repo = mesh_updates.DEFAULT_UPDATE_REPO
+        base_dl = f"https://github.com/{repo}/releases/download/v2.1.0"
+        mesh_updates.check_for_updates(
+            force=True,
+            fetcher=lambda r: {
+                "tag_name": "v2.1.0",
+                "html_url": f"https://github.com/{r}/releases/tag/v2.1.0",
+                "assets": [
+                    {"name": "ai-harness-mesh-2.1.0-windows-x64.zip", "browser_download_url": f"{base_dl}/ai-harness-mesh-2.1.0-windows-x64.zip"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": f"{base_dl}/SHA256SUMS.txt"},
+                    {"name": "SHA256SUMS.txt.sig", "browser_download_url": f"{base_dl}/SHA256SUMS.txt.sig"},
+                ],
+            },
+            state_dir=self.state_dir,
+            overrides={},
+            current_version="2.0.0",
+        )
+        url_map = {
+            f"{base_dl}/SHA256SUMS.txt": sums_bytes,
+            f"{base_dl}/SHA256SUMS.txt.sig": sig_bytes,
+            f"{base_dl}/ai-harness-mesh-2.1.0-windows-x64.zip": zip_bytes,
+        }
+        mesh_updates.stage_update_sync(
+            state_dir=self.state_dir,
+            overrides={},
+            current_version="2.0.0",
+            downloader=lambda u, _r, _m, _cb: url_map[u],
+            public_key_b64=pub_b64,
+            allow_non_frozen=True,
+        )
+
+        app_root = Path(self.tmp.name) / "install_spawn"
+        (app_root / "dsh-plugin-harness-bridge" / "lib").mkdir(parents=True, exist_ok=True)
+        old_exe = b"MZ-OLD-BINARY-v2.0.0" * 4
+        (app_root / "AI-Harness-Mesh.exe").write_bytes(old_exe)
+        (app_root / "dsh-plugin-harness-bridge" / "package.json").write_text('{"version":"2.0.0"}', encoding="utf-8")
+        (app_root / "dsh-plugin-harness-bridge" / "lib" / "index.js").write_text("// old", encoding="utf-8")
+        db_file = self.state_dir / "bridge.db"
+        BridgeBus(db_path=db_file)
+
+        # Spawn a real short-lived child process to test autonomous helper execution after exit.
+        dummy = subprocess.Popen(
+            [os.sys.executable, "-c", "import time; time.sleep(0.8)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            pyi_poison = {
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
+                "_PYI_APPLICATION_HOME_DIR": str(Path(self.tmp.name) / "dead_mei"),
+                "_PYI_ARCHIVE_FILE": str(app_root / "AI-Harness-Mesh.exe"),
+                "_MEIPASS": str(Path(self.tmp.name) / "dead_mei"),
+                "_MEIPASS2": str(Path(self.tmp.name) / "dead_mei"),
+            }
+            captured_envs = []
+            real_popen = subprocess.Popen
+
+            def _capturing_popen(*pargs, **pkwargs):
+                captured_envs.append(dict(pkwargs.get("env") or {}))
+                return real_popen(*pargs, **pkwargs)
+
+            with mock.patch.dict(os.environ, pyi_poison), mock.patch(
+                "os.getpid", return_value=dummy.pid
+            ), mock.patch.object(
+                mesh_updates, "_current_process_start_utc_ticks", return_value=0
+            ), mock.patch.object(
+                mesh_updates.subprocess, "Popen", side_effect=_capturing_popen
+            ):
+                apply_res = mesh_updates.apply_staged_update(
+                    state_dir=self.state_dir,
+                    app_root=app_root,
+                    db_path=db_file,
+                    current_version="2.0.0",
+                    spawn_helper=True,
+                    relaunch=False,
+                    allow_non_frozen=True,
+                    public_key_b64=pub_b64,
+                )
+            self.assertEqual(len(captured_envs), 1)
+            for forbidden in pyi_poison:
+                self.assertNotIn(forbidden, captured_envs[0])
+            script_text = Path(apply_res["script_path"]).read_text(encoding="utf-8")
+            self.assertIn("Clear-PyInstallerEnv", script_text)
+            self.assertTrue(apply_res["ok"])
+            self.assertEqual(dummy.wait(timeout=10), 0)
+        finally:
+            if dummy.poll() is None:
+                dummy.kill()
+                dummy.wait(timeout=5)
+
+        log_path = self.state_dir / "updates" / "apply-update.log"
+        staged_manifest = mesh_updates._staged_manifest_path(self.state_dir)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if (
+                not staged_manifest.exists()
+                and not Path(apply_res["plan_path"]).exists()
+                and not Path(apply_res["script_path"]).exists()
+                and (app_root / "AI-Harness-Mesh.exe").read_bytes() == new_exe
+            ):
+                break
+            time.sleep(0.25)
+
+        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+        self.assertEqual((app_root / "AI-Harness-Mesh.exe").read_bytes(), new_exe, log_text)
+        self.assertEqual(
+            json.loads((app_root / "dsh-plugin-harness-bridge" / "package.json").read_text(encoding="utf-8"))["version"],
+            "2.1.0",
+        )
+        self.assertFalse(staged_manifest.exists())
+        self.assertIn("Swap & relaunch complete", log_text)
+        backups = list((self.state_dir / "updates").glob("backup-v2.0.0-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "AI-Harness-Mesh.exe").read_bytes(), old_exe)
 
     def test_rejects_bad_signature_bad_hash_zipslip_and_disk_tamper(self):
         seed = hashlib.sha256(b"mesh-test-key-seed-2").digest()
@@ -492,7 +621,7 @@ class UpdateSigningAndHotSwapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "哈希发生变化"):
             mesh_updates.apply_staged_update(
                 state_dir=self.state_dir, app_root=app_root, current_version="2.0.0",
-                spawn_helper=False, relaunch=False, allow_non_frozen=True,
+                spawn_helper=False, relaunch=False, allow_non_frozen=True, public_key_b64=pub_b64,
             )
         plugin_js.write_bytes(orig_js)
         extra_file = Path(res["staged"]["payload_dir"]) / "injected.dll"
@@ -500,9 +629,42 @@ class UpdateSigningAndHotSwapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "文件清单发生变化"):
             mesh_updates.apply_staged_update(
                 state_dir=self.state_dir, app_root=app_root, current_version="2.0.0",
-                spawn_helper=False, relaunch=False, allow_non_frozen=True,
+                spawn_helper=False, relaunch=False, allow_non_frozen=True, public_key_b64=pub_b64,
             )
         extra_file.unlink()
+
+        # 4b. B2 independent proof-bundle verification across restart & proof tampering/deletion
+        reloaded = mesh_updates._load_valid_staged(
+            state_dir=self.state_dir, current_version="2.0.0", public_key_b64=pub_b64
+        )
+        self.assertIsNotNone(reloaded)
+        # Tampering staged.json file_hashes alone cannot forge file inventory against signed proof ZIP
+        manifest_path = mesh_updates._staged_manifest_path(self.state_dir)
+        orig_manifest_bytes = manifest_path.read_bytes()
+        tampered_manifest = json.loads(orig_manifest_bytes.decode("utf-8"))
+        tampered_manifest["file_hashes"]["AI-Harness-Mesh.exe"] = "0" * 64
+        manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
+        # Real proof ZIP overrides staged.json; replacing payload with matching fake hash fails against proof ZIP
+        proof_dir = Path(res["staged"]["proof_dir"])
+        sums_file = proof_dir / "SHA256SUMS.txt"
+        orig_sums = sums_file.read_bytes()
+        sums_file.write_bytes(b"0" * 64 + b"  ai-harness-mesh-2.1.0-windows-x64.zip\n")
+        self.assertIsNone(
+            mesh_updates._load_valid_staged(state_dir=self.state_dir, current_version="2.0.0", public_key_b64=pub_b64)
+        )
+        with self.assertRaisesRegex(ValueError, "签名重验失败"):
+            mesh_updates.apply_staged_update(
+                state_dir=self.state_dir, app_root=app_root, current_version="2.0.0",
+                spawn_helper=False, relaunch=False, allow_non_frozen=True, public_key_b64=pub_b64,
+            )
+        sums_file.unlink()
+        with self.assertRaisesRegex(ValueError, "证明文件不完整"):
+            mesh_updates.apply_staged_update(
+                state_dir=self.state_dir, app_root=app_root, current_version="2.0.0",
+                spawn_helper=False, relaunch=False, allow_non_frozen=True, public_key_b64=pub_b64,
+            )
+        sums_file.write_bytes(orig_sums)
+        manifest_path.write_bytes(orig_manifest_bytes)
 
         # 5. Backslash & percent-encoded traversal URLs rejected
         self.assertEqual(
@@ -531,6 +693,8 @@ class UpdateHttpTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name)
         self.prev_disable_env = os.environ.pop("AI_BRIDGE_DISABLE_UPDATE_CHECK", None)
+        mesh_updates._LAST_FORCED_CHECK_MONOTONIC = 0.0
+        mesh_updates._set_stage_progress(state="idle", version="", percent=0, bytes_downloaded=0, bytes_total=0, message="", error="")
         self.bus = BridgeBus(db_path=self.state_dir / "bridge.db")
         self.orig_state = bridge_config.STATE_DIR
         self.orig_cfg = bridge_config.CONFIG_FILE
@@ -555,6 +719,8 @@ class UpdateHttpTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        mesh_updates._LAST_FORCED_CHECK_MONOTONIC = 0.0
+        mesh_updates._set_stage_progress(state="idle", version="", percent=0, bytes_downloaded=0, bytes_total=0, message="", error="")
         bridge_gui.BridgeGUIHandler.bus = self.prev_bus
         bridge_gui.BridgeGUIHandler.codex_worker = self.prev_codex
         bridge_gui.BridgeGUIHandler.cli_worker = self.prev_cli
@@ -637,6 +803,107 @@ class UpdateHttpTests(unittest.TestCase):
         code_stage_src, stage_data = self._req("POST", "/api/updates/stage", {})
         self.assertEqual(code_stage_src, 400)
         self.assertIn("源码", stage_data["error"])
+
+    def test_http_async_stage_concurrent_and_retry_on_error(self):
+        seed = hashlib.sha256(b"mesh-test-key-seed-http-async").digest()
+        zip_bytes = _build_fake_release_zip("2.1.0", b"MZ-HTTP-ASYNC-STAGE-210" * 4)
+        zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+        sums_bytes = f"{zip_sha}  ai-harness-mesh-2.1.0-windows-x64.zip\n".encode("ascii")
+        sig_text, pub_b64 = _pure_ed25519_sign(seed, sums_bytes)
+        sig_bytes = sig_text.encode("ascii")
+
+        repo = mesh_updates.DEFAULT_UPDATE_REPO
+        base_dl = f"https://github.com/{repo}/releases/download/v2.1.0"
+        entered_worker = threading.Event()
+        release_worker = threading.Event()
+        worker_calls = []
+
+        def fake_bytes(url, _r, _m, _cb):
+            worker_calls.append(url)
+            if len(worker_calls) == 1:
+                entered_worker.set()
+                release_worker.wait(timeout=5.0)
+                raise OSError("simulated transient failure")
+            if url.endswith("SHA256SUMS.txt"):
+                return sums_bytes
+            if url.endswith("SHA256SUMS.txt.sig"):
+                return sig_bytes
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        def fake_dl_file(url, _r, dest_path: Path, _m, on_progress=None):
+            self.assertEqual(url, f"{base_dl}/ai-harness-mesh-2.1.0-windows-x64.zip")
+            fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(zip_bytes)
+            if on_progress:
+                on_progress(len(zip_bytes), len(zip_bytes))
+            return zip_sha, len(zip_bytes)
+
+        orig_verify = mesh_updates.verify_sha256sums_signature
+
+        def verify_with_test_pub(sums_b: bytes, sig_b: bytes, *, public_key_b64: str = mesh_updates.TRUSTED_RELEASE_PUBLIC_KEY_B64) -> bool:
+            return orig_verify(sums_b, sig_b, public_key_b64=pub_b64)
+
+        with mock.patch.object(mesh_updates, "verify_sha256sums_signature", side_effect=verify_with_test_pub), mock.patch.object(
+            mesh_updates, "_can_hot_update_runtime", return_value=True
+        ), mock.patch.object(
+            mesh_updates,
+            "_default_fetcher",
+            return_value={
+                "tag_name": "v2.1.0",
+                "name": "v2.1.0",
+                "html_url": f"https://github.com/{repo}/releases/tag/v2.1.0",
+                "assets": [
+                    {"name": "ai-harness-mesh-2.1.0-windows-x64.zip", "browser_download_url": f"{base_dl}/ai-harness-mesh-2.1.0-windows-x64.zip"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": f"{base_dl}/SHA256SUMS.txt"},
+                    {"name": "SHA256SUMS.txt.sig", "browser_download_url": f"{base_dl}/SHA256SUMS.txt.sig"},
+                ],
+            },
+        ), mock.patch.object(mesh_updates, "_default_download_bytes", side_effect=fake_bytes), mock.patch.object(
+            mesh_updates, "_default_download_to_file", side_effect=fake_dl_file
+        ):
+            code, chk = self._req("POST", "/api/updates/check", {"force": True})
+            self.assertEqual(code, 200)
+            self.assertTrue(chk["update_status"]["can_stage_now"])
+
+            # First POST /api/updates/stage must return immediately without _STAGE_LOCK self-deadlock
+            code1, res1 = self._req("POST", "/api/updates/stage", {})
+            self.assertEqual(code1, 200)
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1.get("started"))
+            self.assertTrue(entered_worker.wait(timeout=3.0))
+
+            # Concurrent duplicate click while downloading must return already_running without second worker
+            code_dup, res_dup = self._req("POST", "/api/updates/stage", {})
+            self.assertEqual(code_dup, 200)
+            self.assertTrue(res_dup["ok"])
+            self.assertTrue(res_dup.get("already_running"))
+            self.assertEqual(len(worker_calls), 1)
+
+            # Let first attempt fail and verify error state is observable and retryable
+            release_worker.set()
+            err_state = ""
+            for _ in range(40):
+                _, ov_err = self._req("GET", "/api/overview")
+                err_state = ov_err["update_status"]["install_state"]["state"]
+                if err_state == "error":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(err_state, "error")
+
+            # Retry POST /api/updates/stage -> completes verification and marks restart_ready
+            code2, res2 = self._req("POST", "/api/updates/stage", {})
+            self.assertEqual(code2, 200)
+            self.assertTrue(res2.get("started"))
+            ready = False
+            for _ in range(50):
+                _, ov_ok = self._req("GET", "/api/overview")
+                ust = ov_ok["update_status"]
+                if ust.get("restart_ready") and ust.get("staged_version") == "2.1.0":
+                    ready = True
+                    break
+                time.sleep(0.1)
+            self.assertTrue(ready)
 
 
 if __name__ == "__main__":

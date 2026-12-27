@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from bridge_config import STATE_DIR, agy_dispatch_enabled, agy_model_id, load_overrides, save_overrides
+from bridge_config import STATE_DIR, agy_dispatch_enabled, agy_model_id, build_minimal_child_env, load_overrides, save_overrides
 from mesh_agy_preferences import read_selection, update_selection
 from mesh_agy_turns import model_effort
 
@@ -239,7 +239,11 @@ def _agy_identity(agy_bin):
         result = subprocess.run(
             [agy_bin, "login", "--status"], stdin=subprocess.DEVNULL, capture_output=True,
             timeout=6, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env=dict(os.environ, NO_COLOR="1", ANTIGRAVITY_CLI_DISABLE_AUTO_UPDATE="1"))
+            env=build_minimal_child_env(
+                "client",
+                agent_id="antigravity",
+                extra={"NO_COLOR": "1", "ANTIGRAVITY_CLI_DISABLE_AUTO_UPDATE": "1"},
+            ))
         if result.returncode == 0:
             address = re.search(rb"[^\s<>]+@[^\s<>]+", result.stdout + b"\n" + result.stderr)
             if address:
@@ -260,7 +264,11 @@ def _query_agy_catalog(agy_bin, runner):
             res = subprocess.run(
                 cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                env=dict(os.environ, NO_COLOR="1", ANTIGRAVITY_CLI_DISABLE_AUTO_UPDATE="1"),
+                env=build_minimal_child_env(
+                    "client",
+                    agent_id="antigravity",
+                    extra={"NO_COLOR": "1", "ANTIGRAVITY_CLI_DISABLE_AUTO_UPDATE": "1"},
+                ),
             )
             rc, output = res.returncode, res.stdout or ""
             diagnostic = getattr(res, "stderr", "") or ""

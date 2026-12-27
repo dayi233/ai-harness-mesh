@@ -30,6 +30,7 @@ sys.dont_write_bytecode = True
 
 from bridge_config import (
     ROOT,
+    STATE_DIR,
     CODEX_MCP_NAME,
     discover_dsh_profiles,
     get_config,
@@ -37,6 +38,7 @@ from bridge_config import (
     is_dsh_ui_profile,
     mesh_agent_token,
     mesh_agent_token_file,
+    revoke_agent_token_file,
     local_process_lock,
     safe_which,
     validate_loopback_console_url,
@@ -418,7 +420,11 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
                     updated, "# --- BEGIN dsh-harness-bridge-stream ---", "# --- END dsh-harness-bridge-stream ---"
                 )
                 eff_state_dir = Path(cfg["state_dir"])
-                token_file = mesh_agent_token_file(agent_id, state_dir=eff_state_dir, token=mesh_agent_token(agent_id))
+                token_file = mesh_agent_token_file(
+                    agent_id,
+                    state_dir=eff_state_dir,
+                    token=mesh_agent_token(agent_id, state_dir=eff_state_dir),
+                )
                 stream_snippet = (
                     "\n# --- BEGIN dsh-harness-bridge-stream ---\n"
                     "- insert:\n"
@@ -446,7 +452,7 @@ def _connect_cordis_home(agent_id: str, home_dir: Path, cfg: Dict[str, Any]) -> 
     }
 
 
-def _disconnect_cordis_home(home_dir: Path) -> Dict[str, Any]:
+def _disconnect_cordis_home(home_dir: Path, *, agent_id: str = "", state_dir: Optional[Path] = None) -> Dict[str, Any]:
     from setup_bridge import _strip_delimited_block, atomic_config_write
 
     for pdir in discover_dsh_profiles(home_dir):
@@ -469,7 +475,9 @@ def _disconnect_cordis_home(home_dir: Path) -> Dict[str, Any]:
     sf = home_dir / "skills" / "harness-bridge.md"
     if sf.is_file() and not _skill_is_link(sf) and not _skill_is_link(sf.parent):
         sf.unlink(missing_ok=True)
-    return {"connected": False}
+    if agent_id:
+        revoke_agent_token_file(agent_id, state_dir=state_dir)
+    return {"connected": False, "token_revoked": bool(agent_id)}
 
 
 def _cordis_home_status(home_dir: Path) -> Tuple[bool, List[str], bool]:
@@ -1214,26 +1222,33 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
     aid = (agent_id or "").lower().strip()
     home = Path.home()
     roam = _appdata_roaming()
+    state_dir = Path(effective_cfg.get("state_dir") or STATE_DIR)
+
+    def _finalize(res: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(res, dict) and not res.get("connected") and not res.get("error"):
+            revoke_agent_token_file(aid, state_dir=state_dir)
+            res.setdefault("token_revoked", True)
+        return res
 
     if aid == "antigravity":
         from setup_bridge import uninstall_antigravity_plugin
 
-        return uninstall_antigravity_plugin()
+        return _finalize(uninstall_antigravity_plugin())
     if aid == "codex":
         from setup_bridge import uninstall_codex_integration
 
-        return uninstall_codex_integration()
+        return _finalize(uninstall_codex_integration())
     if aid == "dsh":
         from setup_bridge import uninstall_dsh_integration
 
         return uninstall_dsh_integration()
     if aid == "ds-bot":
-        return _disconnect_cordis_home(home / ".ds-bot")
+        return _disconnect_cordis_home(home / ".ds-bot", agent_id=aid, state_dir=state_dir)
     if aid == "claude-code":
         cdir, cmcp = _claude_paths(home, writing=True)
-        return _disconnect_json_mcp(cmcp, "mcpServers", skill_dir=cdir / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(cmcp, "mcpServers", skill_dir=cdir / "skills" / "harness-bridge"))
     if aid == "cursor":
-        return _disconnect_json_mcp(home / ".cursor" / "mcp.json", "mcpServers", skill_dir=home / ".cursor" / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(home / ".cursor" / "mcp.json", "mcpServers", skill_dir=home / ".cursor" / "skills" / "harness-bridge"))
     if aid == "opencode":
         opencode_cfg = mesh_opencode.config_path()
         mesh_opencode.require_standard_path(opencode_cfg)
@@ -1243,37 +1258,37 @@ def disconnect_catalog_agent(agent_id: str, cfg: Optional[Dict[str, Any]] = None
         for section in ("mcp", "mcp.servers"):
             if section != key and _has_json_mcp_key(opencode_cfg, section):
                 _disconnect_json_mcp(opencode_cfg, section)
-        return _disconnect_json_mcp(opencode_cfg, key, skill_dir=opencode_cfg.parent / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(opencode_cfg, key, skill_dir=opencode_cfg.parent / "skills" / "harness-bridge"))
     if aid == "gemini-cli":
-        return _disconnect_json_mcp(_profile_file(home, "GEMINI_CLI_HOME", writing=True), "mcpServers")
+        return _finalize(_disconnect_json_mcp(_profile_file(home, "GEMINI_CLI_HOME", writing=True), "mcpServers"))
     if aid == "vscode":
-        return _disconnect_json_mcp(roam / "Code" / "User" / "mcp.json", "servers")
+        return _finalize(_disconnect_json_mcp(roam / "Code" / "User" / "mcp.json", "servers"))
     if aid == "windsurf":
-        return _disconnect_json_mcp(home / ".codeium" / "windsurf" / "mcp_config.json", "mcpServers")
+        return _finalize(_disconnect_json_mcp(home / ".codeium" / "windsurf" / "mcp_config.json", "mcpServers"))
     if aid == "cline":
         cdir = _find_ext_storage("saoudrizwan.claude-dev")
-        return _disconnect_json_mcp(cdir / "settings" / "cline_mcp_settings.json", "mcpServers") if cdir else {"connected": False}
+        return _finalize(_disconnect_json_mcp(cdir / "settings" / "cline_mcp_settings.json", "mcpServers") if cdir else {"connected": False})
     if aid == "roo-code":
         rdir = _find_ext_storage("rooveterinaryinc.roo-cline")
-        return _disconnect_json_mcp(rdir / "settings" / "mcp_settings.json", "mcpServers") if rdir else {"connected": False}
+        return _finalize(_disconnect_json_mcp(rdir / "settings" / "mcp_settings.json", "mcpServers") if rdir else {"connected": False})
     if aid == "trae":
-        return _disconnect_json_mcp(roam / "Trae" / "User" / "mcp.json", "mcpServers")
+        return _finalize(_disconnect_json_mcp(roam / "Trae" / "User" / "mcp.json", "mcpServers"))
     if aid == "zed":
         zed_cfg = (roam / "Zed" / "settings.json") if os.name == "nt" else (home / ".config" / "zed" / "settings.json")
-        return _disconnect_json_mcp(zed_cfg, "context_servers")
+        return _finalize(_disconnect_json_mcp(zed_cfg, "context_servers"))
     if aid == "kimi-code":
-        return _disconnect_json_mcp(_profile_file(home, "KIMI_CODE_HOME", writing=True), "mcpServers")
+        return _finalize(_disconnect_json_mcp(_profile_file(home, "KIMI_CODE_HOME", writing=True), "mcpServers"))
     if aid == "qwen-code":
-        return _disconnect_json_mcp(home / ".qwen" / "settings.json", "mcpServers")
+        return _finalize(_disconnect_json_mcp(home / ".qwen" / "settings.json", "mcpServers"))
     if aid == "codebuddy":
-        return _disconnect_json_mcp(home / ".workbuddy" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy" / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(home / ".workbuddy" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy" / "skills" / "harness-bridge"))
     if aid == "codebuddy-pro":
-        return _disconnect_json_mcp(home / ".workbuddy-ai" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy-ai" / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(home / ".workbuddy-ai" / ".mcp.json", "mcpServers", skill_dir=home / ".workbuddy-ai" / "skills" / "harness-bridge"))
     if aid == "minimax-code":
         mm_mcp = _profile_file(home, "MINIMAX_DATA_DIR", writing=True)
-        return _disconnect_json_mcp(mm_mcp, "mcpServers", skill_dir=mm_mcp.parent / "skills" / "harness-bridge")
+        return _finalize(_disconnect_json_mcp(mm_mcp, "mcpServers", skill_dir=mm_mcp.parent / "skills" / "harness-bridge"))
     if aid == "devin":
         devin_mcp = (roam / "devin" / "mcp_config.json") if os.name == "nt" else (home / ".config" / "devin" / "mcp_config.json")
-        return _disconnect_json_mcp(devin_mcp, "mcpServers")
+        return _finalize(_disconnect_json_mcp(devin_mcp, "mcpServers"))
 
     raise ValueError(f"Unknown catalog agent '{agent_id}'")

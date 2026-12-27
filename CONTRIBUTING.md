@@ -10,7 +10,7 @@
 
 源码使用 Python 3.10+。插件语法测试使用 Node.js 22。下面的命令在项目根目录执行。请在独立 PowerShell 窗口运行，保留临时目录用于检查结果。环境变量只对当前窗口及子进程生效。
 
-完整复测建议在隔离虚拟环境安装 `python -m pip install pytest==9.2.0 pypdf==6.21.4 websocket-client==1.8.0`。PDF 子进程以隔离模式运行，请把依赖装进同一个解释器。缺少可选依赖时部分集成项会标为跳过，报告中须注明。
+完整复测建议在隔离虚拟环境安装 `python -m pip install pytest==9.2.0 pypdf==7.4.2 cryptography==51.0.1 websocket-client==1.8.0`。PDF 子进程以隔离模式运行，请把依赖装进同一个解释器。缺少可选依赖时部分集成项会标为跳过，报告中须注明。
 
 ```powershell
 $testHome = Join-Path ([IO.Path]::GetTempPath()) ("mesh-tests-" + [guid]::NewGuid())
@@ -55,10 +55,10 @@ python tests/soak_console.py --seconds 30 --interval 5 --retry-every 2 --report 
 
 ## 构建发布包
 
-在带 Tcl/Tk 的 Windows x64 Python 3.12 全新环境中运行。源码打包可单独执行 `python package_release.py --source-only`。需要两种交付物时请使用以下完整流程。
+在带 Tcl/Tk 与已修复 Expat（建议 Windows x64 Python 3.14.11+ / Expat 2.11.0，或 POSIX Python 3.12.16+ / Expat >= 2.9.0）的全新环境中运行。源码打包可单独执行 `python package_release.py --source-only`。需要两种交付物时请使用以下完整流程。
 
 ```powershell
-python -m pip install pyinstaller==6.22.3 websocket-client==1.8.0 pypdf==6.21.4 pytest==9.2.0
+python -m pip install pyinstaller==6.22.3 websocket-client==1.8.0 pypdf==7.4.2 cryptography==51.0.1 pytest==9.2.0
 python build_exe.py
 python package_release.py
 python tests/check_package.py

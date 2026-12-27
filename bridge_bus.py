@@ -1046,16 +1046,39 @@ class BridgeBus:
     def registered_agent_ids(self) -> List[str]:
         return [a["agent_id"] for a in self.list_agents(include_disabled=False)]
 
-    def set_agent_enabled(self, agent_id: str, enabled: bool) -> None:
+    def get_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
         aid = (agent_id or "").lower().strip()
         with self._connect() as conn:
-            conn.execute("UPDATE agents SET enabled = ? WHERE agent_id = ?", (1 if enabled else 0, aid))
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+            return dict(row) if row else None
 
-    def sync_catalog_roster(self, catalog_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Synchronize active Mesh `agents` (`enabled=1/0`) with Switchboard `connected` toggles.
+    def is_agent_enabled(self, agent_id: str) -> bool:
+        aid = (agent_id or "").lower().strip()
+        if aid == "user":
+            return True
+        row = self.get_agent(aid)
+        return bool(row and row.get("enabled") == 1)
+
+    def set_agent_enabled(self, agent_id: str, enabled: bool, *, manual: bool = True) -> None:
+        aid = (agent_id or "").lower().strip()
+        val = 1 if enabled else (-1 if manual else 0)
+        with self._connect() as conn:
+            conn.execute("UPDATE agents SET enabled = ? WHERE agent_id = ?", (val, aid))
+
+    def sync_catalog_roster(
+        self,
+        catalog_entries: List[Dict[str, Any]],
+        *,
+        enable_connected: bool = False,
+        enable_agents: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        """Synchronize active Mesh `agents` (`enabled=1/0/-1`) with Switchboard `connected` toggles.
 
         Performs a read-only dirty check first so frequent `/api/overview` polls do not acquire write locks.
+        Manually disabled/revoked agents (`enabled == -1`) are never silently re-enabled by passive polls
+        or by enabling unrelated catalog entries.
         """
+        allowed_enable = None if enable_agents is None else {str(a).lower().strip() for a in enable_agents}
         with self._connect() as conn:
             existing_rows = {
                 r["agent_id"]: dict(r)
@@ -1073,6 +1096,11 @@ class BridgeBus:
             is_conn = bool(item.get("connected"))
             cur = existing_rows.get(aid)
             if is_conn:
+                allow_reenable = enable_connected and (allowed_enable is None or aid in allowed_enable)
+                # Preserve any non-enabled row (2.0.1 manual -1 OR legacy 2.0.0 0) across passive polls
+                # or unrelated member connects until this specific member is explicitly enabled/reconnected.
+                if cur and cur.get("enabled") != 1 and not allow_reenable:
+                    continue
                 dname = item.get("display_name") or aid
                 color = item.get("color") or "#38bdf8"
                 transport = item.get("transport") or "mcp_stdio"
@@ -1083,7 +1111,7 @@ class BridgeBus:
                         or cur.get("color") != color or cur.get("transport") != transport
                         or cur.get("default_role") != eff_role):
                     to_upsert.append((aid, dname, color, transport, drole, now))
-            elif cur and cur.get("enabled"):
+            elif cur and cur.get("enabled") == 1:
                 to_disable.append(aid)
 
         if to_upsert or to_disable:

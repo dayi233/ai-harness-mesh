@@ -13,6 +13,7 @@ import zipfile
 MAX_INPUT = 12 * 1024 * 1024
 MAX_OUTPUT = 32 * 1024
 MAX_XML = 4 * 1024 * 1024
+MIN_EXPAT_VERSION = (2, 9, 0)
 PREVIEW_SLOTS = threading.BoundedSemaphore(2)
 ERRORS = {
     2: "无法读取文档，请核对文件格式或使用路径",
@@ -22,11 +23,28 @@ ERRORS = {
     6: "页码无效，请指定最多 12 页，如 1-3,5",
     7: "PDF 文字预览需要安装 pypdf",
     8: "文档预览资源不足，请稍后重试或先摘录",
+    9: "当前运行环境 Expat XML 解析库版本过旧，已安全停用 DOCX 预览；请升级至 Python 3.14.11+（或 3.12.16+，Expat >= 2.9.0），或改用纯文本、PDF 或路径引用",
 }
 
 
 class _Rejected(Exception):
     pass
+
+
+def _expat_version_tuple(raw: str | None = None) -> tuple[int, int, int]:
+    if raw is None:
+        import xml.parsers.expat
+        raw = getattr(xml.parsers.expat, "EXPAT_VERSION", "")
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", str(raw or ""))
+    if not match:
+        return (0, 0, 0)
+    major, minor, patch = (int(part) for part in match.groups())
+    return (major, minor, patch)
+
+
+def docx_xml_preview_supported(raw: str | None = None) -> bool:
+    """Require an Expat runtime >= 2.9.0 before parsing untrusted DOCX XML."""
+    return _expat_version_tuple(raw) >= MIN_EXPAT_VERSION
 
 
 def pages_for(spec, total):
@@ -46,6 +64,16 @@ def pages_for(spec, total):
     return pages
 
 
+def _check_darwin_heap(limit: int = 256 * 1024**2) -> None:
+    if sys.platform != "darwin":
+        return
+    import tracemalloc
+    if tracemalloc.is_tracing():
+        current, peak = tracemalloc.get_traced_memory()
+        if current > limit or peak > limit:
+            raise _Rejected(8)
+
+
 def _pdf(data, spec):
     if not data.startswith(b"%PDF-"):
         raise _Rejected(2)
@@ -54,11 +82,13 @@ def _pdf(data, spec):
     except ImportError:
         raise _Rejected(7) from None
     reader = PdfReader(io.BytesIO(data), strict=True)
+    _check_darwin_heap()
     if reader.is_encrypted:
         raise _Rejected(3)
     blocks = []
     for page in pages_for(spec, len(reader.pages)):
         text = reader.pages[page - 1].extract_text().strip()
+        _check_darwin_heap()
         if not text:
             raise _Rejected(4)
         blocks.append(f"[p. {page}]\n{text}")
@@ -70,6 +100,8 @@ def _pdf(data, spec):
 def _docx(data):
     # Only the main WordprocessingML body. No external relationships, macros,
     # comments, deleted text, images, headers or embedded documents.
+    if not docx_xml_preview_supported():
+        raise _Rejected(9)
     from xml.etree import ElementTree as ET
     with zipfile.ZipFile(io.BytesIO(data)) as doc:
         entries = [e for e in doc.infolist() if e.filename == "word/document.xml"]
@@ -111,6 +143,32 @@ def _docx(data):
     return "".join(lines).strip()
 
 
+def _darwin_memory_limit(budget: int) -> None:
+    import resource
+    import tracemalloc
+
+    applied = False
+    for rsrc, target in (
+        (getattr(resource, "RLIMIT_CPU", None), 15),
+        (getattr(resource, "RLIMIT_DATA", None), budget),
+        (getattr(resource, "RLIMIT_AS", None), budget),
+    ):
+        if rsrc is None:
+            continue
+        try:
+            soft, hard = resource.getrlimit(rsrc)
+            active = [limit for limit in (target, soft, hard) if limit != resource.RLIM_INFINITY]
+            capped = min(active) if active else target
+            resource.setrlimit(rsrc, (capped, hard))
+            applied = True
+        except (OSError, ValueError):
+            continue
+    if not tracemalloc.is_tracing():
+        tracemalloc.start()
+    if not applied and not tracemalloc.is_tracing():
+        raise _Rejected(8)
+
+
 def _memory_limit():
     budget = 384 * 1024**2
     if sys.platform == "win32":
@@ -140,6 +198,8 @@ def _memory_limit():
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         active = [limit for limit in (budget, soft, hard) if limit != resource.RLIM_INFINITY]
         resource.setrlimit(resource.RLIMIT_AS, (min(active), hard))
+    elif sys.platform == "darwin":
+        _darwin_memory_limit(budget)
 
 
 def worker(args):
@@ -170,6 +230,8 @@ def extract_document(name, data, pages=None):
     kind = Path(name).suffix.lower().lstrip(".")
     if kind not in ("pdf", "docx") or not 0 < len(data) <= MAX_INPUT:
         raise ValueError(ERRORS[2])
+    if kind == "docx" and not docx_xml_preview_supported():
+        raise ValueError(ERRORS[9])
     if pages is None:
         pages = "1"
     try:
@@ -184,8 +246,11 @@ def extract_document(name, data, pages=None):
     if not PREVIEW_SLOTS.acquire(blocking=False):
         raise ValueError(ERRORS[8])
     try:
+        from bridge_config import build_minimal_child_env
+
         result = subprocess.run(cmd + [kind, pages], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                env=build_minimal_child_env("document"))
     except (OSError, subprocess.TimeoutExpired):
         raise ValueError(ERRORS[8]) from None
     finally:

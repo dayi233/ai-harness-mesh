@@ -62,7 +62,15 @@ class InputTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()),[])
 
     def test_docx_only_confirmed_body_enters_evidence(self):
+        import mesh_documents as docs
+
         source=encoded("设计.docx",sample_docx("硬件复测"))
+        if not docs.docx_xml_preview_supported():
+            with self.assertRaisesRegex(ValueError, "Expat"):
+                mesh.preview_text(source)
+            plain = dict(encoded("notes.txt", "保留纯文本路径".encode()), inline=True)
+            self.assertEqual(mesh.preview_text(plain)["text"], "保留纯文本路径")
+            return
         result=mesh.preview_text(source)
         self.assertEqual(result["text"], "硬件复测")
         self.assertFalse(list(self.root.iterdir()))
@@ -178,3 +186,45 @@ class InputTests(unittest.TestCase):
             self.assertNotIn("--model",argv)
             self.assertNotIn("--effort",argv)
             self.assertIn("plan",argv)
+
+    def test_darwin_document_resource_limits(self):
+        import types
+        import mesh_documents as docs
+
+        calls = []
+        fake_res = types.SimpleNamespace(
+            RLIMIT_CPU=0,
+            RLIMIT_DATA=2,
+            RLIMIT_AS=5,
+            RLIM_INFINITY=10**12,
+            getrlimit=lambda r: (10**9, 10**9),
+            setrlimit=lambda r, lim: calls.append((r, lim)),
+        )
+        with patch.object(docs.sys, "platform", "darwin"), patch.dict("sys.modules", {"resource": fake_res}):
+            docs._memory_limit()
+        self.assertTrue(any(r == 0 and lim[0] == 15 for r, lim in calls))
+        self.assertTrue(any(r == 2 and lim[0] == 384 * 1024**2 for r, lim in calls))
+        fake_tm = types.SimpleNamespace(is_tracing=lambda: True, get_traced_memory=lambda: (300 * 1024**2, 300 * 1024**2))
+        with patch.object(docs.sys, "platform", "darwin"), patch.dict("sys.modules", {"tracemalloc": fake_tm}):
+            with self.assertRaises(docs._Rejected) as ctx:
+                docs._check_darwin_heap(limit=256 * 1024**2)
+            self.assertEqual(ctx.exception.args[0], 8)
+
+    def test_docx_disabled_on_legacy_expat_keeps_plain_text_working(self):
+        import mesh_documents as docs
+        import xml.parsers.expat as expat_mod
+        import xml.etree.ElementTree as et_mod
+
+        docx_item = encoded("legacy.docx", sample_docx("不应解析"))
+        plain_item = dict(encoded("plain.txt", "普通纯文本仍可用".encode("utf-8")), inline=True)
+        for legacy_ver in ("expat_2.7.1", "expat_2.7.3", "expat_2.8.5"):
+            with patch.object(expat_mod, "EXPAT_VERSION", legacy_ver), patch.object(
+                et_mod, "fromstring", side_effect=AssertionError("ET.fromstring must not run on legacy Expat")
+            ):
+                self.assertFalse(docs.docx_xml_preview_supported())
+                with self.assertRaisesRegex(ValueError, "Expat"):
+                    mesh.preview_text(docx_item)
+                with self.assertRaises(docs._Rejected) as ctx:
+                    docs._docx(sample_docx("不应解析"))
+                self.assertEqual(ctx.exception.args[0], 9)
+                self.assertEqual(mesh.preview_text(plain_item)["text"], "普通纯文本仍可用")

@@ -12,6 +12,7 @@ from bridge_bus import BridgeBus, _FORBIDDEN_FILE_NAMES, _SECRET_PATTERNS, is_fo
 from bridge_config import (
     ROOT,
     agent_auto_sync_enabled,
+    build_minimal_child_env,
     discover_dsh_profiles,
     get_config,
     get_self_invocation,
@@ -175,15 +176,14 @@ def inspect_git_diff(target_path: str, bus: BridgeBus, mission_id: str = "") -> 
         "-c", "core.hooksPath=.git/mesh-no-hooks",
         "-c", "protocol.ext.allow=never",
     ]
-    safe_git_env = {
-        k: v for k, v in os.environ.items()
-        if k not in ("ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "AI_BRIDGE_BROWSER_TOKEN", "AI_BRIDGE_ADMIN_TOKEN")
-    }
-    safe_git_env.update(
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-        GIT_LFS_SKIP_SMUDGE="1",
-        GIT_ALLOW_PROTOCOL="file",
+    safe_git_env = build_minimal_child_env(
+        "git",
+        extra={
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LFS_SKIP_SMUDGE": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+        },
     )
 
     top = subprocess.run(

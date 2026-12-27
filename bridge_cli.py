@@ -47,6 +47,7 @@ def main() -> int:
     sub.add_parser("status", help="Show bridge configuration, runtime paths, and unread counts.")
     p_diag = sub.add_parser("diagnostics", help="Print redacted diagnostics JSON or export a redacted .zip bundle.")
     p_diag.add_argument("--out", default=None, help="Optional output .zip path for a full redacted diagnostic bundle.")
+    p_diag.add_argument("--include-logs", action="store_true", help="Include redacted desktop_app.log tail (off by default for privacy).")
     p_self = sub.add_parser("adapter-selftest", help="Run zero-billing Protocol v2 adapter & MCP self-test.")
     p_self.add_argument("--agent", default=None, help="Optional specific agent_id to test (omit to check all 20).")
     sub.add_parser("db-info", help="Check schema, integrity and counts without starting Mesh or upgrading the database.")
@@ -168,9 +169,9 @@ def main() -> int:
     if args.cmd == "diagnostics":
         from mesh_diagnostics import build_redacted_diagnostics, export_diagnostic_bundle
         if args.out:
-            _print_json(export_diagnostic_bundle(bus, args.out))
+            _print_json(export_diagnostic_bundle(bus, args.out, include_logs=args.include_logs))
         else:
-            _print_json(build_redacted_diagnostics(bus))
+            _print_json(build_redacted_diagnostics(bus, include_logs=args.include_logs))
         return 0
 
     if args.cmd == "send":

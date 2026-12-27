@@ -34,6 +34,7 @@ from bridge_config import (
     ROOT,
     STATE_DIR,
     is_frozen_binary,
+    is_symlink_or_junction,
     load_overrides,
     local_process_lock,
     save_overrides,
@@ -343,11 +344,8 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     try:
         if not os.path.lexists(path):
             return False
-        if path.is_symlink():
-            return True
-        st = os.lstat(path)
-        attrs = getattr(st, "st_file_attributes", 0)
-        return bool(attrs & 0x0400)
+        os.lstat(path)
+        return is_symlink_or_junction(path)
     except OSError:
         return True
 
@@ -650,8 +648,10 @@ def _save_cache(payload: Dict[str, Any], state_dir: Optional[Path] = None) -> No
 def _load_valid_staged(
     state_dir: Optional[Path] = None,
     current_version: str = APP_VERSION,
+    *,
+    public_key_b64: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Return verified staged manifest if still valid on disk and newer than current_version."""
+    """Return verified staged manifest only if release proof bundle & payload re-verify under pinned key."""
     manifest = _load_json_safe(_staged_manifest_path(state_dir))
     if not manifest:
         return None
@@ -659,30 +659,33 @@ def _load_valid_staged(
     if not ver or not is_newer_version(ver, current_version):
         return None
     payload_dir_raw = str(manifest.get("payload_dir") or "").strip()
-    exe_sha = str(manifest.get("exe_sha256") or "").strip().lower()
-    raw_files = manifest.get("files")
-    raw_hashes = manifest.get("file_hashes")
-    if (
-        not payload_dir_raw
-        or len(exe_sha) != 64
-        or not isinstance(raw_files, list)
-        or not raw_files
-        or not isinstance(raw_hashes, dict)
-    ):
+    repo_raw = str(manifest.get("repo") or DEFAULT_UPDATE_REPO).strip()
+    try:
+        repo = validate_repo_slug(repo_raw)
+    except ValueError:
+        return None
+    if not payload_dir_raw:
         return None
     upd_root_raw = _updates_dir(state_dir)
     if _is_reparse_or_symlink(upd_root_raw):
         return None
     upd_root = upd_root_raw.resolve()
     payload_dir = Path(payload_dir_raw)
+    stage_parent = payload_dir.parent
     try:
         _assert_no_reparse_ancestors(payload_dir, upd_root)
         resolved = payload_dir.resolve()
-        if not resolved.is_relative_to(upd_root):
+        if not resolved.is_relative_to(upd_root) or stage_parent.resolve() == upd_root:
             return None
-        for rel in raw_files:
+        files, file_hashes, _zip_sha = _verify_release_proof_bundle(
+            stage_parent,
+            ver,
+            repo=repo,
+            public_key_b64=public_key_b64 or TRUSTED_RELEASE_PUBLIC_KEY_B64,
+        )
+        for rel in files:
             clean_rel = _validate_rel_file_path(rel)
-            expected_h = str(raw_hashes.get(clean_rel) or "").lower()
+            expected_h = str(file_hashes.get(clean_rel) or "").lower()
             if not re.fullmatch(r"[0-9a-f]{64}", expected_h):
                 return None
             fpath = resolved / clean_rel
@@ -690,11 +693,13 @@ def _load_valid_staged(
                 return None
     except Exception:
         return None
-    if "AI-Harness-Mesh.exe" not in raw_hashes or "dsh-plugin-harness-bridge/lib/index.js" not in raw_hashes:
-        return None
-    if raw_hashes.get("AI-Harness-Mesh.exe", "").lower() != exe_sha:
-        return None
-    return manifest
+    return {
+        **manifest,
+        "repo": repo,
+        "files": files,
+        "file_hashes": file_hashes,
+        "exe_sha256": file_hashes["AI-Harness-Mesh.exe"],
+    }
 
 
 def _extract_release_snapshot(raw: Dict[str, Any], repo: str, checked_at: float) -> Dict[str, Any]:
@@ -788,6 +793,7 @@ def get_update_status(
     current_version: str = APP_VERSION,
     now: Optional[float] = None,
     can_hot_update: Optional[bool] = None,
+    public_key_b64: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return cached update status & visibility flags without performing any network I/O."""
     ts = time.time() if now is None else float(now)
@@ -834,7 +840,11 @@ def get_update_status(
     if update_available and not release_url:
         release_url = f"https://github.com/{repo}/releases/latest"
 
-    staged = _load_valid_staged(state_dir=state_dir, current_version=current_version)
+    staged = _load_valid_staged(
+        state_dir=state_dir,
+        current_version=current_version,
+        public_key_b64=public_key_b64,
+    )
     staged_version = str(staged.get("version") or "") if staged else ""
     prog = _snapshot_stage_progress()
     if staged and prog["state"] == "idle":
@@ -1057,26 +1067,29 @@ def save_update_preferences(
 # ---------------------------------------------------------------------------
 # Stage (Stream Download + Ed25519 Verify + SHA-256 Verify + Safe Extract)
 # ---------------------------------------------------------------------------
-def _safe_extract_release_zip(
+def _inspect_release_zip(
     zip_path: Path,
     expected_version: str,
-    dest_payload_dir: Path,
+    dest_payload_dir: Optional[Path] = None,
 ) -> Tuple[List[str], Dict[str, str]]:
-    """Safely extract verified `ai-harness-mesh-<ver>-windows-x64.zip` and hash every file."""
+    """Validate `ai-harness-mesh-<ver>-windows-x64.zip`, optionally extract it, and hash every file."""
     expected_prefix = f"ai-harness-mesh-{expected_version}-windows-x64/"
-    if os.path.lexists(dest_payload_dir):
+    dest_resolved: Optional[Path] = None
+    if dest_payload_dir is not None:
+        if os.path.lexists(dest_payload_dir):
+            if _is_reparse_or_symlink(dest_payload_dir):
+                raise ValueError("暂存目录存在非法符号链接")
+            shutil.rmtree(dest_payload_dir)
+        dest_payload_dir.mkdir(parents=True, exist_ok=True)
         if _is_reparse_or_symlink(dest_payload_dir):
             raise ValueError("暂存目录存在非法符号链接")
-        shutil.rmtree(dest_payload_dir)
-    dest_payload_dir.mkdir(parents=True, exist_ok=True)
-    if _is_reparse_or_symlink(dest_payload_dir):
-        raise ValueError("暂存目录存在非法符号链接")
-    dest_resolved = dest_payload_dir.resolve()
+        dest_resolved = dest_payload_dir.resolve()
 
     extracted_rel: List[str] = []
     file_hashes: Dict[str, str] = {}
     seen_casefold = set()
     actual_total_bytes = 0
+    pkg_json_bytes: Optional[bytes] = None
 
     try:
         with ZipFile(zip_path, "r") as zf:
@@ -1101,37 +1114,51 @@ def _safe_extract_release_zip(
                     raise ValueError("更新包包含重复或大小写冲突的文件路径")
                 seen_casefold.add(cf)
 
-                out_path = (dest_resolved / clean_rel).resolve()
-                if not out_path.is_relative_to(dest_resolved):
-                    raise ValueError("更新包路径越界")
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                _assert_no_reparse_ancestors(out_path.parent, dest_resolved)
+                out_fh = None
+                if dest_resolved is not None:
+                    out_path = (dest_resolved / clean_rel).resolve()
+                    if not out_path.is_relative_to(dest_resolved):
+                        raise ValueError("更新包路径越界")
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    _assert_no_reparse_ancestors(out_path.parent, dest_resolved)
+                    out_fh = out_path.open("wb")
 
                 hasher = hashlib.sha256()
-                with zf.open(info, "r") as src, out_path.open("wb") as dst:
-                    while True:
-                        chunk = src.read(65536)
-                        if not chunk:
-                            break
-                        actual_total_bytes += len(chunk)
-                        if actual_total_bytes > MAX_UNCOMPRESSED_BYTES:
-                            raise ValueError("更新包解压体积超过安全上限")
-                        dst.write(chunk)
-                        hasher.update(chunk)
+                pkg_chunks: Optional[List[bytes]] = [] if clean_rel == "dsh-plugin-harness-bridge/package.json" else None
+                try:
+                    with zf.open(info, "r") as src:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            actual_total_bytes += len(chunk)
+                            if actual_total_bytes > MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError("更新包解压体积超过安全上限")
+                            if out_fh is not None:
+                                out_fh.write(chunk)
+                            if pkg_chunks is not None:
+                                pkg_chunks.append(chunk)
+                            hasher.update(chunk)
+                finally:
+                    if out_fh is not None:
+                        out_fh.close()
+                if pkg_chunks is not None:
+                    pkg_json_bytes = b"".join(pkg_chunks)
                 extracted_rel.append(clean_rel)
                 file_hashes[clean_rel] = hasher.hexdigest().lower()
     except BadZipFile as exc:
         raise ValueError("更新压缩包损坏") from exc
 
-    exe_path = dest_resolved / "AI-Harness-Mesh.exe"
-    pkg_json = dest_resolved / "dsh-plugin-harness-bridge" / "package.json"
-    pkg_js = dest_resolved / "dsh-plugin-harness-bridge" / "lib" / "index.js"
-    if not exe_path.is_file() or exe_path.stat().st_size < 16:
+    if "AI-Harness-Mesh.exe" not in file_hashes:
         raise ValueError("更新包缺少核心可执行文件 AI-Harness-Mesh.exe")
-    if not pkg_json.is_file() or not pkg_js.is_file():
+    if "dsh-plugin-harness-bridge/package.json" not in file_hashes or "dsh-plugin-harness-bridge/lib/index.js" not in file_hashes:
         raise ValueError("更新包缺少内置 DSH 插件文件")
+    if dest_resolved is not None:
+        exe_path = dest_resolved / "AI-Harness-Mesh.exe"
+        if not exe_path.is_file() or exe_path.stat().st_size < 16:
+            raise ValueError("更新包缺少核心可执行文件 AI-Harness-Mesh.exe")
     try:
-        pkg_meta = json.loads(pkg_json.read_text(encoding="utf-8"))
+        pkg_meta = json.loads((pkg_json_bytes or b"").decode("utf-8"))
         if str(pkg_meta.get("version") or "") != expected_version:
             raise ValueError("更新包内版本号与目标发布版本不一致")
     except ValueError:
@@ -1139,9 +1166,61 @@ def _safe_extract_release_zip(
     except Exception as exc:
         raise ValueError("更新包元数据读取失败") from exc
 
-    # Order files so AI-Harness-Mesh.exe is always swapped LAST during apply
     ordered = sorted(f for f in extracted_rel if f != "AI-Harness-Mesh.exe") + ["AI-Harness-Mesh.exe"]
     return ordered, file_hashes
+
+
+def _safe_extract_release_zip(
+    zip_path: Path,
+    expected_version: str,
+    dest_payload_dir: Path,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Safely extract verified `ai-harness-mesh-<ver>-windows-x64.zip` and hash every file."""
+    return _inspect_release_zip(zip_path, expected_version, dest_payload_dir=dest_payload_dir)
+
+
+def _verify_release_proof_bundle(
+    stage_parent: Path,
+    expected_version: str,
+    *,
+    repo: str = DEFAULT_UPDATE_REPO,
+    public_key_b64: str = TRUSTED_RELEASE_PUBLIC_KEY_B64,
+) -> Tuple[List[str], Dict[str, str], str]:
+    """Independently re-verify pinned Ed25519 signature, SHA256SUMS.txt, and ZIP inventory before swap (B2)."""
+    if not stage_parent.is_dir() or _is_reparse_or_symlink(stage_parent):
+        raise ValueError("更新暂存目录缺失或存在非法符号链接")
+    stage_resolved = stage_parent.resolve()
+    proof_dir = stage_resolved / "proof"
+    if not proof_dir.is_dir() or _is_reparse_or_symlink(proof_dir) or not proof_dir.resolve().is_relative_to(stage_resolved):
+        raise ValueError("缺少独立的发布签名证明目录，已拒绝切换，请重新下载更新")
+
+    expected_zip_name = f"ai-harness-mesh-{expected_version}-windows-x64.zip"
+    sums_path = proof_dir / "SHA256SUMS.txt"
+    sig_path = proof_dir / "SHA256SUMS.txt.sig"
+    zip_path = proof_dir / expected_zip_name
+    for p in (sums_path, sig_path, zip_path):
+        if not p.is_file() or _is_reparse_or_symlink(p) or not p.resolve().is_relative_to(proof_dir.resolve()):
+            raise ValueError("发布签名证明文件不完整（缺少清单、签名或原始压缩包），已拒绝切换")
+
+    if sums_path.stat().st_size > MAX_SUMS_BYTES or sig_path.stat().st_size > MAX_SIG_BYTES:
+        raise ValueError("发布签名证明文件大小异常")
+    sums_bytes = sums_path.read_bytes()
+    sig_bytes = sig_path.read_bytes()
+    if not verify_sha256sums_signature(sums_bytes, sig_bytes, public_key_b64=public_key_b64):
+        raise ValueError("切换前 Ed25519 发布签名重验失败，已拒绝切换")
+
+    sums_map = parse_sha256sums(sums_bytes, expected_repo=repo, expected_version=expected_version)
+    expected_zip_sha = sums_map.get(expected_zip_name)
+    if not expected_zip_sha:
+        raise ValueError(f"已签名的 SHA256SUMS.txt 中缺少 {expected_zip_name}")
+    if zip_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise ValueError("发布压缩包体积超过安全上限")
+    actual_zip_sha = _file_sha256(zip_path)
+    if not hmac.compare_digest(actual_zip_sha, expected_zip_sha.lower()):
+        raise ValueError("发布压缩包 SHA-256 重验不匹配，已拒绝切换")
+
+    files, file_hashes = _inspect_release_zip(zip_path, expected_version, dest_payload_dir=None)
+    return files, file_hashes, actual_zip_sha
 
 
 def stage_update_sync(
@@ -1272,13 +1351,42 @@ def stage_update_sync(
         files, file_hashes = _safe_extract_release_zip(tmp_zip, target_ver, payload_dir)
         exe_sha = file_hashes["AI-Harness-Mesh.exe"]
 
+        # Persist original release proof bundle (SHA256SUMS.txt, .sig, and verified ZIP)
+        # so apply_staged_update() can independently re-verify pinned signature & archive inventory.
+        proof_dir = stage_parent / "proof"
+        if os.path.lexists(proof_dir):
+            if _is_reparse_or_symlink(proof_dir):
+                raise ValueError("更新证明目录存在非法符号链接")
+            shutil.rmtree(proof_dir)
+        proof_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(stage_parent, 0o700)
+                os.chmod(proof_dir, 0o700)
+            except OSError:
+                pass
+        for fname, raw_bytes in (("SHA256SUMS.txt", sums_bytes), ("SHA256SUMS.txt.sig", sig_bytes)):
+            pf = proof_dir / fname
+            fd = os.open(pf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+        proof_zip = proof_dir / expected_zip_name
+        os.replace(tmp_zip, proof_zip)
+        if os.name != "nt":
+            try:
+                os.chmod(proof_zip, 0o600)
+            except OSError:
+                pass
+
         manifest = {
+            "repo": repo,
             "version": target_ver,
             "zip_name": expected_zip_name,
             "zip_sha256": actual_sha,
             "zip_bytes": zip_len,
             "exe_sha256": exe_sha,
             "payload_dir": str(payload_dir.resolve()),
+            "proof_dir": str(proof_dir.resolve()),
             "files": files,
             "file_hashes": file_hashes,
             "verified_at": time.time(),
@@ -1303,6 +1411,7 @@ def stage_update_sync(
                 overrides=overrides,
                 current_version=current_version,
                 can_hot_update=True if allow_non_frozen else None,
+                public_key_b64=public_key_b64,
             ),
         }
     except Exception as exc:
@@ -1325,21 +1434,59 @@ def start_stage_update_async(
     state_dir: Optional[Path] = None,
     overrides: Optional[Dict[str, Any]] = None,
     current_version: str = APP_VERSION,
+    downloader: Optional[Callable[[str, str, int, Optional[Callable[[int, int], None]]], bytes]] = None,
+    public_key_b64: str = TRUSTED_RELEASE_PUBLIC_KEY_B64,
+    allow_non_frozen: bool = False,
 ) -> Dict[str, Any]:
-    """Atomically reserve staging slot and launch background verification thread."""
-    if not _can_hot_update_runtime():
+    """Atomically reserve staging slot under brief lock, then inspect status and launch worker outside lock."""
+    if not allow_non_frozen and not _can_hot_update_runtime():
         raise ValueError("当前为源码运行模式，请前往官方发布页下载或通过 git pull 更新")
 
     with _STAGE_LOCK:
         if _STAGE_PROGRESS["state"] in ("downloading", "verifying", "applying"):
             already_running = True
+            prev_progress = None
         else:
             already_running = False
-            status = get_update_status(state_dir=state_dir, overrides=overrides, current_version=current_version)
-            if not status["can_stage_now"]:
-                raise ValueError(
-                    "该版本缺少签名或完整发布文件（需同时包含 Windows 压缩包、SHA256SUMS.txt 与 SHA256SUMS.txt.sig），请前往发布页手动更新"
-                )
+            prev_progress = dict(_STAGE_PROGRESS)
+            _STAGE_PROGRESS.update(
+                state="downloading",
+                version="",
+                percent=0,
+                bytes_downloaded=0,
+                bytes_total=0,
+                message="正在检查可下载更新…",
+                error="",
+            )
+
+    if already_running:
+        return {
+            "ok": True,
+            "already_running": True,
+            "update_status": get_update_status(
+                state_dir=state_dir,
+                overrides=overrides,
+                current_version=current_version,
+                can_hot_update=True if allow_non_frozen else None,
+                public_key_b64=public_key_b64,
+            ),
+        }
+
+    started = False
+    try:
+        # Read disk manifest/proof bundle OUTSIDE _STAGE_LOCK so get_update_status never self-deadlocks.
+        status = get_update_status(
+            state_dir=state_dir,
+            overrides=overrides,
+            current_version=current_version,
+            can_hot_update=True if allow_non_frozen else None,
+            public_key_b64=public_key_b64,
+        )
+        if not status["can_stage_now"]:
+            raise ValueError(
+                "该版本缺少签名或完整发布文件（需同时包含 Windows 压缩包、SHA256SUMS.txt 与 SHA256SUMS.txt.sig），请前往发布页手动更新"
+            )
+        with _STAGE_LOCK:
             _STAGE_PROGRESS.update(
                 state="downloading",
                 version=status["latest_version"],
@@ -1350,27 +1497,43 @@ def start_stage_update_async(
                 error="",
             )
 
-    if already_running:
-        return {
-            "ok": True,
-            "already_running": True,
-            "update_status": get_update_status(
-                state_dir=state_dir, overrides=overrides, current_version=current_version
-            ),
-        }
+        def _runner() -> None:
+            try:
+                stage_update_sync(
+                    state_dir=state_dir,
+                    overrides=overrides,
+                    current_version=current_version,
+                    downloader=downloader,
+                    public_key_b64=public_key_b64,
+                    allow_non_frozen=allow_non_frozen,
+                )
+            except Exception as exc:
+                with _STAGE_LOCK:
+                    if _STAGE_PROGRESS["state"] in ("downloading", "verifying"):
+                        _STAGE_PROGRESS.update(
+                            state="error",
+                            percent=0,
+                            message="",
+                            error=str(exc) or "下载或校验失败",
+                        )
 
-    def _runner() -> None:
-        try:
-            stage_update_sync(state_dir=state_dir, overrides=overrides, current_version=current_version)
-        except Exception:
-            pass
+        threading.Thread(target=_runner, name="mesh-update-stager", daemon=True).start()
+        started = True
+    finally:
+        if not started and prev_progress is not None:
+            with _STAGE_LOCK:
+                _STAGE_PROGRESS.clear()
+                _STAGE_PROGRESS.update(prev_progress)
 
-    threading.Thread(target=_runner, name="mesh-update-stager", daemon=True).start()
     return {
         "ok": True,
         "started": True,
         "update_status": get_update_status(
-            state_dir=state_dir, overrides=overrides, current_version=current_version
+            state_dir=state_dir,
+            overrides=overrides,
+            current_version=current_version,
+            can_hot_update=True if allow_non_frozen else None,
+            public_key_b64=public_key_b64,
         ),
     }
 
@@ -1450,6 +1613,16 @@ function Write-Log([string]$msg) {
     } catch {}
 }
 
+function Clear-PyInstallerEnv {
+    # Frozen PyInstaller --onefile children inherit _PYI_* / _MEIPASS* vars; if passed to
+    # the relaunched binary, its bootloader thinks it is a stage-2 child and hangs/fails.
+    Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -like "_PYI_*" -or $_.Name -eq "_MEIPASS" -or $_.Name -eq "_MEIPASS2"
+    } | ForEach-Object {
+        Remove-Item -Path ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+    }
+}
+
 $plan = Get-Content -Path $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $oldPid = [int]$plan.old_pid
 $oldStartTicks = [int64]$plan.old_pid_start_ticks
@@ -1498,6 +1671,26 @@ try {
         exit 4
     }
     Start-Sleep -Milliseconds 400
+
+    # Wait briefly until existing target EXE is unlocked (PyInstaller bootloader teardown)
+    $dstExeCheck = Assert-UnderRoot (Join-Path $appRoot $exeName) $appRoot
+    if (Test-Path -LiteralPath $dstExeCheck) {
+        $unlockDeadline = (Get-Date).AddSeconds(15)
+        $unlocked = $false
+        while ((Get-Date) -lt $unlockDeadline) {
+            try {
+                $fsLock = [System.IO.File]::Open($dstExeCheck, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $fsLock.Dispose()
+                $unlocked = $true
+                break
+            } catch {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        if (-not $unlocked) {
+            throw "Target $exeName remained locked after exit timeout"
+        }
+    }
 
     # 2. Verify EVERY staged file's path containment, reparse state, and SHA-256 BEFORE modifying app_root
     $fileHashes = @{}
@@ -1551,7 +1744,7 @@ try {
             }
             if ($existedBefore) { Assert-NoReparse $dst $appRoot }
             $copied = $false
-            for ($i = 0; $i -lt 15; $i++) {
+            for ($i = 0; $i -lt 25; $i++) {
                 try {
                     Copy-Item -LiteralPath $src -Destination $dst -Force
                     $copied = $true
@@ -1577,7 +1770,9 @@ try {
         Write-Log "All destination files verified; relaunching"
         $newExe = Assert-UnderRoot (Join-Path $appRoot $exeName) $appRoot
         if ([bool]$plan.relaunch) {
-            Start-Process -FilePath $newExe -WorkingDirectory $appRoot
+            Clear-PyInstallerEnv
+            $launched = Start-Process -FilePath $newExe -WorkingDirectory $appRoot -PassThru
+            if (-not $launched) { throw "Failed to relaunch $exeName" }
         }
         if (Test-Path -LiteralPath $stagedManifest) {
             Remove-Item -LiteralPath $stagedManifest -Force -ErrorAction SilentlyContinue
@@ -1610,12 +1805,16 @@ try {
             try {
                 $oldExe = Assert-UnderRoot (Join-Path $appRoot $exeName) $appRoot
                 if (Test-Path -LiteralPath $oldExe) {
-                    Start-Process -FilePath $oldExe -WorkingDirectory $appRoot
+                    Clear-PyInstallerEnv
+                    $null = Start-Process -FilePath $oldExe -WorkingDirectory $appRoot -PassThru
                 }
             } catch {}
         }
         exit 1
     }
+} catch {
+    Write-Log "ABORT: $($_.Exception.Message)"
+    exit 1
 } finally {
     if ([bool]$plan.cleanup_self) {
         Remove-Item -LiteralPath $PlanPath -Force -ErrorAction SilentlyContinue
@@ -1671,8 +1870,9 @@ def apply_staged_update(
     spawn_helper: bool = True,
     relaunch: bool = True,
     allow_non_frozen: bool = False,
+    public_key_b64: str = TRUSTED_RELEASE_PUBLIC_KEY_B64,
 ) -> Dict[str, Any]:
-    """Validate every staged file, back up DB, spawn detached swap helper, and trigger restart."""
+    """Independently re-verify release proof bundle & every staged file, back up DB, spawn swap helper, and restart."""
     if not allow_non_frozen and not _can_hot_update_runtime():
         raise ValueError("当前为源码运行模式，不支持原地重启替换")
 
@@ -1701,13 +1901,25 @@ def apply_staged_update(
             if not locked:
                 raise ValueError("另一个更新切换任务正在运行，请勿重复操作")
 
-            staged = _load_valid_staged(state_dir=eff_state, current_version=current_version)
-            if not staged:
+            manifest = _load_json_safe(_staged_manifest_path(eff_state))
+            ver = str(manifest.get("version") or "").strip() if manifest else ""
+            payload_dir_raw = str(manifest.get("payload_dir") or "").strip() if manifest else ""
+            if not ver or not is_newer_version(ver, current_version) or not payload_dir_raw:
                 raise ValueError("未找到已校验就绪的更新包，请先点击下载更新")
+            repo = validate_repo_slug(str(manifest.get("repo") or DEFAULT_UPDATE_REPO).strip())
+            payload_dir = Path(payload_dir_raw)
+            _assert_no_reparse_ancestors(payload_dir, upd_dir.resolve())
+            payload_dir = payload_dir.resolve()
+            if not payload_dir.is_relative_to(upd_dir.resolve()) or payload_dir.parent == upd_dir.resolve():
+                raise ValueError("更新暂存目录位置无效")
 
-            payload_dir = Path(staged["payload_dir"]).resolve()
-            files = [_validate_rel_file_path(f) for f in staged["files"]]
-            file_hashes = dict(staged["file_hashes"])
+            # Re-verify pinned Ed25519 signature, SHA256SUMS.txt, and ZIP archive inventory independently of staged.json!
+            files, file_hashes, _zip_sha = _verify_release_proof_bundle(
+                payload_dir.parent,
+                ver,
+                repo=repo,
+                public_key_b64=public_key_b64,
+            )
 
             # Verify every expected file's hash on disk AND ensure no extra unexpected files exist in payload_dir
             expected_set = set(files)
@@ -1755,7 +1967,7 @@ def apply_staged_update(
                 "old_pid": os.getpid(),
                 "old_pid_start_ticks": _current_process_start_utc_ticks(),
                 "current_version": current_version,
-                "target_version": staged["version"],
+                "target_version": ver,
                 "app_root": str(eff_root),
                 "updates_root": str(upd_dir.resolve()),
                 "payload_dir": str(payload_dir),
@@ -1778,18 +1990,22 @@ def apply_staged_update(
                     raise RuntimeError("未找到系统 PowerShell，无法执行自动替换")
                 flags = 0
                 if os.name == "nt":
+                    # Avoid DETACHED_PROCESS and -WindowStyle Hidden on Windows 11 PowerShell 5.1,
+                    # which silently skip or hang script execution; CREATE_NO_WINDOW hides the console cleanly.
                     flags = (
                         getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                        | getattr(subprocess, "DETACHED_PROCESS", 0)
                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     )
+                helper_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("_PYI_") and k not in ("_MEIPASS", "_MEIPASS2")
+                }
                 subprocess.Popen(
                     [
                         ps_exe,
                         "-NoProfile",
                         "-NonInteractive",
-                        "-WindowStyle",
-                        "Hidden",
                         "-ExecutionPolicy",
                         "Bypass",
                         "-File",
@@ -1798,15 +2014,19 @@ def apply_staged_update(
                         str(plan_path.resolve()),
                     ],
                     cwd=str(upd_dir.resolve()),
+                    env=helper_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     creationflags=flags,
                     close_fds=True,
                 )
 
             _set_stage_progress(
                 state="applying",
-                version=staged["version"],
+                version=ver,
                 percent=100,
-                message=f"正在退出当前实例并切换至 v{staged['version']}…",
+                message=f"正在退出当前实例并切换至 v{ver}…",
                 error="",
             )
             if on_restart_requested is not None:
@@ -1815,7 +2035,7 @@ def apply_staged_update(
             return {
                 "ok": True,
                 "restarting": True,
-                "target_version": staged["version"],
+                "target_version": ver,
                 "backup_db": backup_db_path,
                 "plan_path": str(plan_path.resolve()),
                 "script_path": str(script_path.resolve()),

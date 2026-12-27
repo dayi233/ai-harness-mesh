@@ -72,3 +72,20 @@ class Release(unittest.TestCase):
         for names in (["LICENSE","license"],["missing.txt"]):
             with self.assertRaises(ValueError):
                 list(release.inputs(names))
+
+    def test_clean_build_env_and_dependency_pins(self):
+        import build_exe
+        import xml.parsers.expat as expat_mod
+
+        self.assertEqual(build_exe.EXPECTED_PYPDF_VERSION, "7.4.2")
+        self.assertEqual(build_exe.EXPECTED_CRYPTOGRAPHY_VERSION, "51.0.1")
+        self.assertEqual(build_exe.EXPECTED_WEBSOCKET_VERSION, "1.8.0")
+        self.assertEqual(build_exe.MIN_EXPAT_VERSION, (2, 9, 0))
+        with patch.dict(os.environ, {"PATH": r"C:\Evil\JDK\bin;" + os.environ.get("PATH", "")}):
+            env = build_exe._clean_build_env()
+        self.assertNotIn("JDK", env["PATH"])
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        sanitized = build_exe._sanitize_clean_build_path(env["PATH"])
+        self.assertNotIn(str(Path.home()), sanitized)
+        with patch.object(expat_mod, "EXPAT_VERSION", "expat_2.7.1"):
+            self.assertEqual(build_exe.main([]), 1)

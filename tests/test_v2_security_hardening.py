@@ -350,6 +350,524 @@ class V2SecurityAndEngineeringHardeningTests(unittest.TestCase):
         self.assertTrue(diff_res["ok"], diff_res)
         self.assertEqual(Path(diff_res["repo_root"]).resolve(), repo.resolve())
 
+    def test_b1_single_use_bootstrap_isolated_window_session_and_revocation(self) -> None:
+        from http.cookiejar import CookieJar
+        import bridge_config as bc
+
+        old_bus = getattr(bridge_gui.BridgeGUIHandler, "bus", None)
+        old_cx = getattr(bridge_gui.BridgeGUIHandler, "codex_worker", None)
+        old_cli = getattr(bridge_gui.BridgeGUIHandler, "cli_worker", None)
+        bridge_gui.BridgeGUIHandler.bus = self.bus
+        bridge_gui.BridgeGUIHandler.codex_worker = SimpleNamespace(enabled=False, request_reconnect=lambda: None)
+        bridge_gui.BridgeGUIHandler.cli_worker = SimpleNamespace(enabled=False)
+        bridge_gui.BridgeGUIHandler.reset_sessions()
+        server = bridge_gui.MeshHTTPServer(("127.0.0.1", 0), bridge_gui.BridgeGUIHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. Single-use bootstrap code redeems into isolated cookie + per-page CSRF (never browser_token)
+            boot_code = bridge_gui.BridgeGUIHandler.issue_bootstrap_code(ttl_sec=60.0)
+            self.assertNotEqual(boot_code, bridge_gui.BridgeGUIHandler.browser_token)
+
+            jar = CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+            with opener.open(f"http://127.0.0.1:{port}/?bootstrap={boot_code}", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+            cookies = {c.name: c.value for c in jar}
+            self.assertIn("mesh_ui_session", cookies)
+            self.assertNotEqual(cookies["mesh_ui_session"], bridge_gui.BridgeGUIHandler.browser_token)
+            self.assertNotIn(bridge_gui.BridgeGUIHandler.browser_token, html)
+
+            # Extract injected page CSRF token from HTML
+            import re as _re
+            m_csrf = _re.search(r"X-Mesh-Session',\s*\"([^\"]+)\"", html)
+            self.assertIsNotNone(m_csrf)
+            page_csrf = m_csrf.group(1)
+            self.assertNotEqual(page_csrf, bridge_gui.BridgeGUIHandler.browser_token)
+            self.assertNotEqual(page_csrf, cookies["mesh_ui_session"])
+
+            # 2. Replaying the same single-use bootstrap code MUST NOT grant a new session
+            jar2 = CookieJar()
+            opener2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar2))
+            with opener2.open(f"http://127.0.0.1:{port}/?bootstrap={boot_code}", timeout=5) as resp2:
+                html2 = resp2.read().decode("utf-8")
+            self.assertNotIn("mesh_ui_session", {c.name for c in jar2})
+            self.assertIn("unlockForm", html2)
+
+            # 3. Authenticated API call works with window cookie + page CSRF, and stops working after revoke
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/agents",
+                headers={"X-Mesh-Session": page_csrf},
+            )
+            with opener.open(req_ok, timeout=5) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+
+            req_rev = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/session/revoke",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "X-Mesh-Session": page_csrf},
+                method="POST",
+            )
+            with opener.open(req_rev, timeout=5) as r_rev:
+                self.assertEqual(r_rev.status, 200)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_after:
+                opener.open(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": page_csrf}),
+                    timeout=5,
+                )
+            self.assertEqual(ctx_after.exception.code, 401)
+
+            # 4. Restart / reset_sessions invalidates old sessions
+            boot2 = bridge_gui.BridgeGUIHandler.issue_bootstrap_code(ttl_sec=60.0)
+            jar3 = CookieJar()
+            opener3 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar3))
+            with opener3.open(f"http://127.0.0.1:{port}/?bootstrap={boot2}", timeout=5) as resp3:
+                html3 = resp3.read().decode("utf-8")
+            csrf3 = _re.search(r"X-Mesh-Session',\s*\"([^\"]+)\"", html3).group(1)
+            bridge_gui.BridgeGUIHandler.reset_sessions()
+            with self.assertRaises(urllib.error.HTTPError) as ctx_rst:
+                opener3.open(
+                    urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": csrf3}),
+                    timeout=5,
+                )
+            self.assertEqual(ctx_rst.exception.code, 401)
+
+            # 5. B1 Mocked clock tests for 4h idle timeout (14400s) and 24h max lifetime (86400s)
+            fake_clock = [1000000.0]
+            with patch.object(bridge_gui.time, "time", side_effect=lambda: fake_clock[0]):
+                boot_idle = bridge_gui.BridgeGUIHandler.issue_bootstrap_code(ttl_sec=60.0)
+                jar_idle = CookieJar()
+                op_idle = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar_idle))
+                with op_idle.open(f"http://127.0.0.1:{port}/?bootstrap={boot_idle}", timeout=5) as r_i:
+                    csrf_idle = _re.search(r"X-Mesh-Session',\s*\"([^\"]+)\"", r_i.read().decode("utf-8")).group(1)
+                # Within 4h idle (e.g. 3600s) succeeds and refreshes last_seen
+                fake_clock[0] += 3600.0
+                with op_idle.open(urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": csrf_idle}), timeout=5) as r_ok2:
+                    self.assertEqual(r_ok2.status, 200)
+                # Exceeding 4h idle (14401s after last request) rejects with 401
+                fake_clock[0] += 14401.0
+                with self.assertRaises(urllib.error.HTTPError) as ctx_idle_exp:
+                    op_idle.open(urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": csrf_idle}), timeout=5)
+                self.assertEqual(ctx_idle_exp.exception.code, 401)
+
+                # Max lifetime (86400s = 24h): keep activity within 4h steps up to 23h, then cross 24h -> 401
+                boot_max = bridge_gui.BridgeGUIHandler.issue_bootstrap_code(ttl_sec=60.0)
+                jar_max = CookieJar()
+                op_max = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar_max))
+                with op_max.open(f"http://127.0.0.1:{port}/?bootstrap={boot_max}", timeout=5) as r_m:
+                    csrf_max = _re.search(r"X-Mesh-Session',\s*\"([^\"]+)\"", r_m.read().decode("utf-8")).group(1)
+                t0 = fake_clock[0]
+                for step_h in (3, 6, 9, 12, 15, 18, 21, 23):
+                    fake_clock[0] = t0 + step_h * 3600.0
+                    with op_max.open(urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": csrf_max}), timeout=5) as r_alive:
+                        self.assertEqual(r_alive.status, 200)
+                fake_clock[0] = t0 + 86401.0  # only 1h since t=23h, but > 24h total lifetime
+                with self.assertRaises(urllib.error.HTTPError) as ctx_max_exp:
+                    op_max.open(urllib.request.Request(f"http://127.0.0.1:{port}/api/agents", headers={"X-Mesh-Session": csrf_max}), timeout=5)
+                self.assertEqual(ctx_max_exp.exception.code, 401)
+        finally:
+            bridge_gui.BridgeGUIHandler.reset_sessions()
+            server.shutdown()
+            server.server_close()
+            bridge_gui.BridgeGUIHandler.bus = old_bus
+            bridge_gui.BridgeGUIHandler.codex_worker = old_cx
+            bridge_gui.BridgeGUIHandler.cli_worker = old_cli
+
+    def test_b3_disabled_agent_persists_across_mcp_init_and_final_unbind_revokes_token(self) -> None:
+        import bridge_config as bc
+        import setup_bridge
+
+        # 1. Disabling a registered agent persists across BridgeMCPServer.__init__ and blocks tool calls
+        self.bus.register_agent(agent_id="custom-mcp", display_name="Custom MCP", transport="mcp_stdio")
+        self.bus.set_agent_enabled("custom-mcp", False, manual=True)
+        srv = BridgeMCPServer("custom-mcp", db_path=str(self.db))
+        self.assertFalse(self.bus.is_agent_enabled("custom-mcp"))
+        with self.assertRaisesRegex(ValueError, "已被禁用"):
+            srv._dispatch_tool("bridge_status", {})
+
+        # Passive sync_catalog_roster never silently re-enables manually disabled agent
+        self.bus.set_agent_enabled("dsh", False, manual=True)
+        self.bus.sync_catalog_roster([{"agent_id": "dsh", "connected": True}], enable_connected=False)
+        self.assertFalse(self.bus.is_agent_enabled("dsh"))
+        # Explicit enable_connected=True re-enables it
+        self.bus.sync_catalog_roster([{"agent_id": "dsh", "connected": True}], enable_connected=True)
+        self.assertTrue(self.bus.is_agent_enabled("dsh"))
+
+        # 2. DSH install -> uninstall removes token file and rotates epoch so reinstall yields a new token
+        dsh_home = self.root / "dsh_b3"
+        web_prof = dsh_home / "profiles" / "web"
+        web_prof.mkdir(parents=True)
+        (web_prof / "cordis.patch.yml").write_text("[]\n", encoding="utf-8")
+        st_dir = self.root / "state_b3"
+        cfg = {
+            **bc.get_config(),
+            "state_dir": str(st_dir),
+            "dsh_home": str(dsh_home),
+            "agy_config_dir": str(self.root / "agy_b3"),
+            "codex_home": str(self.root / "codex_b3"),
+            "console_url": "http://127.0.0.1:43212",
+        }
+        with patch.object(bc, "STATE_DIR", st_dir), \
+                patch.object(setup_bridge, "STATE_DIR", st_dir), \
+                patch.object(setup_bridge, "get_config", return_value=cfg):
+            res_in = setup_bridge.install_dsh_integration()
+            self.assertTrue(res_in["connected"])
+            tok_file = st_dir / "tokens" / "dsh.token"
+            self.assertTrue(tok_file.is_file())
+            tok_before = tok_file.read_text(encoding="utf-8").strip()
+
+            # Partial DSH unbind (one profile owned + one profile owned by another install) keeps dsh.token intact
+            foreign_prof = dsh_home / "profiles" / "desktop"
+            foreign_prof.mkdir(parents=True)
+            foreign_txt = (web_prof / "cordis.patch.yml").read_text(encoding="utf-8").replace(
+                setup_bridge.ROOT.resolve().as_posix(), "C:/OtherInstall/Mesh"
+            )
+            (foreign_prof / "cordis.patch.yml").write_text(foreign_txt, encoding="utf-8")
+            res_partial = setup_bridge.uninstall_dsh_integration()
+            self.assertTrue(res_partial["connected"])
+            self.assertEqual(res_partial.get("skipped_profiles"), ["desktop"])
+            self.assertEqual(tok_file.read_text(encoding="utf-8").strip(), tok_before)
+            (foreign_prof / "cordis.patch.yml").unlink()
+
+            # Other member's token file & enabled state remain untouched when dsh disconnects
+            codex_tok_file = bc.mesh_agent_token_file("codex", state_dir=st_dir, token=bc.mesh_agent_token("codex", state_dir=st_dir))
+            codex_tok_before = codex_tok_file.read_text(encoding="utf-8").strip()
+
+            res_out = setup_bridge.uninstall_dsh_integration()
+            self.assertFalse(res_out["connected"])
+            self.assertTrue(res_out.get("token_revoked"))
+            self.assertFalse(tok_file.exists())
+            self.assertEqual(codex_tok_file.read_text(encoding="utf-8").strip(), codex_tok_before)
+
+            res_re = setup_bridge.install_dsh_integration()
+            self.assertTrue(res_re["connected"])
+            tok_after = tok_file.read_text(encoding="utf-8").strip()
+            self.assertNotEqual(tok_before, tok_after)
+            self.assertNotEqual(tok_before, bc.mesh_agent_token("dsh", state_dir=st_dir))
+            self.assertEqual(codex_tok_file.read_text(encoding="utf-8").strip(), codex_tok_before)
+
+        # 3. Connecting one agent via /api/integrations/toggle MUST NOT silently re-enable another manually disabled agent
+        self.bus.set_agent_enabled("codex", False, manual=True)
+        discovered_rows = [
+            {"agent_id": "codex", "display_name": "OpenAI Codex", "detected": True, "connected": True, "color": "#10b981", "transport": "codex_mesh"},
+            {"agent_id": "dsh", "display_name": "DeepSeek DSH", "detected": True, "connected": True, "color": "#a855f7", "transport": "dsh_plugin"},
+        ]
+        self.bus.sync_catalog_roster(discovered_rows, enable_connected=True, enable_agents={"dsh"})
+        self.assertFalse(self.bus.is_agent_enabled("codex"))
+        self.assertTrue(self.bus.is_agent_enabled("dsh"))
+
+        # End-to-end HTTP /api/integrations/toggle preserves disabled codex AND rejects old rotated dsh token (401)
+        old_bus = getattr(bridge_gui.BridgeGUIHandler, "bus", None)
+        old_cx = getattr(bridge_gui.BridgeGUIHandler, "codex_worker", None)
+        old_cli = getattr(bridge_gui.BridgeGUIHandler, "cli_worker", None)
+        bridge_gui.BridgeGUIHandler.bus = self.bus
+        bridge_gui.BridgeGUIHandler.codex_worker = SimpleNamespace(enabled=False, cfg={})
+        bridge_gui.BridgeGUIHandler.cli_worker = SimpleNamespace(enabled=False)
+        srv_b3 = bridge_gui.MeshHTTPServer(("127.0.0.1", 0), bridge_gui.BridgeGUIHandler)
+        th_b3 = threading.Thread(target=srv_b3.serve_forever, daemon=True)
+        th_b3.start()
+        try:
+            req_tog = urllib.request.Request(
+                f"http://127.0.0.1:{srv_b3.server_address[1]}/api/integrations/toggle",
+                data=json.dumps({"target": "dsh", "connect": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Mesh-Session": bridge_gui.BridgeGUIHandler.browser_token},
+                method="POST",
+            )
+            with patch.object(bridge_gui, "discover_all_agents", return_value=discovered_rows), \
+                    patch.object(bridge_gui, "connect_catalog_agent", return_value={"connected": True}), \
+                    patch.object(bridge_gui, "get_integrations_status", return_value={}):
+                with urllib.request.urlopen(req_tog, timeout=5) as resp_tog:
+                    self.assertEqual(resp_tog.status, 200)
+            self.assertFalse(self.bus.is_agent_enabled("codex"))
+            self.assertTrue(self.bus.is_agent_enabled("dsh"))
+
+            with patch.object(bc, "STATE_DIR", st_dir):
+                req_stale = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_b3.server_address[1]}/api/mesh/dsh/poll",
+                    headers={"Authorization": f"Bearer {tok_before}"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_stale:
+                    urllib.request.urlopen(req_stale, timeout=5)
+                self.assertEqual(ctx_stale.exception.code, 401)
+                req_fresh = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_b3.server_address[1]}/api/mesh/dsh/poll",
+                    headers={"Authorization": f"Bearer {tok_after}"},
+                )
+                with urllib.request.urlopen(req_fresh, timeout=5) as resp_fresh:
+                    self.assertEqual(resp_fresh.status, 200)
+
+                # 4. Synthetic legacy 2.0.0 DB (enabled=0 via set_agent_enabled(..., False)):
+                # Must stay disabled across 2.0.1 open, BridgeMCPServer.__init__ restart, passive sync_catalog_roster,
+                # and connecting another member — until explicitly re-enabled/reconnected for that member.
+                from contextlib import closing as _closing
+                import http.client
+                import io as _io
+                import sqlite3
+                legacy_db = self.root / "legacy_200_b3.db"
+                legacy_bus_seed = BridgeBus(db_path=str(legacy_db))
+                with _closing(sqlite3.connect(legacy_db)) as conn:
+                    conn.execute("UPDATE agents SET enabled = 0 WHERE agent_id = 'dsh'")
+                    conn.execute("UPDATE agents SET enabled = 1 WHERE agent_id = 'codex'")
+                    conn.commit()
+                upgraded_bus = BridgeBus(db_path=str(legacy_db))
+                self.assertFalse(upgraded_bus.is_agent_enabled("dsh"))
+                self.assertTrue(upgraded_bus.is_agent_enabled("codex"))
+                raw_dsh = upgraded_bus.get_agent("dsh")
+                self.assertEqual(raw_dsh["enabled"], 0)
+
+                # Restarting MCP stdio server for legacy disabled agent keeps enabled == 0
+                srv_legacy_mcp = BridgeMCPServer("dsh", db_path=str(legacy_db))
+                self.assertFalse(upgraded_bus.is_agent_enabled("dsh"))
+                with self.assertRaisesRegex(ValueError, "已被禁用"):
+                    srv_legacy_mcp._dispatch_tool("bridge_status", {})
+
+                # Passive directory sync even when host config looks connected MUST NOT re-enable legacy 0
+                leg_rows = [
+                    {"agent_id": "dsh", "display_name": "DeepSeek DSH", "detected": True, "connected": True, "color": "#a855f7", "transport": "dsh_plugin"},
+                    {"agent_id": "codex", "display_name": "OpenAI Codex", "detected": True, "connected": True, "color": "#10b981", "transport": "codex_mesh"},
+                    {"agent_id": "claude-code", "display_name": "Claude Code", "detected": True, "connected": False, "color": "#f97316", "transport": "cli_stream"},
+                ]
+                upgraded_bus.sync_catalog_roster(leg_rows, enable_connected=False)
+                self.assertFalse(upgraded_bus.is_agent_enabled("dsh"))
+                self.assertTrue(upgraded_bus.is_agent_enabled("codex"))
+
+                # Connecting another member ('claude-code') via toggle keeps legacy disabled 'dsh' disabled
+                bridge_gui.BridgeGUIHandler.bus = upgraded_bus
+                leg_rows[2]["connected"] = True
+                req_other = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_b3.server_address[1]}/api/integrations/toggle",
+                    data=json.dumps({"target": "claude-code", "connect": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Mesh-Session": bridge_gui.BridgeGUIHandler.browser_token},
+                    method="POST",
+                )
+                with patch.object(bridge_gui, "discover_all_agents", return_value=leg_rows), \
+                        patch.object(bridge_gui, "connect_catalog_agent", return_value={"connected": True}), \
+                        patch.object(bridge_gui, "get_integrations_status", return_value={}):
+                    with urllib.request.urlopen(req_other, timeout=5) as r_oth:
+                        self.assertEqual(r_oth.status, 200)
+                self.assertFalse(upgraded_bus.is_agent_enabled("dsh"))
+                self.assertTrue(upgraded_bus.is_agent_enabled("claude-code"))
+                self.assertTrue(upgraded_bus.is_agent_enabled("codex"))
+
+                # Operator explicitly connecting 'dsh' via /api/integrations/toggle restores enabled == 1
+                req_re_dsh = urllib.request.Request(
+                    f"http://127.0.0.1:{srv_b3.server_address[1]}/api/integrations/toggle",
+                    data=json.dumps({"target": "dsh", "connect": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Mesh-Session": bridge_gui.BridgeGUIHandler.browser_token},
+                    method="POST",
+                )
+                with patch.object(bridge_gui, "discover_all_agents", return_value=leg_rows), \
+                        patch.object(bridge_gui, "connect_catalog_agent", return_value={"connected": True}), \
+                        patch.object(bridge_gui, "get_integrations_status", return_value={}):
+                    with urllib.request.urlopen(req_re_dsh, timeout=5) as r_re:
+                        self.assertEqual(r_re.status, 200)
+                self.assertTrue(upgraded_bus.is_agent_enabled("dsh"))
+
+                # 5. Long-lived MCP stdio session & keep-alive HTTP connection enforce gate on subsequent requests after disable
+                out_keep = _io.BytesIO()
+                req1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bridge_status", "arguments": {}}}) + "\n"
+                req2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bridge_status", "arguments": {}}}) + "\n"
+                live_srv = BridgeMCPServer("dsh", db_path=str(legacy_db))
+                # Inject a single stdio session where the first call succeeds and mutates DB to disabled before second call
+                orig_run_tool = live_srv._run_tool
+                def _disable_after_first(tname, targs, cancel_event=None):
+                    res = orig_run_tool(tname, targs, cancel_event=cancel_event)
+                    upgraded_bus.set_agent_enabled("dsh", False, manual=True)
+                    return res
+                with patch.object(live_srv, "_run_tool", side_effect=_disable_after_first):
+                    live_srv.serve_stdio(_io.BytesIO((req1 + req2).encode("utf-8")), out_keep)
+                lines_keep = [json.loads(ln) for ln in out_keep.getvalue().decode("utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(lines_keep), 2)
+                self.assertFalse(lines_keep[0]["result"]["isError"])
+                self.assertTrue(lines_keep[1]["result"]["isError"])
+                self.assertIn("已被禁用", lines_keep[1]["result"]["content"][0]["text"])
+
+                upgraded_bus.set_agent_enabled("dsh", True, manual=True)
+                ka_conn = http.client.HTTPConnection("127.0.0.1", srv_b3.server_address[1], timeout=5)
+                try:
+                    hdr_dsh = {"Authorization": f"Bearer {tok_after}"}
+                    ka_conn.request("GET", "/api/mesh/dsh/poll", headers=hdr_dsh)
+                    r_ka1 = ka_conn.getresponse()
+                    r_ka1.read()
+                    self.assertEqual(r_ka1.status, 200)
+                    upgraded_bus.set_agent_enabled("dsh", False, manual=True)
+                    ka_conn.request("GET", "/api/mesh/dsh/poll", headers=hdr_dsh)
+                    r_ka2 = ka_conn.getresponse()
+                    r_ka2.read()
+                    self.assertEqual(r_ka2.status, 403)
+                finally:
+                    ka_conn.close()
+        finally:
+            srv_b3.shutdown()
+            srv_b3.server_close()
+            bridge_gui.BridgeGUIHandler.bus = old_bus
+            bridge_gui.BridgeGUIHandler.codex_worker = old_cx
+            bridge_gui.BridgeGUIHandler.cli_worker = old_cli
+
+    def test_b4_q1_c3_minimal_env_frozen_python_guard_and_unified_credentials(self) -> None:
+        import bridge_config as bc
+        from mesh_inputs import attachment_name
+
+        # B4: Unrelated cloud/repo/other-provider secrets never leak into git/test/client child envs,
+        # while legitimate adapter/toolchain vars (e.g., CLAUDE_CODE_GIT_BASH_PATH, CONDA_DEFAULT_ENV) are preserved
+        poison = {
+            "AWS_SECRET_ACCESS_KEY": "SYNTHETIC_AWS_SECRET",
+            "GITHUB_TOKEN": "ghp_synthetic12345678901234567890",
+            "OPENAI_API_KEY": "sk-synthetic_openai_1234567890",
+            "DEEPSEEK_API_KEY": "sk-synthetic_deepseek_1234567890",
+            "ANTIGRAVITY_CSRF_TOKEN": "csrf-synthetic-123",
+            "AI_BRIDGE_UI_TOKEN": "ui-synthetic-123",
+            "CLAUDE_CODE_GIT_BASH_PATH": r"C:\Program Files\Git\bin\bash.exe",
+            "CONDA_DEFAULT_ENV": "mesh-test",
+        }
+        with patch.dict(os.environ, poison):
+            git_env = bc.build_minimal_child_env("git")
+            test_env = bc.build_minimal_child_env("test")
+            dsh_env = bc.build_minimal_child_env("client", agent_id="dsh")
+            codex_env = bc.build_minimal_child_env("client", agent_id="codex")
+            claude_env = bc.build_minimal_child_env("client", agent_id="claude-code")
+        for env_map in (git_env, test_env):
+            for k in ("AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN"):
+                self.assertNotIn(k, env_map)
+        self.assertEqual(test_env.get("CONDA_DEFAULT_ENV"), "mesh-test")
+        self.assertEqual(claude_env.get("CLAUDE_CODE_GIT_BASH_PATH"), r"C:\Program Files\Git\bin\bash.exe")
+        self.assertIn("DEEPSEEK_API_KEY", dsh_env)
+        self.assertNotIn("OPENAI_API_KEY", dsh_env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", dsh_env)
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", dsh_env)
+        self.assertIn("OPENAI_API_KEY", codex_env)
+        self.assertNotIn("DEEPSEEK_API_KEY", codex_env)
+
+        # B4: Document preview & third-party CLI version/help probes never inherit unrelated secrets
+        import io as _io
+        import mesh_documents
+        import mesh_models_v2
+        import mesh_native
+        import mesh_opencode
+        with patch.dict(os.environ, poison):
+            doc_env = bc.build_minimal_child_env("document")
+            tool_env = bc.build_minimal_child_env("tool")
+            for k in ("AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "ANTIGRAVITY_CSRF_TOKEN", "AI_BRIDGE_UI_TOKEN", "_MEIPASS2"):
+                self.assertNotIn(k, doc_env)
+                self.assertNotIn(k, tool_env)
+
+            # Verify extract_document passes explicit minimal env even alongside -I -B
+            import zipfile as _zf
+            docx_buf = _io.BytesIO()
+            with _zf.ZipFile(docx_buf, "w") as zf:
+                zf.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>DocEnv-OK</w:t></w:r></w:p></w:body></w:document>')
+            import subprocess as _sp
+            real_run = _sp.run
+            seen_envs = []
+            def _spy_run(argv, *args, **kwargs):
+                seen_envs.append((list(argv), dict(kwargs.get("env") or {})))
+                return real_run(argv, *args, **kwargs)
+            if mesh_documents.docx_xml_preview_supported():
+                with patch.object(mesh_documents.subprocess, "run", side_effect=_spy_run):
+                    extracted = mesh_documents.extract_document("probe.docx", docx_buf.getvalue(), "1")
+                self.assertEqual(extracted, b"DocEnv-OK")
+                self.assertTrue(seen_envs)
+                for _argv, passed_env in seen_envs:
+                    self.assertNotIn("AWS_SECRET_ACCESS_KEY", passed_env)
+                    self.assertNotIn("GITHUB_TOKEN", passed_env)
+                    self.assertNotIn("OPENAI_API_KEY", passed_env)
+
+            # Verify third-party CLI probes pass scrubbed minimal child envs
+            fake_cli = self.root / ("probe.exe" if os.name == "nt" else "probe")
+            fake_cli.write_bytes(b"")
+            with patch.object(mesh_opencode.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"opencode v2.1.0")) as mock_oc:
+                self.assertEqual(mesh_opencode._major(str(fake_cli), 1), 2)
+                oc_env = mock_oc.call_args.kwargs["env"]
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", oc_env)
+                self.assertNotIn("AI_BRIDGE_UI_TOKEN", oc_env)
+
+            with patch("cli_stream_bridge.find_agent_cli", return_value=str(fake_cli)), \
+                    patch.object(mesh_native.subprocess, "run", side_effect=[
+                        SimpleNamespace(returncode=0, stdout=b"2.1.260"),
+                        SimpleNamespace(returncode=0, stdout=json.dumps({"response": {"request_id": "mesh-init", "response": {"models": [{"value": "default", "displayName": "Default"}]}}})),
+                    ]) as mock_cl:
+                models = mesh_native._claude_models()
+                self.assertEqual(models[0]["model"], "default")
+                for c in mock_cl.call_args_list:
+                    cl_env = c.kwargs["env"]
+                    self.assertNotIn("AWS_SECRET_ACCESS_KEY", cl_env)
+                    self.assertNotIn("OPENAI_API_KEY", cl_env)
+                    self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", cl_env)
+                    self.assertEqual(cl_env.get("CLAUDE_CODE_GIT_BASH_PATH"), r"C:\Program Files\Git\bin\bash.exe")
+
+            with patch.object(mesh_models_v2.subprocess, "run", side_effect=[
+                SimpleNamespace(returncode=0, stdout=b"dev@example.com\n", stderr=b""),
+                SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+            ]) as mock_agy:
+                self.assertTrue(bool(mesh_models_v2._agy_identity(str(fake_cli))))
+                mesh_models_v2._query_agy_catalog(str(fake_cli), None)
+                for c in mock_agy.call_args_list:
+                    agy_env = c.kwargs["env"]
+                    self.assertNotIn("AWS_SECRET_ACCESS_KEY", agy_env)
+                    self.assertNotIn("GITHUB_TOKEN", agy_env)
+                    self.assertNotIn("OPENAI_API_KEY", agy_env)
+                    self.assertEqual(agy_env.get("NO_COLOR"), "1")
+
+        # C3: Windows OneDrive / Cloud Files non-surrogate tags (0x9000101A, 0x80000013, 0x80000021) MUST NOT be
+        # falsely rejected, while Microsoft Name Surrogate bit 0x20000000 tags (symlink 0xA000000C, mount 0xA0000003,
+        # LX symlink 0xA000001D, custom surrogate 0x20000001) are rejected
+        if os.name == "nt":
+            normal_file = self.root / "onedrive_like.txt"
+            normal_file.write_text("ok", encoding="utf-8")
+            for benign_tag in (0x9000101A, 0x80000013, 0x80000021):
+                with patch.object(bc.os, "lstat", return_value=SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=benign_tag)):
+                    self.assertFalse(bc.is_symlink_or_junction(normal_file), hex(benign_tag))
+            for surrogate_tag in (0xA000000C, 0xA0000003, 0xA000001D, 0x20000001):
+                with patch.object(bc.os, "lstat", return_value=SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=surrogate_tag)):
+                    self.assertTrue(bc.is_symlink_or_junction(normal_file), hex(surrogate_tag))
+
+        # C2: MCP stdio accepts legitimate >64 KiB newline-delimited JSON-RPC payloads (up to 4 MiB)
+        # while still rejecting oversized payloads cleanly
+        mcp_srv = BridgeMCPServer("codex", db_path=str(self.db))
+        big_msg = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping", "params": {"pad": "x" * 80000}}) + "\n"
+        out_buf = _io.BytesIO()
+        mcp_srv.serve_stdio(_io.BytesIO(big_msg.encode("utf-8")), out_buf)
+        reply_obj = json.loads(out_buf.getvalue().decode("utf-8").strip())
+        self.assertEqual(reply_obj.get("id"), 77)
+        self.assertIn("result", reply_obj)
+
+        # Q1: Frozen runtime rejects self executable and missing python_exe
+        with patch.object(mesh_worktree, "is_frozen_binary", return_value=True), \
+                patch.object(mesh_worktree.sys, "executable", str(self.root / "AI-Harness-Mesh.exe")), \
+                patch.object(mesh_worktree, "safe_which", return_value=None):
+            fake_exe = self.root / "AI-Harness-Mesh.exe"
+            fake_exe.write_bytes(b"MZ")
+            with self.assertRaisesRegex(ValueError, "独立 Python 3"):
+                mesh_worktree.resolve_trusted_test_python({"python_exe": str(fake_exe)})
+
+        # C3: Unified credential path policy blocks .token alongside .pem/.key/.env
+        with self.assertRaises(ValueError):
+            attachment_name("dsh.token")
+        with self.assertRaises(ValueError):
+            check_compliance_and_secrets("", allowed_read_paths=["agent.token"])
+
+        # C2: MeshHTTPServer rejects requests cleanly with 503 when concurrent request budget is exhausted
+        srv = bridge_gui.MeshHTTPServer(("127.0.0.1", 0), bridge_gui.BridgeGUIHandler)
+        srv.max_concurrent_requests = 1
+        srv._conn_semaphore = threading.BoundedSemaphore(1)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(srv._conn_semaphore.acquire(blocking=False))
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx_503:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5)
+                self.assertEqual(ctx_503.exception.code, 503)
+                self.assertIn(b"too_many_requests", ctx_503.exception.read())
+            finally:
+                srv._conn_semaphore.release()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

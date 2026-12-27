@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from bridge_config import STATE_DIR, local_process_lock
+from bridge_config import STATE_DIR, build_minimal_child_env, local_process_lock
 import mesh_jsonc
 
 
@@ -43,7 +43,8 @@ def require_standard_path(path):
 @lru_cache(maxsize=8)
 def _major(exe, modified):
     result = subprocess.run([exe, "--version"], capture_output=True, stdin=subprocess.DEVNULL,
-                            timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            env=build_minimal_child_env("client", agent_id="opencode"))
     match = re.fullmatch(rb"(?:opencode\s+)?v?([12])\.\d+\.\d+(?:[-+]\S+)?", result.stdout.strip())
     if result.returncode == 0 and match:
         return int(match[1])

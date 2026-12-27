@@ -670,13 +670,15 @@ class BridgeMCPServer:
         self._cancelled_ids: set = set()
         self._active_events: Dict[Any, threading.Event] = {}
         self._shutdown_event = threading.Event()
-        known = set(self.bus.registered_agent_ids()) | {"user"}
-        if self.agent_id not in known:
-            # Auto-register newly connected MCP agent so zero-friction onboarding works!
+        existing = self.bus.get_agent(self.agent_id) if self.agent_id != "user" else {"agent_id": "user", "enabled": 1}
+        if existing is None:
+            # Auto-register only genuinely new MCP agents; never re-enable disabled/revoked agents (B3).
             self.bus.register_agent(agent_id=self.agent_id, display_name=self.agent_id, transport="mcp_stdio")
         self.tools = build_tools_schema(self.agent_id, self.bus.registered_agent_ids())
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any], *, cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
+        if self.agent_id != "user" and not self.bus.is_agent_enabled(self.agent_id):
+            raise ValueError(f"成员 '{self.agent_id}' 已被禁用或解除接入，无法调用协作工具")
         # A mission and its thread have the same audience; standalone private threads also require participation.
         thread_id = args.get("thread_id")
         ref_msg_id = args.get("in_reply_to") or (args.get("message_id") if name == "bridge_mark_review" else None)
@@ -1383,7 +1385,8 @@ class BridgeMCPServer:
             return None
 
         if method in ("initialize", "tools/list"):
-            self.bus.note_mcp_request(self.agent_id, method)
+            if self.agent_id == "user" or self.bus.is_agent_enabled(self.agent_id):
+                self.bus.note_mcp_request(self.agent_id, method)
 
         if method == "initialize":
             requested_ver = str(params.get("protocolVersion", DEFAULT_PROTOCOL_VERSION))
@@ -1500,10 +1503,23 @@ class BridgeMCPServer:
         # Handle blocking wait/consult calls concurrently so `ping` and fast status calls never stall.
         pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mesh-mcp")
         pending_futures: list = []
+        max_pending_blocking = 24
+        max_batch_items = 50
+        max_header_lines = 32
+        max_header_bytes = 8192
+        max_message_bytes = 4 * 1024 * 1024
 
         def _dispatch_message(payload_obj: Any, use_cl: bool) -> None:
             try:
                 if isinstance(payload_obj, list):
+                    if len(payload_obj) > max_batch_items:
+                        with self._write_lock:
+                            self._write_frame(
+                                stdout_buf,
+                                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Batch limit exceeded"}},
+                                use_cl,
+                            )
+                        return
                     responses = [r for item in payload_obj if (r := self.handle_rpc(item)) is not None]
                     if responses:
                         with self._write_lock:
@@ -1518,8 +1534,17 @@ class BridgeMCPServer:
 
         try:
             while True:
-                raw_line = stdin_buf.readline()
+                raw_line = stdin_buf.readline(max_message_bytes + 1)
                 if not raw_line:
+                    break
+                if len(raw_line) > max_message_bytes and not raw_line.endswith(b"\n"):
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Input line exceeds budget"},
+                    }
+                    with self._write_lock:
+                        self._write_frame(stdout_buf, err_resp, False)
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -1529,7 +1554,7 @@ class BridgeMCPServer:
                     raw_len = line.split(":", 1)[1].strip()
                     try:
                         length = int(raw_len)
-                        if length < 0 or length > 50_000_000:
+                        if length < 0 or length > max_message_bytes:
                             raise ValueError("out of range")
                     except ValueError:
                         err_resp = {
@@ -1540,10 +1565,27 @@ class BridgeMCPServer:
                         with self._write_lock:
                             self._write_frame(stdout_buf, err_resp, True)
                         continue
+                    hdr_lines = 0
+                    hdr_bytes = len(raw_line)
+                    bad_headers = False
                     while True:
-                        hdr = stdin_buf.readline()
+                        hdr = stdin_buf.readline(4096)
+                        hdr_lines += 1
+                        hdr_bytes += len(hdr)
+                        if hdr_lines > max_header_lines or hdr_bytes > max_header_bytes:
+                            bad_headers = True
+                            break
                         if not hdr or hdr in (b"\r\n", b"\n"):
                             break
+                    if bad_headers:
+                        err_resp = {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Header block exceeds budget"},
+                        }
+                        with self._write_lock:
+                            self._write_frame(stdout_buf, err_resp, True)
+                        break
                     body_bytes = stdin_buf.read(length)
                     payload_str = body_bytes.decode("utf-8", errors="replace")
                     use_content_length = True
@@ -1572,6 +1614,15 @@ class BridgeMCPServer:
                     and raw_p.get("name") in ("bridge_wait_for_message", "bridge_consult_peer", "bridge_delegate_headless")
                 )
                 if is_blocking_tool:
+                    if len(pending_futures) >= max_pending_blocking:
+                        err_resp = {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id") if isinstance(msg.get("id"), (str, int)) else None,
+                            "error": {"code": -32000, "message": "MCP blocking task queue is full"},
+                        }
+                        with self._write_lock:
+                            self._write_frame(stdout_buf, err_resp, use_content_length)
+                        continue
                     pending_futures.append(pool.submit(_dispatch_message, msg, use_content_length))
                 else:
                     _dispatch_message(msg, use_content_length)

@@ -13,8 +13,10 @@ import os
 import platform
 import re
 import sqlite3
+import ssl
 import sys
 import time
+import xml.parsers.expat
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -23,6 +25,7 @@ from bridge_bus import BridgeBus, _SECRET_PATTERNS
 from bridge_config import APP_VERSION, STATE_DIR, get_config, read_ui_session_token
 from mesh_backup import schema_revision
 from mesh_capabilities import ADAPTER_PROTOCOL_VERSION, build_capability_matrix
+from mesh_documents import docx_xml_preview_supported
 from mesh_preflight import catalog_preflight, plugin_preflight
 from mesh_recovery import classify_error, write_failure_summary
 
@@ -61,6 +64,7 @@ def scrub_diagnostic_string(text: str, *, max_len: int = 4000) -> str:
     out = re.sub(r"(?i)(X-Mesh-Session\s*[:=]\s*)[A-Za-z0-9_-]{20,}", r"\1[REDACTED]", out)
     out = re.sub(r"(?i)([?&]bootstrap=)[A-Za-z0-9_-]{12,}", r"\1[REDACTED]", out)
     out = re.sub(r"(?i)(mesh_ui_session=)[A-Za-z0-9_-]{12,}", r"\1[REDACTED]", out)
+    out = re.sub(r"\bboot_[A-Za-z0-9_-]{16,}\b", "[REDACTED_BOOT]", out)
     gui_mod = sys.modules.get("bridge_gui")
     if gui_mod is not None:
         btok = getattr(getattr(gui_mod, "BridgeGUIHandler", None), "browser_token", "")
@@ -96,6 +100,7 @@ def build_redacted_diagnostics(
     *,
     cfg: Optional[Dict[str, Any]] = None,
     orchestrator_health: Optional[Dict[str, Any]] = None,
+    include_logs: bool = False,
 ) -> Dict[str, Any]:
     """Build full redacted v2.0 diagnostic snapshot (superset of v1.8.3 /api/diagnostics)."""
     eff_cfg = cfg or get_config()
@@ -152,6 +157,13 @@ def build_redacted_diagnostics(
     if "last_error" in orch:
         orch["last_error"] = scrub_diagnostic_string(str(orch.get("last_error") or ""), max_len=200)
 
+    def _pkg_ver(mod_name: str) -> str:
+        try:
+            mod = __import__(mod_name)
+            return str(getattr(mod, "__version__", "") or "")
+        except ImportError:
+            return ""
+
     return {
         "ok": True,
         "mesh": APP_VERSION,
@@ -160,6 +172,14 @@ def build_redacted_diagnostics(
         "os_release": platform.release(),
         "python": platform.python_version(),
         "sqlite": sqlite3.sqlite_version,
+        "openssl": ssl.OPENSSL_VERSION,
+        "expat": xml.parsers.expat.EXPAT_VERSION,
+        "docx_xml_preview": docx_xml_preview_supported(),
+        "dependencies": {
+            "pypdf": _pkg_ver("pypdf"),
+            "cryptography": _pkg_ver("cryptography"),
+            "websocket": _pkg_ver("websocket"),
+        },
         "packaged": bool(getattr(sys, "frozen", False)),
         "plugins": {k: v["status"] for k, v in core_plugins.items()},
         "catalog_preflight": {
@@ -186,7 +206,8 @@ def build_redacted_diagnostics(
         "error_categories": error_categories,
         "codex_write_failures": write_failure_summary(bus),
         "orchestrator_health": orch,
-        "log_tail": _redacted_log_tail(Path(eff_cfg.get("state_dir") or STATE_DIR)),
+        "logs_included": bool(include_logs),
+        "log_tail": _redacted_log_tail(Path(eff_cfg.get("state_dir") or STATE_DIR)) if include_logs else [],
     }
 
 
@@ -195,15 +216,21 @@ def build_diagnostic_bundle_bytes(
     *,
     cfg: Optional[Dict[str, Any]] = None,
     orchestrator_health: Optional[Dict[str, Any]] = None,
+    include_logs: bool = False,
 ) -> tuple[bytes, Dict[str, Any]]:
     """Package redacted diagnostics into a portable ZIP archive in memory."""
-    snap = build_redacted_diagnostics(bus, cfg=cfg, orchestrator_health=orchestrator_health)
+    snap = build_redacted_diagnostics(
+        bus, cfg=cfg, orchestrator_health=orchestrator_health, include_logs=include_logs
+    )
     files = {
         "diagnostics.json": json.dumps(snap, ensure_ascii=False, indent=2).encode("utf-8"),
         "capabilities.json": json.dumps(snap["capabilities"], ensure_ascii=False, indent=2).encode("utf-8"),
         "preflight.json": json.dumps(snap["catalog_preflight"], ensure_ascii=False, indent=2).encode("utf-8"),
-        "redacted_log_tail.txt": ("\n".join(snap["log_tail"]) + ("\n" if snap["log_tail"] else "")).encode("utf-8"),
     }
+    if include_logs:
+        files["redacted_log_tail.txt"] = (
+            "\n".join(snap["log_tail"]) + ("\n" if snap["log_tail"] else "")
+        ).encode("utf-8")
     buf = io.BytesIO()
     with ZipFile(buf, "w", compression=ZIP_DEFLATED) as zf:
         for name, data in files.items():
@@ -217,6 +244,7 @@ def build_diagnostic_bundle_bytes(
         "sha256": hashlib.sha256(raw).hexdigest(),
         "size_bytes": len(raw),
         "entries": sorted(files.keys()),
+        "logs_included": bool(include_logs),
         "redacted": True,
     }
     return raw, meta
@@ -228,6 +256,7 @@ def export_diagnostic_bundle(
     *,
     cfg: Optional[Dict[str, Any]] = None,
     orchestrator_health: Optional[Dict[str, Any]] = None,
+    include_logs: bool = False,
 ) -> Dict[str, Any]:
     """Write a redacted diagnostic bundle ZIP atomically to `destination`."""
     import tempfile as _tempfile
@@ -238,12 +267,12 @@ def export_diagnostic_bundle(
     target = Path(raw_dest).expanduser().absolute()
     if target.suffix.lower() != ".zip":
         raise ValueError("诊断包输出路径必须以 .zip 结尾")
-    from bridge_config import is_symlink_or_junction
-    for anc in (target, target.parent):
-        if is_symlink_or_junction(anc):
-            raise ValueError("不向符号链接或联接目录导出诊断包")
+    from bridge_config import reject_reparse_ancestors
+    reject_reparse_ancestors(target, depth=4, message="不向符号链接或联接目录导出诊断包")
     target.parent.mkdir(parents=True, exist_ok=True)
-    raw, meta = build_diagnostic_bundle_bytes(bus, cfg=cfg, orchestrator_health=orchestrator_health)
+    raw, meta = build_diagnostic_bundle_bytes(
+        bus, cfg=cfg, orchestrator_health=orchestrator_health, include_logs=include_logs
+    )
     fd, tmp_name = _tempfile.mkstemp(dir=target.parent, prefix=".mesh-diag-", suffix=".tmp")
     tmp = Path(tmp_name)
     try:

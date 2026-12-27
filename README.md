@@ -1,8 +1,8 @@
 # AI Harness Mesh
 
-**v2.0.0 · 跨平台多智能体协作总控制台**
+**v2.0.1 · 跨平台多智能体协作总控制台**
 
-[English](README_EN.md) · [MIT](LICENSE) · [更新说明](RELEASE-2.0.0.md) · [验收记录](TEST-REPORT-2.0.0.md) · [客户端矩阵](CLIENT-MATRIX.md) · [参与测试](TESTING.md) · [安全边界](SECURITY.md)
+[English](README_EN.md) · [MIT](LICENSE) · [更新说明](RELEASE-2.0.1.md) · [验收记录](TEST-REPORT-2.0.1.md) · [客户端矩阵](CLIENT-MATRIX.md) · [参与测试](TESTING.md) · [安全边界](SECURITY.md)
 
 把一份任务交给多个本地 AI 编程助手，让它们在各自原生的账号、工具和会话里独立分析、交叉复核或并行开发，再由你在本地总控制台核对证据、确认写入范围与验收结项。Mesh 仅在本机保存编排记录（SQLite WAL 总线）；各客户端可能按你的账号设置向各自模型服务商发送请求并产生费用。
 
@@ -53,8 +53,8 @@
 
 | 使用方式 | 启动步骤 | 可选依赖 |
 |---|---|---|
-| **Windows 独立运行包** | 核对 `SHA256SUMS.txt` 后完整解压 `ai-harness-mesh-2.0.0-windows-x64.zip`（保留同目录 `dsh-plugin-harness-bridge`），双击 `AI-Harness-Mesh.exe` | 无需安装 Python（程序未商业签名） |
-| **跨平台源码运行** | 在项目根目录使用 Python 3.10+ 执行 `python app_launcher.py`（浏览器模式加 `--browser`，默认 `http://127.0.0.1:8765`） | 如需 PDF 预览与 Codex 共享会话：`python -m pip install pypdf==6.21.4 websocket-client==1.8.0`（DOCX 使用标准库） |
+| **Windows 独立运行包** | 核对 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig` 后完整解压 `ai-harness-mesh-2.0.1-windows-x64.zip`（保留同目录 `dsh-plugin-harness-bridge`），双击 `AI-Harness-Mesh.exe` | 无需安装 Python（无商业 Authenticode 签名，含发布清单 Ed25519 签名校验） |
+| **跨平台源码运行** | 在项目根目录使用 Python 3.10+ 执行 `python app_launcher.py`（浏览器模式加 `--browser`，默认 `http://127.0.0.1:8765`） | 如需 PDF 预览、Ed25519 验签加速与 Codex 共享会话：`python -m pip install pypdf==7.4.2 cryptography==51.0.1 websocket-client==1.8.0`（DOCX 使用标准库） |
 
 ### 2.2 四步体验首个协作任务
 
@@ -158,12 +158,12 @@
 
 ### 5.1 升级、本地更新提醒与数据库回退演练
 
-- **可选本地版本更新与重启热更**：客户端支持在检测到 GitHub 新版本发布时发出本地提醒并在顶栏显示快捷更新按钮（**无新版本时不显示**）；Windows 独立打包版支持用户点击后后台下载并校验签名，就绪后点击「重启并更新」自动备份数据库、替换程序并重新启动（源码版保留手动下载 / `git pull`）。支持随时切换**开启推送 / 仅保留快捷按钮 / 长期关闭**，或按 30 / 90 / 365 天暂缓、跳过指定版本及随时手动检查。
+- **可选本地版本更新与重启热更**：客户端支持在检测到 GitHub 新版本发布时发出本地提醒并在顶栏显示快捷更新按钮（**无新版本时不显示**）；`v2.0.1` 起修复了异步暂存锁死锁与 Windows 分离切换助手启动缺陷，支持点击后后台下载并校验签名，就绪后点击「重启并更新」自动备份数据库、替换程序并重新启动（源码版保留手动下载 / `git pull`）。**`v2.0.0` 用户须知**：原版 `v2.0.0` 内置更新器存在上述异步暂存与切换助手缺陷，无法直接在界面内完成自更新；请先停止旧实例、备份 `~/.ai-harness-bridge` 与宿主配置，再将已验签的 `v2.0.1` 压缩包完整解压至**全新独立目录**完成一次手动升级。支持随时切换**开启推送 / 仅保留快捷按钮 / 长期关闭**，或按 30 / 90 / 365 天暂缓、跳过指定版本及随时手动检查。
 - **数据备份与回退**：升级前关闭旧版并备份 `~/.ai-harness-bridge` 与宿主配置，勿让多版本共用同一状态目录。v2.0.0 首次启动将自动在事务内完成 Schema Revision `0 / 1 → 2` 升级。完整 `db-info` / `db-backup` / `db-restore`、离线 `.zip` 诊断包与回退步骤见 [恢复指南](RECOVERY.md)。
 
 ### 5.2 实测边界与后续路线
 
-- **当前验证基线**：在 Windows x64 完成 **382/382 项 Python 单测（0 跳过）**、**4/4 Node DSH 插件测试**、源码版与打包版 `AI-Harness-Mesh.exe` 真实 Chrome E2E、5 并发 20 轮压力测试、`v1.8.3 → v2.0.0` 升级回退演练、三模式 STM32 基准回归及 MiniMax/Qwen/Kimi BYOK 实测；详情见 [验收记录](TEST-REPORT-2.0.0.md)。
+- **当前验证基线**：在 Windows x64 完成全套 Python 离线单测（0 跳过）、Node DSH 插件测试、源码版与打包版 `AI-Harness-Mesh.exe` UI E2E（含打包工作树测试）、5 并发 20 轮压力测试、`v1.8.3 → v2.0.x` 升级回退演练及三模式 STM32 基准回归；详情见 [验收记录](TEST-REPORT-2.0.1.md)。
 - **诚实单列的未覆边界**：Windows Codex 原生实写保持只读建议（WSL 2 Linux 实写已通）；Antigravity 桌面全局默认写回受宿主公开接口边界限制；DSH Desktop 实机、单构建连续 24 小时模拟长测、GitHub 云端 CI 实跑及干净外部 Windows / macOS / Linux 真机安装属公开发布前外部验收门禁。
 
 | 后续阶段 | 优先工作 | 验收目标 |
